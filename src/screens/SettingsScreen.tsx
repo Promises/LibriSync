@@ -30,6 +30,8 @@ import { BOOK_SOURCES } from '../services/providers/registry';
 import { useActiveDownloadCount } from '../hooks/useActiveDownloadCount';
 import { getLastSyncReport } from '../services/diagnostics';
 import { checkForUpdate, isGithubReleaseBuild, type UpdateInfo } from '../utils/versionCheck';
+import { isServerModeEnabled } from '../config/serverMode';
+import ServerSettingsSection from '../components/server/ServerSettingsSection';
 
 const DOWNLOAD_PATH_KEY = 'download_path';
 const NAMING_PATTERN_KEY = 'naming_pattern';
@@ -719,6 +721,8 @@ export default function SettingsScreen({ navigation }: any) {
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <ScrollView contentContainerStyle={styles.content}>
         <Text style={styles.title}>Settings</Text>
+
+        {isServerModeEnabled() && <ServerSettingsSection navigation={navigation} />}
 
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Storage</Text>

@@ -65,7 +65,8 @@ export interface DeviceWant {
   addedAt: string;
   /** The server has the book: the phone can pull it. */
   ready: boolean;
-  serverStatus: BookStatus;
+  /** The book's `BookView.status`; null once it has left the server's library. */
+  serverStatus: BookStatus | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +218,8 @@ export interface BookView {
   downloadedAt: string | null;
   lastError: string | null;
   backoffUntil: string | null;
+  /** Paired devices that want it on their phone ("server + phone"). */
+  wantedBy: { deviceId: string; name: string }[];
 }
 
 export type HistoryEvent =

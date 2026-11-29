@@ -20,12 +20,19 @@ import AccountsScreen from '../screens/AccountsScreen';
 import LibriVoxBrowseScreen from '../screens/LibriVoxBrowseScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import TaskDebugScreen from '../screens/TaskDebugScreen';
+import ServerLibraryScreen from '../screens/server/ServerLibraryScreen';
+import ServerAccountsScreen from '../screens/server/ServerAccountsScreen';
+import ConnectServerScreen from '../screens/server/ConnectServerScreen';
 import PairScreen, { type PairScreenParams } from '../screens/server/PairScreen';
+import { useServer } from '../services/server/ServerContext';
 
 const Tab = createBottomTabNavigator();
 const AccountsStack = createNativeStackNavigator();
 const SettingsStack = createNativeStackNavigator();
 const DEBUG_MODE_KEY = 'debug_mode_enabled';
+
+/** Build-time: with the flag off, none of the connected-mode screens are registered. */
+const SERVER_MODE = isServerModeEnabled();
 
 /**
  * In-app links. `librisync://downloads` — what tapping a download notification opens —
@@ -37,6 +44,8 @@ const DEBUG_MODE_KEY = 'debug_mode_enabled';
 type SettingsStackParamList = {
   SettingsMain: undefined;
   Downloads: undefined;
+  // Connected mode (registered only when the build has server mode).
+  ConnectServer: undefined;
   Pair: PairScreenParams;
 };
 type RootTabParamList = {
@@ -62,6 +71,21 @@ const linking: LinkingOptions<RootTabParamList> = {
   },
 };
 
+/** Connected to a server, the Library tab shows the server's library instead of the phone's. */
+function LibraryTab(props: any) {
+  const { connection, loading } = useServer();
+  // Don't flash (and start loading) the phone's library while the connection is read.
+  if (SERVER_MODE && loading) return null;
+  return SERVER_MODE && connection ? <ServerLibraryScreen {...props} /> : <LibraryScreen {...props} />;
+}
+
+/** Likewise the accounts: the server's store accounts, not the phone's (which are paused). */
+function AccountsListScreen(props: any) {
+  const { connection, loading } = useServer();
+  if (SERVER_MODE && loading) return null;
+  return SERVER_MODE && connection ? <ServerAccountsScreen {...props} /> : <AccountsScreen {...props} />;
+}
+
 /**
  * One unified Accounts screen for every provider, with LibriVox — which needs no
  * account — pushed on top as a browse destination from the header action.
@@ -71,7 +95,7 @@ const linking: LinkingOptions<RootTabParamList> = {
 function AccountsStackScreen() {
   return (
     <AccountsStack.Navigator screenOptions={{ headerShown: false }}>
-      <AccountsStack.Screen name="AccountsList" component={AccountsScreen} />
+      <AccountsStack.Screen name="AccountsList" component={AccountsListScreen} />
       <AccountsStack.Screen name="LibriVoxBrowse" component={LibriVoxBrowseScreen} />
     </AccountsStack.Navigator>
   );
@@ -85,7 +109,12 @@ function SettingsStackScreen() {
     <SettingsStack.Navigator screenOptions={{ headerShown: false }}>
       <SettingsStack.Screen name="SettingsMain" component={SettingsScreen} />
       <SettingsStack.Screen name="Downloads" component={DownloadsScreen} />
-      {isServerModeEnabled() && <SettingsStack.Screen name="Pair" component={PairScreen} />}
+      {SERVER_MODE && (
+        <>
+          <SettingsStack.Screen name="ConnectServer" component={ConnectServerScreen} />
+          <SettingsStack.Screen name="Pair" component={PairScreen} />
+        </>
+      )}
     </SettingsStack.Navigator>
   );
 }
@@ -160,7 +189,7 @@ export default function AppNavigator() {
       >
         <Tab.Screen
           name="Library"
-          component={LibraryScreen}
+          component={LibraryTab}
           options={{
             tabBarLabel: 'Library',
             headerShown: false,

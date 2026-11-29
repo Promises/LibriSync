@@ -1,0 +1,138 @@
+# Connected mode — the app as a client of LibriSync Server
+
+**Status: design, approved direction 2026-11-29.** The Android app can connect to a
+LibriSync Server and become its client and remote: the server owns the store accounts,
+licences, pacing and decryption; the phone browses the server's library, asks the server
+to fetch books, and pulls finished books onto the phone.
+
+## Decisions
+
+| Question | Decision |
+|---|---|
+| On/off | **Build-time flag** `ENABLE_SERVER_MODE=true` → `extra.enableServerMode` in `app.config.js` (same pattern as `isGithubRelease`). GitHub release builds: on. Play builds: off until the owner decides. Debug/dev builds: on. Flag off ⇒ no connected-mode UI is reachable and the manifest is unchanged. |
+| Phone's own store accounts | When connecting, the app **offers to move** each one: the user signs that store in again **on the server** (tokens are never copied off the phone), then the phone copy is **paused**. Paused accounts are kept, not synced, not used for downloads, and resume on disconnect. |
+| Library source | **Live from the server** (`GET /api/v1/books`). Not mirrored into the phone DB. The phone only records what it has downloaded. |
+| Auth | **Per-device token** obtained by **QR pairing**; manual URL + code entry as fallback. Each phone can be revoked on its own. |
+| Transport | HTTPS (the owner's reverse proxy) is the normal path. Plain HTTP is allowed **only in flag-on builds** (cleartext enabled by a config plugin keyed to the flag). |
+
+## Modes
+
+- **Standalone** (today's app, the only mode when the flag is off).
+- **Connected** to one server. Library, Accounts and the per-book actions talk to the
+  server; Settings shows the server and Disconnect. LibriVox browsing, the Downloads screen
+  and playback-folder settings work as before (LibriVox stays phone-side).
+
+Disconnecting returns to standalone: paused phone accounts resume; books already on the
+phone stay.
+
+## Per-book state and actions (connected Library)
+
+Every book shows two independent states:
+
+| Server state | from `BookView.status`: downloaded · queued · downloading · wanted · excluded · failed · skipped · cooldown |
+|---|---|
+| **Phone state** | on phone · downloading to phone · waiting for server (wanted on phone) · not on phone |
+
+Actions:
+
+| Action | Does |
+|---|---|
+| **Get on server** | `POST /api/v1/books/{id}/download` (manual priority, server pacing applies) |
+| **Download to phone** | only when the server has it: fetch the device plan, enqueue on the phone |
+| **Server + phone** | queue on the server **and** add it to this device's wants; the phone pulls it automatically once the server has it |
+| Remove from phone | delete the local file (server copy untouched) |
+
+"Phone state" is derived on the phone: a completed local download task **with** an output
+path whose file exists ⇒ on phone (the same rule `LibraryScreen` uses today), matched by
+product id, regardless of whether it was downloaded in standalone or connected mode.
+
+## Server additions (all under `/api/v1`, documented in `API.md`)
+
+### Devices and pairing
+
+```ts
+type DeviceView = { id: string; name: string; platform: string; createdAt: string; lastSeen: string | null };
+```
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/devices/pairing` | admin (session or API key) | → `{ code, expiresAt }`. One-time code, 10 min, 8 chars from an unambiguous alphabet. The **web UI** renders the QR from its own origin: `librisync://pair?url=<origin>&code=<code>` (the UI knows the URL the user actually reaches the server on, e.g. through the reverse proxy; `LIBRISYNC_APPLICATION_URL` is used if set). |
+| POST | `/devices/pair` | **anon**, code is the credential | `{ code, name, platform }` → `{ deviceId, token }`. Code is single-use; rate-limited; token (256-bit) is returned once and stored only as a SHA-256 hash. |
+| GET | `/devices` | admin | `DeviceView[]` |
+| DELETE | `/devices/{id}` | admin | revoke |
+| GET | `/devices/me` | device | `DeviceView` (lets the app verify its token) |
+
+Device auth: `Authorization: Bearer <token>`. Device tokens may use the whole API **except**
+user/password, API-key regeneration, device administration and `PUT /settings`
+(they may read settings). CSRF rules don't apply (no cookies). `lastSeen` updates at most
+once a minute.
+
+### Files for the phone
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/books/{id}/files` | `{ format, files: { name, size }[] }` for a downloaded book (audio files only, in playback order), `404` if the server doesn't have it |
+| GET | `/books/{id}/files/{name}` | streams one file; **Range** support (resumable phone downloads); only names in the book's recorded output folder; no path traversal |
+| GET | `/books/{id}/archive.zip` | streams a stored (uncompressed) zip of the audio files + `cover.jpg`, for multi-file books (MP3 per chapter) |
+| GET | `/books/{id}/device-plan` | a `rust_core::providers::DownloadPlan` the phone executes: one `Plain` part (single file) with `Authorization: Bearer <same token>` in its headers, or one `Zip` part (multi-file). Plus `book` (`BookView`) so the phone can record metadata. `409 not_on_server` if the server doesn't have it yet. |
+
+### Device wants ("server + phone")
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/devices/me/wants` | `{ bookId, addedAt, ready: boolean, serverStatus }[]` — `ready` once the server has the book |
+| POST | `/devices/me/wants` | `{ bookId, queueOnServer: boolean }` — adds the want; with `queueOnServer` also enqueues at manual priority (same as `POST /books/{id}/download`) |
+| DELETE | `/devices/me/wants/{bookId}` | the phone calls this after it has the book (or the user cancels) |
+
+The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), and a
+**Devices** section under Settings with pairing (QR + code) and revoke.
+
+## App side
+
+### Build flag and transport
+- `app.config.js`: `extra.enableServerMode` from `ENABLE_SERVER_MODE` (true in development).
+  `.github/workflows/build-release.yml` sets it for GitHub builds; `docker-build.sh` Play
+  builds leave it unset.
+- A config plugin (`plugins/withServerModeCleartext.js`) adds
+  `android:usesCleartextTraffic="true"` **only when the flag is on**.
+- Deep link `librisync://pair?url=…&code=…` (scheme already exists) opens the pairing
+  screen pre-filled; plus an in-app QR scanner (`expo-camera`) and manual entry.
+
+### Connection state
+- Server URL + device token in **SecureStore**; mode + server name/version in app settings.
+- `src/services/server/` — typed client for the endpoints above (fetch with Bearer),
+  connection context (`ServerContext`), and the move/pause logic for phone accounts.
+- Paused phone accounts: every phone-side sync/auto-download path (TS `providerAccounts`,
+  `LibrarySyncWorker`, `AutoDownloadWorker`) skips while connected.
+
+### Downloads to the phone
+- A Rust provider **`ProviderId::Librisync`** (`providers/librisync.rs`) whose credential
+  blob is `{ server_url, device_token }`. Its `download_plan` calls
+  `GET /books/{id}/device-plan`, upserts the book's metadata into the phone DB
+  (`queries::insert_store_book`, so the Kotlin path builder has author/series/title for the
+  file name), and returns the plan. `sync_library_page` returns an error (library is live).
+  `login` exchanges a pairing code for a token. This reuses `enqueueProviderDownload` and
+  the Kotlin engine **unchanged** (Plain/Zip shapes already supported).
+- The phone's server "account" is stored like other provider accounts (`provider =
+  'librisync'`) but is **never shown** in store account lists or the provider picker.
+- **Wants worker:** a WorkManager job (Wi-Fi only by default, same constraint as
+  auto-download) polls `/devices/me/wants`, enqueues ready books, and deletes each want
+  once its local download completes. Also runs when the app comes to the foreground.
+
+### Screens (connected mode)
+- **Library** → `ServerLibraryScreen` (new; `LibraryScreen` stays the standalone screen):
+  server paging/search/filters/sort, both states per book, the actions above,
+  multi-select for "Get on server" / "Server + phone".
+- **Accounts** → server accounts (`AccountView`): sync now, enable/back-fill toggles,
+  remove, add account via the server's sign-in flows — Audible **device code** (open
+  amazon.{tld}/code on the same phone), Libro.fm/Chirp email + password, Audible
+  external-browser as fallback. Cooldown and licence usage visible.
+- **Settings** → "LibriSync Server": connected server, device name, server status
+  (queue length, next licence slot, health issues), Disconnect.
+- **Connect flow** (Settings → Connect to LibriSync Server): scan QR / enter URL + code →
+  pair → offer to move phone accounts (per account: "Sign in on server" or "Skip") → pause
+  the moved ones → done.
+
+## Out of scope (first version)
+Listening progress sync; multiple servers at once; iOS; server-side LibriVox; push
+notifications (polling only); offline browsing of the server library.

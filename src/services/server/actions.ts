@@ -110,8 +110,9 @@ export async function downloadToPhone(id: string, book?: BookView): Promise<Enqu
  * wants worker pulls it onto the phone once the server has it; it is nudged now, so a
  * book the server already has starts right away.
  */
-export async function serverThenPhone(id: string): Promise<DeviceWant | undefined> {
-  const want = await (await requireClient()).addWant(id, true);
+export async function serverThenPhone(id: string, force = false): Promise<DeviceWant> {
+  // Throws `409 account_cooldown` (and records no want) unless forced, like getOnServer.
+  const want = await (await requireClient()).addWant(id, true, force);
   try {
     runServerWantsNow();
   } catch (error) {

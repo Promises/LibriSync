@@ -333,12 +333,15 @@ export default function ServerLibraryScreen() {
             if (await confirmForceDownload(errorText(e))) await getOnServer(book.id, true);
           }
           break;
-        case 'force': {
+        case 'force':
+        case 'forceBoth': {
           const cooling = coolingAccount(book, accounts, Date.now());
           const context = cooling?.cooldownUntil
             ? `This account is cooling down until ${formatDateTime(cooling.cooldownUntil)}.`
             : null;
-          if (await confirmForceDownload(context)) await getOnServer(book.id, true);
+          if (!(await confirmForceDownload(context))) break;
+          if (action === 'force') await getOnServer(book.id, true);
+          else await serverThenPhone(book.id, true);
           break;
         }
         case 'phone':
@@ -349,10 +352,7 @@ export default function ServerLibraryScreen() {
             await serverThenPhone(book.id);
           } catch (e) {
             if (!isCooldownError(e)) throw e;
-            if (await confirmForceDownload(errorText(e))) {
-              await getOnServer(book.id, true);
-              await api().addWant(book.id, false);
-            }
+            if (await confirmForceDownload(errorText(e))) await serverThenPhone(book.id, true);
           }
           break;
         case 'stopWaiting':

@@ -47,7 +47,7 @@ export default function ServerBookSheet({
   onClose,
 }: Props) {
   const api = useServerClient();
-  const { client } = useServer();
+  const { client, connection } = useServer();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const [description, setDescription] = useState<string | null>(null);
@@ -74,6 +74,10 @@ export default function ServerBookSheet({
 
   const actions = availableActions(book, phone, !!cooling || book.status === 'cooldown');
   const owners = accounts.filter((a) => book.accounts.includes(a.id)).map((a) => a.name);
+  // Older servers don't send it.
+  const otherDevices = (book.wantedBy ?? [])
+    .filter((device) => device.deviceId !== connection?.deviceId)
+    .map((device) => device.name);
   const series = book.series
     ? `${book.series}${book.seriesSequence ? ` #${book.seriesSequence}` : ''}`
     : null;
@@ -84,6 +88,7 @@ export default function ServerBookSheet({
     ['Narrated by', book.narrators.length ? book.narrators.join(', ') : null],
     ['Store', providerEntry(book.provider).name + (book.plusCatalog ? ' · Plus catalogue' : '')],
     ['Account', owners.length ? owners.join(', ') : null],
+    ['Also wanted by', otherDevices.length ? otherDevices.join(', ') : null],
     ['Released', formatDate(book.releaseDate) || null],
     ['Purchased', formatDate(book.purchaseDate) || null],
     ['On server since', book.downloadedAt ? formatDateTime(book.downloadedAt) : null],
@@ -134,7 +139,7 @@ export default function ServerBookSheet({
                 title={ACTION_LABELS[action]}
                 onPress={() => onAction(book, action)}
                 variant={index === 0 && action !== 'remove' ? 'filled' : 'outlined'}
-                state={action === 'remove' ? 'error' : action === 'force' ? 'warning' : 'primary'}
+                state={action === 'remove' ? 'error' : action === 'force' || action === 'forceBoth' ? 'warning' : 'primary'}
               />
             ))
           )}

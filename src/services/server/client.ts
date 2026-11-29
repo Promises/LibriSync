@@ -175,9 +175,14 @@ export class ServerClient {
     return this.request('GET', '/devices/me/wants');
   }
 
-  /** Want a book on this phone; with `queueOnServer`, also queue it on the server. */
-  addWant(bookId: string, queueOnServer: boolean): Promise<DeviceWant | undefined> {
-    return this.request('POST', '/devices/me/wants', { body: { bookId, queueOnServer } });
+  /**
+   * Want a book on this phone; with `queueOnServer`, also queue it on the server. A
+   * refused queueing (`409 account_cooldown` unless `force`) records no want.
+   */
+  addWant(bookId: string, queueOnServer: boolean, force = false): Promise<DeviceWant> {
+    return this.request('POST', '/devices/me/wants', {
+      body: force ? { bookId, queueOnServer, force } : { bookId, queueOnServer },
+    });
   }
 
   removeWant(bookId: string): Promise<void> {

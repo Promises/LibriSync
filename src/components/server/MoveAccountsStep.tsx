@@ -19,10 +19,9 @@ import { getDatabasePath } from '../../utils/appPaths';
 import { isDemoAccount } from '../../services/demo/demoMode';
 import { getLocaleCode } from '../../services/providers/audible';
 import { providerEntry } from '../../services/providers/registry';
-import { serverClient } from '../../services/server/client';
 import { getMovedAccountIds, markAccountMoved } from '../../services/server/movedAccounts';
 import type { ProviderInfo } from '../../services/server/types';
-import { errorText } from './serverUi';
+import { errorText, useServerClient } from './serverUi';
 
 const STORE_PROVIDERS = new Set<string>(['audible', 'librofm', 'chirp']);
 
@@ -34,6 +33,7 @@ interface Props {
 }
 
 export default function MoveAccountsStep({ serverName, onDone }: Props) {
+  const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const [accounts, setAccounts] = useState<Account[] | null>(null);
@@ -64,11 +64,16 @@ export default function MoveAccountsStep({ serverName, onDone }: Props) {
         if (!cancelled) setAccounts([]);
       }
     })();
-    serverClient.providers()
-      .then((list) => { if (!cancelled) setProviders(list); })
-      .catch((e) => { if (!cancelled) setProvidersError(errorText(e)); });
+    (async () => {
+      try {
+        const list = await api().providers();
+        if (!cancelled) setProviders(list);
+      } catch (e) {
+        if (!cancelled) setProvidersError(errorText(e));
+      }
+    })();
     return () => { cancelled = true; };
-  }, []);
+  }, [api]);
 
   const setRow = (id: string, state: RowState) => setRows((prev) => ({ ...prev, [id]: state }));
 
@@ -106,8 +111,8 @@ export default function MoveAccountsStep({ serverName, onDone }: Props) {
           tokens are not copied off the phone.
         </Text>
         <Text style={styles.lead}>
-          Accounts you move are paused on this phone (not synced, not used for downloads) and
-          resume if you disconnect.
+          While connected, the phone's own accounts are paused — not synced and not used for
+          downloads, whether you move them or skip them. They resume when you disconnect.
         </Text>
 
         {!!providersError && (

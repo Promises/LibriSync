@@ -12,6 +12,7 @@ import Constants from 'expo-constants';
 import * as SecureStore from 'expo-secure-store';
 import { useTheme } from '../styles/theme';
 import { checkForUpdate, isGithubReleaseBuild } from '../utils/versionCheck';
+import { isServerModeEnabled } from '../config/serverMode';
 
 import LibraryScreen from '../screens/LibraryScreen';
 import DownloadsScreen from '../screens/DownloadsScreen';
@@ -22,8 +23,7 @@ import TaskDebugScreen from '../screens/TaskDebugScreen';
 import ServerLibraryScreen from '../screens/server/ServerLibraryScreen';
 import ServerAccountsScreen from '../screens/server/ServerAccountsScreen';
 import ConnectServerScreen from '../screens/server/ConnectServerScreen';
-import PairScreen, { type PairParams } from '../screens/server/PairScreen';
-import { isServerModeEnabled } from '../config/serverMode';
+import PairScreen, { type PairScreenParams } from '../screens/server/PairScreen';
 import { useServer } from '../services/server/ServerContext';
 
 const Tab = createBottomTabNavigator();
@@ -37,6 +37,8 @@ const SERVER_MODE = isServerModeEnabled();
 /**
  * In-app links. `librisync://downloads` — what tapping a download notification opens —
  * lands on Settings → Downloads with Settings underneath, so Back still leads somewhere.
+ * `librisync://pair?url=…&code=…` — a LibriSync Server's pairing QR code — opens
+ * Settings → Pair with the query as params, in builds with connected mode only.
  * The scheme is declared in app.config.js.
  */
 type SettingsStackParamList = {
@@ -44,7 +46,7 @@ type SettingsStackParamList = {
   Downloads: undefined;
   // Connected mode (registered only when the build has server mode).
   ConnectServer: undefined;
-  Pair: PairParams;
+  Pair: PairScreenParams;
 };
 type RootTabParamList = {
   Library: undefined;
@@ -62,6 +64,7 @@ const linking: LinkingOptions<RootTabParamList> = {
         screens: {
           SettingsMain: 'settings',
           Downloads: 'downloads',
+          ...(isServerModeEnabled() ? { Pair: 'pair' } : {}),
         },
       },
     },
@@ -70,14 +73,17 @@ const linking: LinkingOptions<RootTabParamList> = {
 
 /** Connected to a server, the Library tab shows the server's library instead of the phone's. */
 function LibraryTab(props: any) {
-  const { connected } = useServer();
-  return SERVER_MODE && connected ? <ServerLibraryScreen {...props} /> : <LibraryScreen {...props} />;
+  const { connection, loading } = useServer();
+  // Don't flash (and start loading) the phone's library while the connection is read.
+  if (SERVER_MODE && loading) return null;
+  return SERVER_MODE && connection ? <ServerLibraryScreen {...props} /> : <LibraryScreen {...props} />;
 }
 
 /** Likewise the accounts: the server's store accounts, not the phone's (which are paused). */
 function AccountsListScreen(props: any) {
-  const { connected } = useServer();
-  return SERVER_MODE && connected ? <ServerAccountsScreen {...props} /> : <AccountsScreen {...props} />;
+  const { connection, loading } = useServer();
+  if (SERVER_MODE && loading) return null;
+  return SERVER_MODE && connection ? <ServerAccountsScreen {...props} /> : <AccountsScreen {...props} />;
 }
 
 /**

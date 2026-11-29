@@ -19,14 +19,15 @@ import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { useServer } from '../../services/server/ServerContext';
 
-export type PairParams = { url?: string; code?: string };
+/** The `librisync://pair?url=…&code=…` query, as route params. */
+export type PairScreenParams = { url?: string; code?: string } | undefined;
 
 export default function PairScreen({ navigation, route }: any) {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const server = useServer();
   const { busy, error, connection, run } = usePairing();
-  const params: PairParams = route?.params ?? {};
+  const params: NonNullable<PairScreenParams> = route?.params ?? {};
   const url = params.url ? normaliseServerUrl(params.url) : null;
   const code = params.code?.trim() ?? '';
 
@@ -42,7 +43,7 @@ export default function PairScreen({ navigation, route }: any) {
   const leave = () => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('SettingsMain'));
 
   let body: React.ReactNode;
-  if (server.connected) {
+  if (server.connection) {
     body = (
       <>
         <Banner tone="info" title={`Already connected to ${serverLabel(server.connection)}`}>

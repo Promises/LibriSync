@@ -26,11 +26,11 @@ export function availableActions(
   const canQueue = !inFlight && !onServer;
   const actions: BookAction[] = [];
 
-  if (onServer && phone === 'notOnPhone') actions.push('phone');
-  if (canQueue && phone === 'notOnPhone') actions.push(cooling ? 'force' : 'both');
+  if (onServer && phone === 'not_on_phone') actions.push('phone');
+  if (canQueue && phone === 'not_on_phone') actions.push(cooling ? 'force' : 'both');
   if (canQueue) actions.push(cooling ? 'force' : 'server');
-  if (phone === 'waitingForServer') actions.push('stopWaiting');
-  if (phone === 'onPhone') actions.push('remove');
+  if (phone === 'waiting_for_server') actions.push('stopWaiting');
+  if (phone === 'on_phone') actions.push('remove');
 
   // 'force' can appear twice above (both paths lead to the same confirmation).
   return actions.filter((a, i) => actions.indexOf(a) === i);

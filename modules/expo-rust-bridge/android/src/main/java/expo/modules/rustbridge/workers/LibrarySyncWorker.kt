@@ -10,6 +10,7 @@ import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
 import expo.modules.rustbridge.ExpoRustBridgeModule
 import expo.modules.rustbridge.ExistingDownloadScanner
+import expo.modules.rustbridge.ServerModeState
 import expo.modules.rustbridge.tasks.BackgroundTaskManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -76,12 +77,23 @@ class LibrarySyncWorker(
         try {
             Log.d(TAG, "Library sync worker started")
 
+            // Connected to a LibriSync Server: the server syncs the store accounts and the
+            // phone's own copies are paused. Success, not failure — nothing is wrong, and
+            // the periodic schedule should simply carry on for after a disconnect.
+            if (ServerModeState.isStandalonePaused(applicationContext)) {
+                Log.d(TAG, "Connected to a LibriSync Server; phone library sync is paused")
+                return@withContext Result.success()
+            }
+
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database
+            // Load account from SQLite database. Scoped to Audible: this worker syncs
+            // through the Audible-only nativeSyncLibraryPage, so another provider's
+            // account (or the LibriSync Server's) must never reach it.
             val getAccountParams = JSONObject().apply {
                 put("db_path", dbPath)
+                put("provider", "audible")
             }
             val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
             val accountResultObj = JSONObject(accountResultJson)

@@ -1,39 +1,49 @@
 import { useCallback, useState } from 'react';
-import { pair, pairWithApiKey } from '../../services/server/connection';
 import type { ServerConnection } from '../../services/server/connection';
+import { normalizeServerUrl } from '../../services/server/client';
 import { useServer } from '../../services/server/ServerContext';
-import { errorText, hostOf, isServerApiError } from './serverUi';
+import { errorText, hostOf } from './serverUi';
 
 export type PairMethod = 'code' | 'apiKey';
 
 /**
- * "librisync.example.com" → "https://librisync.example.com"; trims a trailing slash.
- * Null when it can't be a server address.
+ * What the user typed → a server base URL. Adds `https://` when no scheme was typed
+ * ("librisync.example.com"); null when it can't be a server address.
  */
 export function normaliseServerUrl(input: string): string | null {
-  let url = input.trim();
+  const url = input.trim();
   if (!url) return null;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = `https://${url}`;
-  if (!/^https?:\/\/[^/\s?#]+/i.test(url)) return null;
-  return url.replace(/\/+$/, '');
+  return normalizeServerUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`);
 }
 
+/**
+ * Pairing goes through the Rust `librisync` provider, so only its message reaches JS:
+ * `API authentication failed: …` for 401 (bad code / wrong API key), `Invalid input: …`
+ * for 400 (e.g. a missing code), `API request failed: …` for the rest (429 included),
+ * `Network error` / `HTTP client error` when nothing answered.
+ */
 function pairingError(e: unknown, method: PairMethod, url: string): string {
-  if (isServerApiError(e)) {
-    if (e.status === 401 || e.status === 403 || (e.status === 400 && method === 'code')) {
-      return method === 'code'
-        ? 'The pairing code was not accepted. A code works once and expires after 10 minutes — get a new one in the web UI.'
-        : 'The API key was not accepted. Copy it again from the web UI (Settings → General).';
-    }
-    if (e.status === 429) return 'Too many attempts. Wait a minute and try again.';
-    return errorText(e);
+  const message = errorText(e);
+  if (/authentication failed|unauthori[sz]ed|\b401\b/i.test(message)) {
+    return method === 'code'
+      ? 'The pairing code was not accepted. A code works once and expires after 10 minutes — get a new one in the server\'s web UI (Settings → Devices).'
+      : 'The API key was not accepted. Copy it again from the server\'s web UI (Settings → General).';
   }
-  return `Can't reach ${hostOf(url)}. Check the address, and that this phone can reach the server (${errorText(e)}).`;
+  if (/rate.?limit|too many|\b429\b/i.test(message)) {
+    return 'Too many attempts. Wait a minute, then try again.';
+  }
+  if (/invalid input/i.test(message) && method === 'code' && /\bcode\b/i.test(message)) {
+    return 'Enter the pairing code shown next to the QR code in the server\'s web UI.';
+  }
+  if (/network error|http client error|timed? ?out|connect|dns|resolve/i.test(message)) {
+    return `Can't reach ${hostOf(url)}. Check the address, and that this phone can reach the server.\n\n${message}`;
+  }
+  return message;
 }
 
-/** Pair with the server, then reload the connection context. */
+/** Pair with the server through the connection context. */
 export function usePairing() {
-  const { refresh } = useServer();
+  const { pair, pairWithApiKey } = useServer();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connection, setConnection] = useState<ServerConnection | null>(null);
@@ -51,17 +61,15 @@ export function usePairing() {
     setBusy(true);
     setError(null);
     try {
-      const result = method === 'code'
+      setConnection(method === 'code'
         ? await pair(url, secret.trim())
-        : await pairWithApiKey(url, secret.trim());
-      await refresh();
-      setConnection(result);
+        : await pairWithApiKey(url, secret.trim()));
     } catch (e) {
       setError(pairingError(e, method, url));
     } finally {
       setBusy(false);
     }
-  }, [refresh]);
+  }, [pair, pairWithApiKey]);
 
   return { busy, error, setError, connection, run };
 }

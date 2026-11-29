@@ -13,24 +13,22 @@ import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { providerEntry } from '../../services/providers/registry';
-import { serverClient } from '../../services/server/client';
-import type { ServerConnection } from '../../services/server/connection';
+import { useServer } from '../../services/server/ServerContext';
 import type { PhoneState } from '../../services/server/phoneState';
 import type { AccountView, BookView } from '../../services/server/types';
 import { ACTION_LABELS, availableActions, type BookAction } from './bookActions';
 import {
   BOOK_STATUS_META,
   PHONE_STATE_META,
-  coverSource,
   errorText,
   formatDate,
   formatDateTime,
   formatLength,
+  useServerClient,
 } from './serverUi';
 
 interface Props {
   book: BookView | null;
-  connection: ServerConnection | null;
   phone: PhoneState;
   cooling: AccountView | undefined;
   accounts: AccountView[];
@@ -41,7 +39,6 @@ interface Props {
 
 export default function ServerBookSheet({
   book,
-  connection,
   phone,
   cooling,
   accounts,
@@ -49,6 +46,8 @@ export default function ServerBookSheet({
   onAction,
   onClose,
 }: Props) {
+  const api = useServerClient();
+  const { client } = useServer();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const [description, setDescription] = useState<string | null>(null);
@@ -60,11 +59,16 @@ export default function ServerBookSheet({
     setDetailError(null);
     if (!bookId) return;
     let cancelled = false;
-    serverClient.getBook(bookId)
-      .then((detail) => { if (!cancelled) setDescription(detail.description || ''); })
-      .catch((e) => { if (!cancelled) setDetailError(errorText(e)); });
+    (async () => {
+      try {
+        const detail = await api().getBook(bookId);
+        if (!cancelled) setDescription(detail.description || '');
+      } catch (e) {
+        if (!cancelled) setDetailError(errorText(e));
+      }
+    })();
     return () => { cancelled = true; };
-  }, [bookId]);
+  }, [api, bookId]);
 
   if (!book) return null;
 
@@ -92,8 +96,8 @@ export default function ServerBookSheet({
         <View style={styles.top}>
           <View style={styles.cover}>
             <Ionicons name="book-outline" size={32} color={colors.textSecondary} />
-            {!!connection && !!book.coverUrl && (
-              <Image source={coverSource(connection, book.id)} style={styles.coverImage} resizeMode="cover" />
+            {!!client && !!book.coverUrl && (
+              <Image source={client.coverSource(book.id)} style={styles.coverImage} resizeMode="cover" />
             )}
           </View>
           <View style={styles.topText}>

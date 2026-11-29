@@ -1,11 +1,13 @@
 /**
  * Presentation helpers shared by the connected-mode screens: how server and phone
- * states are labelled and coloured, error text, dates, and the cover request.
+ * states are labelled and coloured, error text and dates.
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from 'react-native';
-import type { ImageURISource } from 'react-native';
 import type { ColorScheme } from '../../styles/theme';
+import { ServerApiError, type ServerClient } from '../../services/server/client';
+import { useServer } from '../../services/server/ServerContext';
+import { ServerActionError } from '../../services/server/actions';
 import type { ServerConnection } from '../../services/server/connection';
 import type { PhoneState } from '../../services/server/phoneState';
 import type { BookStatus } from '../../services/server/types';
@@ -29,10 +31,10 @@ export const BOOK_STATUS_META: Record<BookStatus, StateMeta> = {
 };
 
 export const PHONE_STATE_META: Record<PhoneState, StateMeta> = {
-  onPhone: { label: 'On phone', tone: 'success', icon: 'phone-portrait' },
+  on_phone: { label: 'On phone', tone: 'success', icon: 'phone-portrait' },
   downloading: { label: 'Downloading to phone', tone: 'accent', icon: 'download-outline' },
-  waitingForServer: { label: 'Waiting for server', tone: 'info', icon: 'hourglass-outline' },
-  notOnPhone: { label: 'Not on phone', tone: 'textSecondary', icon: 'phone-portrait-outline' },
+  waiting_for_server: { label: 'Waiting for server', tone: 'info', icon: 'hourglass-outline' },
+  not_on_phone: { label: 'Not on phone', tone: 'textSecondary', icon: 'phone-portrait-outline' },
 };
 
 /** The server statuses a book can be filtered by, in the order the filter lists them. */
@@ -43,20 +45,30 @@ export const FILTERABLE_STATUSES: BookStatus[] = [
 /** Statuses a server is still working through — worth polling while visible. */
 export const IN_FLIGHT_STATUSES: BookStatus[] = ['queued', 'downloading'];
 
-/** A `{ status, error, message }` failure from the server client. */
-export type ApiErrorLike = { status: number; error: string; message: string; field?: string };
-
-export function isServerApiError(e: unknown): e is ApiErrorLike {
-  return (
-    typeof e === 'object'
-    && e !== null
-    && typeof (e as ApiErrorLike).status === 'number'
-    && typeof (e as ApiErrorLike).error === 'string'
-  );
+export function isServerApiError(e: unknown): e is ServerApiError {
+  return e instanceof ServerApiError;
 }
 
+/**
+ * What went wrong, in words the user can act on. Phone-side preconditions
+ * (`ServerActionError`) say where to fix them; a revoked token says to pair again.
+ */
 export function errorText(e: unknown): string {
-  if (isServerApiError(e) && e.message) return e.message;
+  if (e instanceof ServerActionError) {
+    switch (e.code) {
+      case 'no_download_directory':
+        return 'Choose a download folder first: Settings → Storage → Download Directory.';
+      case 'notification_permission':
+        return 'LibriSync needs permission to show notifications to download in the background. '
+          + 'Allow notifications for LibriSync in the system settings, then try again.';
+      case 'not_connected':
+        return 'This phone is not connected to a LibriSync Server any more. Connect again in Settings.';
+    }
+  }
+  if (e instanceof ServerApiError && e.isAuthError) {
+    return 'The server no longer accepts this phone (it was removed under Settings → Devices). '
+      + 'Disconnect in Settings and pair again.';
+  }
   if (e instanceof Error && e.message) return e.message;
   return String(e ?? 'Unknown error');
 }
@@ -66,18 +78,9 @@ export function hostOf(url: string): string {
   return match ? match[1] : url;
 }
 
-/** How the UI names the server: its instance name, else its host. */
-export function serverLabel(connection: ServerConnection | null): string {
-  if (!connection) return 'the server';
-  return connection.serverName || hostOf(connection.url);
-}
-
-/** `/api/v1/books/{id}/cover` with the device token — the endpoint needs Bearer auth. */
-export function coverSource(connection: ServerConnection, bookId: string): ImageURISource {
-  return {
-    uri: `${connection.url.replace(/\/+$/, '')}/api/v1/books/${encodeURIComponent(bookId)}/cover`,
-    headers: { Authorization: `Bearer ${connection.token}` },
-  };
+/** How the UI names the server: its host. */
+export function serverLabel(connection: Pick<ServerConnection, 'serverUrl'> | null): string {
+  return connection ? hostOf(connection.serverUrl) : 'the server';
 }
 
 export function formatLength(minutes: number): string {
@@ -154,4 +157,20 @@ export function confirmForceDownload(context: string | null): Promise<boolean> {
       { text: 'Download anyway', style: 'destructive', onPress: () => resolve(true) },
     ], { cancelable: true, onDismiss: () => resolve(false) });
   });
+}
+
+/**
+ * The connected server's client, read at call time — a stable function, so callbacks
+ * and effects can use it without re-subscribing. Throws `not_connected` in standalone.
+ */
+export function useServerClient(): () => ServerClient {
+  const { client } = useServer();
+  const ref = useRef(client);
+  ref.current = client;
+  return useCallback(() => {
+    if (!ref.current) {
+      throw new ServerActionError('not_connected', 'Not connected to a LibriSync Server.');
+    }
+    return ref.current;
+  }, []);
 }

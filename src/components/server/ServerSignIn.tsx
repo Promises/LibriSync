@@ -26,9 +26,8 @@ import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { copyTextToClipboard } from '../../../modules/expo-rust-bridge';
-import { serverClient } from '../../services/server/client';
 import type { AccountView, DeviceCodeSession, ProviderInfo } from '../../services/server/types';
-import { errorText, formatCountdown, hostOf, useNow } from './serverUi';
+import { errorText, formatCountdown, hostOf, useNow, useServerClient } from './serverUi';
 
 const POLL_MS = 4_000;
 
@@ -136,6 +135,7 @@ function MarketplaceRow({ provider, value, onChange }: {
 // ---- Audible: device code -------------------------------------------------------------
 
 function DeviceCodeFlow({ provider, defaultLocale, onAdded }: ServerSignInProps) {
+  const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const now = useNow();
@@ -150,8 +150,13 @@ function DeviceCodeFlow({ provider, defaultLocale, onAdded }: ServerSignInProps)
   const cancelPending = useCallback(() => {
     const id = pendingId.current;
     pendingId.current = null;
-    if (id) serverClient.cancelDeviceCode(id).catch(() => undefined);
-  }, []);
+    if (!id) return;
+    try {
+      api().cancelDeviceCodeLogin(id).catch(() => undefined);
+    } catch {
+      // Disconnected meanwhile: the session expires on its own.
+    }
+  }, [api]);
 
   // Leaving the screen with a code still pending cancels the session on the server.
   useEffect(() => cancelPending, [cancelPending]);
@@ -162,7 +167,7 @@ function DeviceCodeFlow({ provider, defaultLocale, onAdded }: ServerSignInProps)
     setStartError(null);
     setPollError(null);
     try {
-      const next = await serverClient.startDeviceCode(locale);
+      const next = await api().startDeviceCodeLogin(locale);
       pendingId.current = next.sessionId;
       setSession(next);
     } catch (e) {
@@ -177,7 +182,7 @@ function DeviceCodeFlow({ provider, defaultLocale, onAdded }: ServerSignInProps)
     if (!session || session.status !== 'pending') return;
     const timer = setTimeout(async () => {
       try {
-        const next = await serverClient.pollDeviceCode(session.sessionId);
+        const next = await api().pollDeviceCodeLogin(session.sessionId);
         setPollError(null);
         setSession(next);
       } catch (e) {
@@ -296,6 +301,7 @@ function DeviceCodeFlow({ provider, defaultLocale, onAdded }: ServerSignInProps)
 // ---- Audible: external browser --------------------------------------------------------
 
 function ExternalBrowserFlow({ provider, defaultLocale, onAdded }: ServerSignInProps) {
+  const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const [locale, setLocale] = useState(() => pickLocale(provider, defaultLocale));
@@ -308,7 +314,7 @@ function ExternalBrowserFlow({ provider, defaultLocale, onAdded }: ServerSignInP
     setBusy(true);
     setError(null);
     try {
-      const next = await serverClient.startExternal(locale);
+      const next = await api().startExternalLogin(locale);
       setStarted(next);
       Linking.openURL(next.url).catch(() => undefined);
     } catch (e) {
@@ -323,7 +329,7 @@ function ExternalBrowserFlow({ provider, defaultLocale, onAdded }: ServerSignInP
     setBusy(true);
     setError(null);
     try {
-      onAdded(await serverClient.finishExternal(started.sessionId, responseUrl.trim()));
+      onAdded(await api().submitExternalLogin(started.sessionId, responseUrl.trim()));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -395,6 +401,7 @@ function ExternalBrowserFlow({ provider, defaultLocale, onAdded }: ServerSignInP
 // ---- Libro.fm / Chirp: email + password -----------------------------------------------
 
 function CredentialsFlow({ provider, defaultEmail, onAdded }: ServerSignInProps) {
+  const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const [email, setEmail] = useState(defaultEmail ?? '');
@@ -407,11 +414,11 @@ function CredentialsFlow({ provider, defaultEmail, onAdded }: ServerSignInProps)
     setBusy(true);
     setError(null);
     try {
-      const account = await serverClient.credentialsLogin({
-        provider: provider.id as 'librofm' | 'chirp',
-        email: email.trim(),
+      const account = await api().credentialsLogin(
+        provider.id as 'librofm' | 'chirp',
+        email.trim(),
         password,
-      });
+      );
       setPassword('');
       onAdded(account);
     } catch (e) {

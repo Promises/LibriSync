@@ -19,6 +19,7 @@ import {
   getAllAccounts,
   getBooksWithFilters,
   initializeDatabase,
+  isStoreAccount,
 } from '../../modules/expo-rust-bridge';
 import type { Account, SyncStats } from '../../modules/expo-rust-bridge';
 import { getDatabasePath } from '../utils/appPaths';
@@ -136,8 +137,9 @@ export default function AccountsScreen({ navigation }: any) {
       const dbPath = getDatabasePath();
       initializeDatabase(dbPath);
 
-      // Unscoped on purpose — this screen spans every provider.
-      const stored = await getAllAccounts(dbPath);
+      // Unscoped on purpose — this screen spans every provider. Every *store*
+      // provider: the LibriSync Server's pseudo-account is not one to show or sync.
+      const stored = (await getAllAccounts(dbPath)).filter(isStoreAccount);
 
       // The demo account never lives in SQLite; inject it so it behaves like a
       // real Audible account in the list while demo mode is active.

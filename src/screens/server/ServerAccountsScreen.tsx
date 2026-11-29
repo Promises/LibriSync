@@ -15,14 +15,13 @@ import ProviderPickerSheet from '../../components/ProviderPickerSheet';
 import ServerAccountCard from '../../components/server/ServerAccountCard';
 import ServerOffline from '../../components/server/ServerOffline';
 import ServerSignIn from '../../components/server/ServerSignIn';
-import { errorText, serverLabel, useNow } from '../../components/server/serverUi';
+import { errorText, serverLabel, useNow, useServerClient } from '../../components/server/serverUi';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { useProviders } from '../../contexts/ProvidersContext';
 import { ACCOUNT_PROVIDERS, LIBRIVOX_BROWSE } from '../../services/providers/registry';
 import { useServer } from '../../services/server/ServerContext';
-import { serverClient } from '../../services/server/client';
 import type { AccountView, ProviderInfo } from '../../services/server/types';
 
 /** While a sync runs, poll quickly so its end shows up; otherwise just keep counts fresh. */
@@ -36,6 +35,7 @@ export default function ServerAccountsScreen({ navigation }: any) {
   const { colors } = useTheme();
   const { providers: enabledProviders } = useProviders();
   const { connection } = useServer();
+  const api = useServerClient();
   const now = useNow(1000);
 
   const [accounts, setAccounts] = useState<AccountView[] | null>(null);
@@ -52,8 +52,8 @@ export default function ServerAccountsScreen({ navigation }: any) {
     loading.current = true;
     try {
       const [list, providerList] = await Promise.all([
-        serverClient.listAccounts(),
-        serverClient.providers(),
+        api().listAccounts(),
+        api().providers(),
       ]);
       setAccounts(list);
       setProviders(providerList);
@@ -63,7 +63,7 @@ export default function ServerAccountsScreen({ navigation }: any) {
     } finally {
       loading.current = false;
     }
-  }, []);
+  }, [api]);
 
   useFocusEffect(
     useCallback(() => {

@@ -9,12 +9,29 @@
 import * as SecureStore from 'expo-secure-store';
 import {
   accountProvider,
+  isStoreAccount,
   providerSyncLibrary,
   refreshToken,
   saveAccount,
   syncLibrary,
 } from '../../modules/expo-rust-bridge';
 import type { Account, ProviderId, SyncStats } from '../../modules/expo-rust-bridge';
+import { isStandalonePaused } from './server/connection';
+
+/**
+ * Thrown by a phone-side sync while the phone is connected to a LibriSync Server: the
+ * server owns the store accounts then, and the phone's copies are paused.
+ */
+export class StandalonePausedError extends Error {
+  constructor() {
+    super('Connected to a LibriSync Server: the server syncs your store accounts. Disconnect in Settings to sync them on this phone.');
+    this.name = 'StandalonePausedError';
+  }
+}
+
+function assertNotPaused(): void {
+  if (isStandalonePaused()) throw new StandalonePausedError();
+}
 
 /** Per-page progress, so a screen can show counts climbing during a sync. */
 export type SyncProgress = (stats: SyncStats, page: number, aggregated: SyncStats) => void;
@@ -81,7 +98,11 @@ export async function syncProviderAccount(
   account: Account,
   onProgress?: SyncProgress,
 ): Promise<{ stats: SyncStats; account: Account }> {
+  assertNotPaused();
   const provider: ProviderId = accountProvider(account);
+  if (!isStoreAccount(account)) {
+    throw new Error('A LibriSync Server connection has no library to sync.');
+  }
   const synced = await withFreshToken(dbPath, account);
 
   const stats =
@@ -103,6 +124,7 @@ export async function syncAllProviderAccounts(
   formatName: (account: Account) => string,
   onProgress?: SyncProgress,
 ): Promise<SyncAllResult> {
+  assertNotPaused();
   const totals: SyncStats = {
     total_items: 0,
     total_library_count: 0,
@@ -116,7 +138,8 @@ export async function syncAllProviderAccounts(
   };
   const failed: string[] = [];
 
-  for (const account of accounts) {
+  const stores = accounts.filter(isStoreAccount);
+  for (const account of stores) {
     const name = formatName(account);
     try {
       const { stats } = await syncProviderAccount(dbPath, account, onProgress);
@@ -136,7 +159,7 @@ export async function syncAllProviderAccounts(
     }
   }
 
-  return { succeeded: accounts.length - failed.length, failed, totals };
+  return { succeeded: stores.length - failed.length, failed, totals };
 }
 
 /** Record the moment of the last successful sync, shown as "Last synced …". */

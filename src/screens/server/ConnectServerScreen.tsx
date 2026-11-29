@@ -30,7 +30,7 @@ import { errorText, serverLabel } from '../../components/server/serverUi';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
-import { parsePairLink } from '../../services/server/connection';
+import { parsePairingLink } from '../../services/server/connection';
 
 export default function ConnectServerScreen({ navigation }: any) {
   const styles = useStyles(createStyles);
@@ -76,7 +76,7 @@ export default function ConnectServerScreen({ navigation }: any) {
 
   const onScanned = (data: string) => {
     setScanning(false);
-    const link = parsePairLink(data);
+    const link = parsePairingLink(data);
     if (!link) {
       Alert.alert(
         'Not a pairing code',
@@ -84,10 +84,10 @@ export default function ConnectServerScreen({ navigation }: any) {
       );
       return;
     }
-    setUrl(link.url);
+    setUrl(link.serverUrl);
     setCode(link.code);
     setMethod('code');
-    run('code', link.url, link.code);
+    run('code', link.serverUrl, link.code);
   };
 
   const connect = () => {

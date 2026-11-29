@@ -37,25 +37,29 @@ import {
   IN_FLIGHT_STATUSES,
   PHONE_STATE_META,
   confirmForceDownload,
-  coverSource,
   errorText,
   formatDateTime,
   formatLength,
   isServerApiError,
   serverLabel,
+  useServerClient,
 } from '../../components/server/serverUi';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
-import { clearBookDownloadState } from '../../../modules/expo-rust-bridge';
-import { getDatabasePath } from '../../utils/appPaths';
 import { providerEntry } from '../../services/providers/registry';
 import { useServer } from '../../services/server/ServerContext';
-import { serverClient } from '../../services/server/client';
-import { downloadToPhone, getOnServer, serverThenPhone } from '../../services/server/actions';
+import {
+  cancelWant,
+  downloadToPhone,
+  getOnServer,
+  removeFromPhone as removeBookFromPhone,
+  serverThenPhone,
+} from '../../services/server/actions';
 import { getPhoneStates, type PhoneState } from '../../services/server/phoneState';
 import type {
   AccountView,
+  DeviceWant,
   BookSort,
   BookStatus,
   BookView,
@@ -90,7 +94,8 @@ type Sheet = 'sort' | 'provider' | 'account' | 'status' | null;
 export default function ServerLibraryScreen() {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
-  const { connection } = useServer();
+  const { connection, client } = useServer();
+  const api = useServerClient();
   const name = serverLabel(connection);
 
   const [searchInput, setSearchInput] = useState('');
@@ -135,21 +140,33 @@ export default function ServerLibraryScreen() {
     dir: SORTS[filters.sort].dir,
   }), [search, filters]);
 
+  /** This device's wants, for "waiting for server"; the last known list if the server is away. */
+  const wantsRef = useRef<DeviceWant[]>([]);
+
   const refreshPhoneStates = useCallback(async (ids: string[]) => {
     if (ids.length === 0) return;
     try {
-      const states = await getPhoneStates(ids);
-      setPhoneStates((prev) => ({ ...prev, ...states }));
+      wantsRef.current = await api().getWants();
+    } catch (e) {
+      console.warn('[ServerLibrary] Could not read wants:', e);
+    }
+    try {
+      const states = getPhoneStates(ids, wantsRef.current);
+      setPhoneStates((prev) => {
+        const next = { ...prev };
+        states.forEach((value, id) => { next[id] = value.state; });
+        return next;
+      });
     } catch (e) {
       console.warn('[ServerLibrary] Could not read phone states:', e);
     }
-  }, []);
+  }, [api]);
 
   /** Page 1 of the current query, replacing the list. */
   const loadFirstPage = useCallback(async () => {
     const id = ++requestId.current;
     try {
-      const result = await serverClient.listBooks({ ...query, page: 1 });
+      const result = await api().listBooks({ ...query, page: 1 });
       if (id !== requestId.current) return;
       setBooks(result.items);
       setTotal(result.total);
@@ -161,16 +178,16 @@ export default function ServerLibraryScreen() {
     } finally {
       if (id === requestId.current) setInitialLoading(false);
     }
-  }, [query, refreshPhoneStates]);
+  }, [api, query, refreshPhoneStates]);
 
   const loadAccounts = useCallback(async () => {
     try {
-      setAccounts(await serverClient.listAccounts());
+      setAccounts(await api().listAccounts());
     } catch (e) {
       // The library still works without them; only the filters and cooldown hints need them.
       console.warn('[ServerLibrary] Could not load accounts:', e);
     }
-  }, []);
+  }, [api]);
 
   useEffect(() => {
     setInitialLoading(true);
@@ -193,7 +210,7 @@ export default function ServerLibraryScreen() {
     setLoadingMore(true);
     try {
       const next = page + 1;
-      const result = await serverClient.listBooks({ ...query, page: next });
+      const result = await api().listBooks({ ...query, page: next });
       if (id !== requestId.current) return;
       setBooks((prev) => {
         const seen = new Set(prev.map((b) => b.id));
@@ -223,7 +240,7 @@ export default function ServerLibraryScreen() {
 
   const refreshBook = async (id: string) => {
     try {
-      patchBooks([await serverClient.getBook(id)]);
+      patchBooks([await api().getBook(id)]);
     } catch (e) {
       console.warn('[ServerLibrary] Could not refresh book:', e);
     }
@@ -235,7 +252,7 @@ export default function ServerLibraryScreen() {
     () => books
       .filter((b) => IN_FLIGHT_STATUSES.includes(b.status)
         || phoneStates[b.id] === 'downloading'
-        || phoneStates[b.id] === 'waitingForServer')
+        || phoneStates[b.id] === 'waiting_for_server')
       .map((b) => b.id),
     [books, phoneStates],
   );
@@ -245,14 +262,14 @@ export default function ServerLibraryScreen() {
     if (!focused || !inFlightKey) return;
     const timer = setInterval(async () => {
       try {
-        const active = await serverClient.listBooks({ status: IN_FLIGHT_STATUSES, pageSize: 500, page: 1 });
+        const active = await api().listBooks({ status: IN_FLIGHT_STATUSES, pageSize: 500, page: 1 });
         const activeIds = new Set(active.items.map((b) => b.id));
         patchBooks(active.items);
         // Books that left the in-flight set finished (or failed): read them individually.
         const settled = booksRef.current.filter(
           (b) => IN_FLIGHT_STATUSES.includes(b.status) && !activeIds.has(b.id),
         );
-        const fresh = await Promise.all(settled.map((b) => serverClient.getBook(b.id).catch(() => null)));
+        const fresh = await Promise.all(settled.map((b) => api().getBook(b.id).catch(() => null)));
         patchBooks(fresh.filter((b): b is NonNullable<typeof b> => b !== null));
       } catch (e) {
         console.warn('[ServerLibrary] Poll failed:', e);
@@ -286,14 +303,12 @@ export default function ServerLibraryScreen() {
             style: 'destructive',
             onPress: async () => {
               try {
-                const result = await clearBookDownloadState(getDatabasePath(), book.id, true);
-                if (!result.file_deleted) {
+                const { fileDeleted } = await removeBookFromPhone(book.id);
+                if (!fileDeleted) {
                   Alert.alert(
                     'File not deleted',
-                    `The download record was cleared, but the file could not be deleted${result.delete_error ? `: ${result.delete_error}` : '.'}`,
+                    'The download record was cleared, but the file could not be deleted. You may need to delete it by hand.',
                   );
-                } else if (result.cleanup_error) {
-                  Alert.alert('Partly cleaned up', `The book was deleted. Cleanup error: ${result.cleanup_error}`);
                 }
               } catch (e) {
                 Alert.alert('Could not remove the book', errorText(e));
@@ -327,7 +342,7 @@ export default function ServerLibraryScreen() {
           break;
         }
         case 'phone':
-          await downloadToPhone(book.id);
+          await downloadToPhone(book.id, book);
           break;
         case 'both':
           try {
@@ -336,12 +351,12 @@ export default function ServerLibraryScreen() {
             if (!isCooldownError(e)) throw e;
             if (await confirmForceDownload(errorText(e))) {
               await getOnServer(book.id, true);
-              await serverClient.addWant(book.id, false);
+              await api().addWant(book.id, false);
             }
           }
           break;
         case 'stopWaiting':
-          await serverClient.deleteWant(book.id);
+          await cancelWant(book.id);
           break;
         case 'remove':
           await removeFromPhone(book);
@@ -371,7 +386,7 @@ export default function ServerLibraryScreen() {
     setBulkBusy(true);
     try {
       if (kind === 'server') {
-        const result = await serverClient.downloadBooks(ids);
+        const result = await api().downloadBooks(ids);
         const skipped = result.skipped.length > 0
           ? `\n\nSkipped ${result.skipped.length}:\n${result.skipped
             .slice(0, 5)
@@ -453,7 +468,7 @@ export default function ServerLibraryScreen() {
   // ---- rendering ----------------------------------------------------------------------
 
   const now = Date.now();
-  const phoneOf = (id: string): PhoneState => phoneStates[id] ?? 'notOnPhone';
+  const phoneOf = (id: string): PhoneState => phoneStates[id] ?? 'not_on_phone';
 
   const renderItem = ({ item }: { item: BookView }) => {
     const phone = phoneOf(item.id);
@@ -480,8 +495,8 @@ export default function ServerLibraryScreen() {
           )}
           <View style={styles.cover}>
             <Ionicons name="book-outline" size={28} color={colors.textSecondary} />
-            {!!connection && !!item.coverUrl && (
-              <Image source={coverSource(connection, item.id)} style={styles.coverImage} resizeMode="cover" />
+            {!!client && !!item.coverUrl && (
+              <Image source={client.coverSource(item.id)} style={styles.coverImage} resizeMode="cover" />
             )}
           </View>
           <View style={styles.itemContent}>
@@ -697,8 +712,7 @@ export default function ServerLibraryScreen() {
 
       <ServerBookSheet
         book={detailBook}
-        connection={connection}
-        phone={detailBook ? phoneOf(detailBook.id) : 'notOnPhone'}
+        phone={detailBook ? phoneOf(detailBook.id) : 'not_on_phone'}
         cooling={detailBook ? coolingAccount(detailBook, accounts, now) : undefined}
         accounts={accounts}
         busy={!!detailBook && busyIds.has(detailBook.id)}

@@ -2,15 +2,15 @@
  * Settings → "LibriSync Server". Only rendered when the build has server mode
  * (`isServerModeEnabled()`); SettingsScreen does the gating.
  */
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import Button from '../Button';
+import Banner from './Banner';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { useServer } from '../../services/server/ServerContext';
-import { disconnect } from '../../services/server/connection';
 import { clearMovedAccounts } from '../../services/server/movedAccounts';
 import type { HealthItem } from '../../services/server/types';
 import { errorText, serverLabel } from './serverUi';
@@ -25,9 +25,28 @@ const HEALTH_ICON: Record<HealthItem['type'], keyof typeof Ionicons.glyphMap> = 
 export default function ServerSettingsSection({ navigation }: { navigation: any }) {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
-  const { connected, connection, status, health, refresh } = useServer();
+  const { connection, client, status, health, reachable, revoked, lastError, disconnect, refreshStatus } = useServer();
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [licenceWait, setLicenceWait] = useState<string | null>(null);
+
+  /**
+   * The next licence slot is only known from the queue: a waiting item says
+   * "Licence budget: next slot 14:20". Nothing shown when no item is waiting on it.
+   */
+  const loadLicenceWait = useCallback(async () => {
+    if (!client) return;
+    try {
+      const queue = await client.queue();
+      setLicenceWait(queue.find((item) => /licen[cs]e/i.test(item.waitingReason ?? ''))?.waitingReason ?? null);
+    } catch {
+      setLicenceWait(null);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    loadLicenceWait();
+  }, [loadLicenceWait, status]);
 
   const healthTone = (type: HealthItem['type']) =>
     type === 'error' ? colors.error : type === 'warning' ? colors.warning : colors.info;
@@ -35,7 +54,7 @@ export default function ServerSettingsSection({ navigation }: { navigation: any 
   const onRefresh = async () => {
     setRefreshing(true);
     try {
-      await refresh();
+      await Promise.all([refreshStatus(), loadLicenceWait()]);
     } finally {
       setRefreshing(false);
     }
@@ -45,8 +64,8 @@ export default function ServerSettingsSection({ navigation }: { navigation: any 
     const name = serverLabel(connection);
     Alert.alert(
       `Disconnect from ${name}?`,
-      'This phone goes back to working on its own. Store accounts you moved to the server '
-        + 'resume syncing and downloading on this phone. Books already on this phone stay.\n\n'
+      'This phone goes back to working on its own: its store accounts resume syncing and '
+        + 'downloading here. Books already on this phone stay.\n\n'
         + 'The server keeps its accounts and books. To connect again, pair this phone again.',
       [
         { text: 'Cancel', style: 'cancel' },
@@ -58,7 +77,6 @@ export default function ServerSettingsSection({ navigation }: { navigation: any 
             try {
               await disconnect();
               await clearMovedAccounts();
-              await refresh();
             } catch (e) {
               Alert.alert('Disconnect failed', errorText(e));
             } finally {
@@ -70,7 +88,7 @@ export default function ServerSettingsSection({ navigation }: { navigation: any 
     );
   };
 
-  if (!connected || !connection) {
+  if (!connection) {
     return (
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>LibriSync Server</Text>
@@ -95,33 +113,51 @@ export default function ServerSettingsSection({ navigation }: { navigation: any 
 
   const issues = health.filter((item) => item.type !== 'ok');
   const version = status?.version ?? connection.serverVersion;
+  const unreachable = reachable === false;
 
   return (
     <View style={styles.section}>
       <Text style={styles.sectionTitle}>LibriSync Server</Text>
 
+      {revoked && (
+        <Banner tone="error" title="This phone was removed from the server">
+          The server no longer accepts this phone's token (it was revoked under Settings →
+          Devices). Disconnect, then pair again.
+        </Banner>
+      )}
+
       <View style={styles.card}>
         <View style={styles.row}>
-          <Ionicons name="server" size={20} color={status ? colors.success : colors.warning} />
+          <Ionicons
+            name="server"
+            size={20}
+            color={revoked ? colors.error : unreachable ? colors.warning : colors.success}
+          />
           <Text style={styles.cardValue} numberOfLines={1}>{serverLabel(connection)}</Text>
         </View>
-        <Text style={styles.mono} selectable numberOfLines={1}>{connection.url}</Text>
+        <Text style={styles.mono} selectable numberOfLines={1}>{connection.serverUrl}</Text>
         {!!version && <Text style={styles.cardDescription}>Version {version}</Text>}
         <Text style={styles.cardDescription}>This phone: {connection.deviceName}</Text>
       </View>
 
       <View style={styles.card}>
         <Text style={styles.cardLabel}>Status</Text>
-        {status ? (
+        {unreachable ? (
+          <>
+            <Text style={[styles.cardValue, { color: colors.warning }]}>
+              Can't reach {serverLabel(connection)}
+            </Text>
+            {!!lastError && <Text style={styles.cardDescription}>{lastError.message}</Text>}
+          </>
+        ) : status ? (
           <Text style={styles.cardValue}>
             {`${status.books} books · ${status.downloaded} downloaded · ${status.queued} queued`}
           </Text>
         ) : (
-          <Text style={[styles.cardValue, { color: colors.warning }]}>
-            Can't reach {serverLabel(connection)}
-          </Text>
+          <Text style={styles.cardDescription}>Checking…</Text>
         )}
-        {issues.length === 0 && !!status && (
+        {!!licenceWait && <Text style={styles.cardDescription}>{licenceWait}</Text>}
+        {issues.length === 0 && !!status && !unreachable && (
           <Text style={styles.cardDescription}>No health issues.</Text>
         )}
         {issues.map((item) => (

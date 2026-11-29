@@ -10,9 +10,8 @@ import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
 import { providerEntry } from '../../services/providers/registry';
-import { serverClient } from '../../services/server/client';
 import type { AccountPatch, AccountView, ProviderInfo } from '../../services/server/types';
-import { errorText, formatCountdown, formatDateTime, formatRelative } from './serverUi';
+import { errorText, formatCountdown, formatDateTime, formatRelative, useServerClient } from './serverUi';
 
 interface Props {
   account: AccountView;
@@ -33,12 +32,14 @@ export default function ServerAccountCard({
   onSyncStarted,
   onReauth,
 }: Props) {
+  const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const entry = providerEntry(account.provider);
   const [patching, setPatching] = useState<keyof AccountPatch | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const localeName = account.locale
     ? provider?.locales.find((l) => l.code === account.locale)?.name ?? account.locale.toUpperCase()
@@ -51,7 +52,7 @@ export default function ServerAccountCard({
   const patch = async (key: keyof AccountPatch, value: boolean) => {
     setPatching(key);
     try {
-      onChanged(await serverClient.patchAccount(account.id, { [key]: value }));
+      onChanged(await api().updateAccount(account.id, { [key]: value }));
     } catch (e) {
       Alert.alert('Could not update the account', errorText(e));
     } finally {
@@ -62,7 +63,7 @@ export default function ServerAccountCard({
   const syncNow = async () => {
     setSyncing(true);
     try {
-      await serverClient.syncAccount(account.id);
+      await api().syncAccount(account.id);
       onSyncStarted(account.id);
     } catch (e) {
       Alert.alert('Could not start the sync', errorText(e));
@@ -71,10 +72,36 @@ export default function ServerAccountCard({
     }
   };
 
+  const clearCooldown = async () => {
+    setClearing(true);
+    try {
+      onChanged(await api().clearCooldown(account.id));
+    } catch (e) {
+      Alert.alert('Could not clear the cooldown', errorText(e));
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  /** The web UI's warning, word for word. */
+  const confirmClearCooldown = () => {
+    Alert.alert(
+      'Clear the cooldown?',
+      `Audible refused licences for this account${account.cooldownReason ? ` (${account.cooldownReason})` : ''}. `
+        + `LibriSync is waiting ${formatCountdown(cooldownMs / 1000)} more before asking again.\n\n`
+        + 'Requesting licences while Audible is throttling the account is believed to extend the '
+        + 'throttle. Clear it only if you think the throttle has already lifted.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Clear cooldown', style: 'destructive', onPress: clearCooldown },
+      ],
+    );
+  };
+
   const remove = async (deregister: boolean) => {
     setRemoving(true);
     try {
-      await serverClient.deleteAccount(account.id, deregister);
+      await api().deleteAccount(account.id, deregister);
       onRemoved(account.id);
     } catch (e) {
       Alert.alert('Could not remove the account', errorText(e));
@@ -186,7 +213,19 @@ export default function ServerAccountCard({
       )}
 
       {coolingDown && (
-        <Banner tone="warning" title={`Licence cooldown: ${formatCountdown(cooldownMs / 1000)} left`}>
+        <Banner
+          tone="warning"
+          title={`Licence cooldown: ${formatCountdown(cooldownMs / 1000)} left`}
+          action={
+            <Button
+              title="Clear cooldown"
+              onPress={confirmClearCooldown}
+              variant="outlined"
+              state="warning"
+              loading={clearing}
+            />
+          }
+        >
           {`Audible is throttling licence requests${account.cooldownReason ? ` (${account.cooldownReason})` : ''}. `
             + `Downloads for this account resume at ${formatDateTime(account.cooldownUntil)}. `
             + 'Syncing continues as normal.'}

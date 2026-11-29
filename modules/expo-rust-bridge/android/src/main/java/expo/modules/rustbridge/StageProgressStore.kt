@@ -50,6 +50,9 @@ object StageProgressStore {
         entries.remove(asin)
     }
 
+    /** The books the download service is working on right now. */
+    fun activeIds(): Set<String> = entries.keys.toSet()
+
     /**
      * JSON: { "<asin>": { "stage": String, "percentage": Int, "eta_seconds": Long,
      *                     "title"?: String, "speed"?: String }, ... }

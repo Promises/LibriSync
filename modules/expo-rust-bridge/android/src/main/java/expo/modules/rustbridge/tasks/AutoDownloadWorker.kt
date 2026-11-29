@@ -238,7 +238,7 @@ class AutoDownloadWorker(
             val candidates = mutableListOf<Map<String, Any>>()
             var offset = 0
 
-            // Page through the library exactly like ExistingDownloadScanner. The `file_path`
+            // Page through the library exactly like the download folder reconcile. The `file_path`
             // (the "already downloaded" signal) is only populated by the filtered query, and
             // books expose `audible_product_id`/`authors[]`, not `asin`/`author` — the plain
             // getBooks call and the old `download_status` field never carried this data.

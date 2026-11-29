@@ -8,8 +8,9 @@
  * an in-flight task, or a book the download service is working on ⇒ downloading.
  * It doesn't matter whether the book was downloaded in standalone or connected mode.
  *
- * The file itself is not checked for existence (an SAF lookup per row would be slow);
- * a file deleted outside the app reads as on the phone, as in the standalone Library.
+ * The file itself is not checked here (an SAF lookup per row would be slow); the
+ * download folder reconcile (`services/reconcile.ts`) clears the record of a file deleted
+ * outside the app, after which the book reads as not on the phone.
  */
 import {
   getStageProgress,

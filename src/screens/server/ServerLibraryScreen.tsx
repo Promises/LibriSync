@@ -57,6 +57,7 @@ import {
   serverThenPhone,
 } from '../../services/server/actions';
 import { getPhoneStates, type PhoneState } from '../../services/server/phoneState';
+import { subscribeToReconcile } from '../../services/reconcile';
 import type {
   AccountView,
   DeviceWant,
@@ -204,6 +205,12 @@ export default function ServerLibraryScreen() {
     }, [loadAccounts, refreshPhoneStates]),
   );
 
+  // A download folder reconcile linked or cleared books: their phone state changed.
+  useEffect(
+    () => subscribeToReconcile(() => refreshPhoneStates(booksRef.current.map((b) => b.id))),
+    [refreshPhoneStates],
+  );
+
   const loadMore = async () => {
     if (loadingMore || initialLoading || error || books.length >= total) return;
     const id = requestId.current;
@@ -345,7 +352,12 @@ export default function ServerLibraryScreen() {
           break;
         }
         case 'phone':
-          await downloadToPhone(book.id, book);
+          if ((await downloadToPhone(book.id, book)) === 'linked_existing') {
+            Alert.alert(
+              'Already on this phone',
+              `"${book.title}" was already in the download folder, so it was linked instead of downloaded again.`,
+            );
+          }
           break;
         case 'both':
           try {

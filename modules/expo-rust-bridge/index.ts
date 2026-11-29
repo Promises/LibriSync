@@ -314,17 +314,76 @@ export interface DownloadPlan {
   chapters: { title: string; start_ms: number; end_ms: number }[];
 }
 
+// ----------------------------------------------------------------------------
+// Download folder reconcile
+// ----------------------------------------------------------------------------
+
+/** Why a reconcile changed nothing. */
+export type ReconcileAbortReason =
+  /** Another reconcile is running. */
+  | 'busy'
+  /** No download folder has been chosen. */
+  | 'no_directory'
+  /** The app no longer holds a permission for the folder: choose it again. */
+  | 'no_permission'
+  /** The folder is gone or (partly) unreadable — e.g. its SD card is out. */
+  | 'not_accessible'
+  /** Too many books would be marked not downloaded at once; rerun with `confirmMassMissing`. */
+  | 'mass_missing';
+
 /**
- * Existing download directory scan statistics.
+ * A book the reconcile may link a file to (connected mode: one of the server's books).
+ * A `BookView` is accepted as is; the extra fields are recorded in the phone DB when
+ * the book is linked.
  */
-export interface DownloadDirectoryScanStats {
-  files_scanned: number;
-  books_matched: number;
-  books_linked: number;
-  books_already_linked: number;
-  files_unmatched: number;
-  ambiguous_matches: number;
+export interface ReconcileCandidate {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  authors: string[];
+  series?: string | null;
+  seriesSequence?: string | null;
+  /** The book's store. */
+  provider?: string;
+  narrators?: string[];
+  coverUrl?: string | null;
+  lengthMinutes?: number;
+  releaseDate?: string | null;
+}
+
+export interface ReconcileOptions {
+  /** Go ahead even though many books would be marked not downloaded (the user agreed). */
+  confirmMassMissing?: boolean;
+  /** Only check recorded downloads; link nothing (connected, but the server is away). */
+  verifyOnly?: boolean;
+}
+
+export interface ReconcileResult {
+  filesScanned: number;
+  /** Recorded downloads that were checked. */
+  recorded: number;
+  /** Recorded downloads whose file is still there. */
+  alreadyLinked: number;
+  /** Books linked to a file found in the folder. */
+  linked: number;
+  linkedIds: string[];
+  /** Books marked not downloaded — or, when aborted with `mass_missing`, that would be. */
+  missing: number;
+  missingIds: string[];
+  /** Up to 20 of their titles. */
+  missingTitles: string[];
+  /** Recorded downloads whose storage couldn't be checked; left as they are. */
+  unverifiable: number;
+  /** Files that could be more than one book, or a book found in more than one place. */
+  ambiguous: { files: string[]; books: { id: string; title: string }[] }[];
+  unmatchedFiles: number;
+  /** Whether files were matched to books (false for a verify-only run). */
+  discovery: boolean;
   errors: string[];
+  aborted: ReconcileAbortReason | null;
+  /** Something was linked or marked missing: library screens should reload. */
+  changed: boolean;
+  durationMs: number;
 }
 
 // ----------------------------------------------------------------------------
@@ -656,13 +715,34 @@ export interface ExpoRustBridgeModule {
    */
   getDownloadDirectory(): RustResponse<{ directory: string | null }>;
 
-  /**
-   * Scan the download directory and link existing files to synced audiobooks.
-   */
-  scanDownloadDirectory(
+  /** Download folder reconcile; `candidatesJson` is null in standalone mode. */
+  reconcileDownloads(
     dbPath: string,
-    downloadDirectory?: string | null
-  ): Promise<RustResponse<DownloadDirectoryScanStats>>;
+    directory: string | null,
+    candidatesJson: string | null,
+    optionsJson: string | null
+  ): Promise<RustResponse<ReconcileResult>>;
+
+  /** Link a book's files if they already sit where a download would put them. */
+  linkIfAlreadyPresent(
+    dbPath: string,
+    directory: string | null,
+    bookId: string,
+    title: string,
+    expectedFilesJson: string | null
+  ): Promise<RustResponse<{ path: string | null }>>;
+
+  /** Record a LibriSync Server book in the phone DB under the server account. */
+  recordServerBook(dbPath: string, accountId: string, bookJson: string): Promise<RustResponse<{ recorded: boolean }>>;
+
+  /** Schedule the daily download folder reconcile (idempotent). */
+  scheduleDownloadReconcile(): RustResponse<void>;
+
+  /** When a download folder reconcile last ran: epoch ms, 0 = never. */
+  getDownloadReconcileLastRun(): RustResponse<{ last_run_at: number }>;
+
+  /** Android folder picker that needs no pre-registered launcher; null on cancel. */
+  pickDirectoryNative(): Promise<string | null>;
 
   // --------------------------------------------------------------------------
   // Utilities
@@ -1915,14 +1995,77 @@ function getDownloadDirectory(): string | null {
 }
 
 /**
- * Scan the download directory and link existing audio files to synced audiobooks.
+ * Download folder reconcile: check every recorded download still exists (clearing the
+ * ones that don't, without deleting anything) and link audio files in the folder to
+ * books. Call through `src/services/reconcile.ts`, which adds the triggers, connected
+ * mode's candidates and the library refresh.
+ *
+ * @param directory the download folder; null = the one saved natively.
+ * @param candidates connected mode: the server's books; omit for the phone's library.
  */
-async function scanDownloadDirectory(
+async function reconcileDownloads(
   dbPath: string,
-  downloadDirectory?: string | null
-): Promise<DownloadDirectoryScanStats> {
-  const response = await NativeModule!.scanDownloadDirectory(dbPath, downloadDirectory ?? null);
+  directory: string | null,
+  candidates: ReconcileCandidate[] | null,
+  options: ReconcileOptions = {},
+): Promise<ReconcileResult> {
+  const response = await NativeModule!.reconcileDownloads(
+    dbPath,
+    directory,
+    candidates ? JSON.stringify(candidates) : null,
+    JSON.stringify(options),
+  );
   return unwrapResult(response);
+}
+
+/**
+ * Before downloading a book: if its files are already where a download would put them
+ * (the naming pattern's folder), link them and return the path; otherwise null. With
+ * the server's file list (`expectedFiles`) multi-file books qualify too. The book must
+ * be in the phone DB.
+ */
+async function linkIfAlreadyPresent(
+  dbPath: string,
+  directory: string | null,
+  bookId: string,
+  title: string,
+  expectedFiles: { name: string; size: number }[] | null,
+): Promise<string | null> {
+  const response = await NativeModule!.linkIfAlreadyPresent(
+    dbPath,
+    directory,
+    bookId,
+    title,
+    expectedFiles ? JSON.stringify(expectedFiles) : null,
+  );
+  return unwrapResult(response).path;
+}
+
+/** Record a LibriSync Server book (a `BookView`) in the phone DB, as a download would. */
+async function recordServerBook(dbPath: string, accountId: string, book: object): Promise<void> {
+  unwrapResult(await NativeModule!.recordServerBook(dbPath, accountId, JSON.stringify(book)));
+}
+
+/** Schedule the daily download folder reconcile. Safe to call on every start. */
+function scheduleDownloadReconcile(): void {
+  const response = NativeModule!.scheduleDownloadReconcile();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to schedule the download folder check');
+  }
+}
+
+/** When a download folder reconcile last ran (epoch ms; 0 = never). */
+function getDownloadReconcileLastRun(): number {
+  return unwrapResult(NativeModule!.getDownloadReconcileLastRun()).last_run_at;
+}
+
+/**
+ * Android folder picker that doesn't depend on an ActivityResultLauncher registered at
+ * startup (see `src/utils/pickDirectory.ts`). Resolves with the tree URI, holding a
+ * persisted read/write permission, or null when cancelled.
+ */
+function pickDirectoryNative(): Promise<string | null> {
+  return NativeModule!.pickDirectoryNative();
 }
 
 /**
@@ -2833,7 +2976,12 @@ export {
   syncPodcastEpisodes,
   setDownloadDirectory,
   getDownloadDirectory,
-  scanDownloadDirectory,
+  reconcileDownloads,
+  linkIfAlreadyPresent,
+  recordServerBook,
+  scheduleDownloadReconcile,
+  getDownloadReconcileLastRun,
+  pickDirectoryNative,
   getBooks,
   getBooksWithFilters,
   getAllSeries,

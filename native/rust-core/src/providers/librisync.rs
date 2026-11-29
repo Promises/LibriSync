@@ -265,6 +265,24 @@ impl LibrisyncProvider {
     }
 }
 
+/// Record a server book (a `BookView`-shaped JSON object) in the phone DB, exactly as a
+/// download through this provider would, linked to the connected server's account.
+///
+/// Used where the phone adopts a server book without downloading it: the download
+/// folder reconcile found its files already on the phone, so the completed task it
+/// creates needs a book row to belong to. Only `id` and `title` are required.
+pub async fn record_server_book(db: &Database, book: Value, account_id: &str) -> Result<()> {
+    if account_id.trim().is_empty() {
+        return Err(LibationError::InvalidInput("Missing account id".into()));
+    }
+    let book: ServerBook = serde_json::from_value(book)
+        .map_err(|e| LibationError::InvalidInput(format!("Invalid server book: {e}")))?;
+    if book.id.trim().is_empty() || book.title.trim().is_empty() {
+        return Err(LibationError::InvalidInput("A server book needs an id and a title".into()));
+    }
+    LibrisyncProvider::record_book(db, &book, account_id).await
+}
+
 fn has_header(headers: &Headers, name: &str) -> bool {
     headers.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
@@ -637,6 +655,36 @@ mod tests {
             }
             other => panic!("unexpected part {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn record_server_book_stores_a_compact_book_under_its_store_and_is_idempotent() {
+        let db = Database::new_in_memory().await.unwrap();
+        let book = json!({
+            "id": "chirp_42",
+            "title": "Found On The Phone",
+            "authors": ["Ann Author"],
+            "series": "Saga",
+            "seriesSequence": "2",
+            "provider": "chirp"
+        });
+
+        record_server_book(&db, book.clone(), "librisync:dev1").await.unwrap();
+        record_server_book(&db, book, "librisync:dev1").await.unwrap();
+
+        let rows = book_rows(&db, "chirp_42").await;
+        assert_eq!(rows.len(), 1, "a second record must reuse the row");
+        assert_eq!(rows[0].1.as_deref(), Some("chirp"));
+        let stored = queries::find_book_by_asin(db.pool(), "chirp_42").await.unwrap().unwrap();
+        assert_eq!(stored.title, "Found On The Phone");
+    }
+
+    #[tokio::test]
+    async fn record_server_book_rejects_a_book_without_id_or_title() {
+        let db = Database::new_in_memory().await.unwrap();
+        assert!(record_server_book(&db, json!({"id": "", "title": "X"}), "a").await.is_err());
+        assert!(record_server_book(&db, json!({"id": "B0X"}), "a").await.is_err());
+        assert!(record_server_book(&db, json!({"id": "B0X", "title": "X"}), " ").await.is_err());
     }
 
     #[tokio::test]

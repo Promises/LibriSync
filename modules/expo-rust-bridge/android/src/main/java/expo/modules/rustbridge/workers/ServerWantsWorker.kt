@@ -5,18 +5,16 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
+import expo.modules.rustbridge.DownloadDirectorySettings
 import expo.modules.rustbridge.DownloadService
-import expo.modules.rustbridge.ExistingDownloadScanner
 import expo.modules.rustbridge.ExpoRustBridgeModule
-import expo.modules.rustbridge.ServerModeState
+import expo.modules.rustbridge.ServerApi
+import expo.modules.rustbridge.StageProgressStore
+import expo.modules.rustbridge.reconcile.DownloadReconciler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 
 /**
  * Connected mode's "server + phone": pulls the books this device wants onto the phone
@@ -26,7 +24,10 @@ import java.net.URLEncoder
  *  1. `GET /api/v1/devices/me/wants`;
  *  2. a want whose book is already saved on the phone (a completed local task **with**
  *     an output path — the rule the Library uses) is done: `DELETE` it;
- *  3. a `ready` want is enqueued through the generic provider path
+ *  3. a `ready` want whose files are already in the download folder, where a download
+ *     would put them (`DownloadReconciler.linkIfAlreadyPresent`), is linked instead of
+ *     downloaded, and its want deleted;
+ *  4. any other `ready` want is enqueued through the generic provider path
  *     (`DownloadService.enqueueProviderBook("librisync", …)`), whose plan comes from the
  *     Rust `librisync` provider. The service ignores a book it is already working on, so
  *     a run that overlaps an earlier one's download doesn't duplicate it.
@@ -50,35 +51,19 @@ class ServerWantsWorker(
     companion object {
         private const val TAG = "ServerWantsWorker"
         private const val PROVIDER = "librisync"
-        private const val TIMEOUT_MS = 15_000
     }
 
-    private class HttpStatusException(val status: Int, message: String) : IOException(message)
-
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val accountId = ServerModeState.connectedAccountId(applicationContext)
-        if (accountId == null) {
-            Log.d(TAG, "Not connected to a LibriSync Server; nothing to do")
+        val server = ServerApi.connect(applicationContext)
+        if (server == null) {
+            Log.d(TAG, "Not connected to a LibriSync Server (or no credentials); nothing to do")
             return@withContext Result.success()
         }
-
         val dbPath = AppPaths.databasePath(applicationContext)
-        val accountJson = loadAccount(dbPath, accountId)
-        if (accountJson == null) {
-            Log.w(TAG, "Connected account $accountId not found; skipping")
-            return@withContext Result.success()
-        }
-        val identity = JSONObject(accountJson).optJSONObject("identity")
-        val serverUrl = identity?.optString("server_url").orEmpty().trimEnd('/')
-        val token = identity?.optString("device_token").orEmpty()
-        if (serverUrl.isEmpty() || token.isEmpty()) {
-            Log.w(TAG, "Connected account has no server URL or token; skipping")
-            return@withContext Result.success()
-        }
 
         val wants = try {
-            parseWants(request("GET", "$serverUrl/api/v1/devices/me/wants", token))
-        } catch (e: HttpStatusException) {
+            parseWants(server.get("/devices/me/wants"))
+        } catch (e: ServerApi.HttpStatusException) {
             // 401: the device was revoked. Nothing to retry until the user reconnects.
             Log.w(TAG, "Fetching wants failed: ${e.message}")
             return@withContext if (e.status == 401) Result.success() else Result.retry()
@@ -88,32 +73,41 @@ class ServerWantsWorker(
         }
         if (wants.isEmpty()) return@withContext Result.success()
 
-        val outputDirectory = ExistingDownloadScanner.getSavedDownloadDirectory(applicationContext)
+        val outputDirectory = DownloadDirectorySettings.get(applicationContext)
         var enqueued = 0
         var completed = 0
+        var adopted = 0
 
         for (want in wants) {
             val bookId = want.optString("bookId")
             if (bookId.isBlank()) continue
             try {
                 if (isSavedOnPhone(dbPath, bookId)) {
-                    request("DELETE", "$serverUrl/api/v1/devices/me/wants/${encode(bookId)}", token)
+                    server.removeWant(bookId)
                     completed++
                     continue
                 }
                 if (!want.optBoolean("ready")) continue
-                if (outputDirectory.isNullOrBlank()) {
+                if (outputDirectory == null) {
                     Log.w(TAG, "No download directory chosen; can't pull $bookId")
                     continue
                 }
 
-                val book = JSONObject(request("GET", "$serverUrl/api/v1/books/${encode(bookId)}", token))
+                val book = server.book(bookId)
+                val title = book.optString("title").ifBlank { bookId }
+                val downloading = bookId in StageProgressStore.activeIds()
+                if (!downloading && linkExisting(server, dbPath, outputDirectory, bookId, title, book)) {
+                    server.removeWant(bookId)
+                    adopted++
+                    continue
+                }
+
                 DownloadService.enqueueProviderBook(
                     context = applicationContext,
                     provider = PROVIDER,
-                    accountJson = accountJson,
+                    accountJson = server.accountJson,
                     itemRef = bookId,
-                    title = book.optString("title").ifBlank { bookId },
+                    title = title,
                     author = joinStrings(book.optJSONArray("authors")),
                     outputDirectory = outputDirectory,
                     optionsJson = "{}"
@@ -125,20 +119,44 @@ class ServerWantsWorker(
             }
         }
 
-        Log.d(TAG, "Wants: ${wants.size} total, $enqueued enqueued, $completed done and removed")
+        Log.d(TAG, "Wants: ${wants.size} total, $enqueued enqueued, $adopted already on the phone, $completed done and removed")
         Result.success()
     }
 
-    private fun loadAccount(dbPath: String, accountId: String): String? {
-        val params = JSONObject().apply {
+    /**
+     * The book's files are already where a download would put them: link them instead of
+     * downloading again. Any doubt (or failure) answers false and the book downloads.
+     */
+    private fun linkExisting(
+        server: ServerApi,
+        dbPath: String,
+        outputDirectory: String,
+        bookId: String,
+        title: String,
+        book: JSONObject,
+    ): Boolean = try {
+        // The expected path is built from the book's metadata, so record it first, as a
+        // download would.
+        val record = JSONObject().apply {
             put("db_path", dbPath)
-            put("account_id", accountId)
+            put("account_id", server.accountId)
+            put("book", book)
         }
-        val result = JSONObject(ExpoRustBridgeModule.nativeGetAccount(params.toString()))
-        if (!result.optBoolean("success")) return null
-        val data = result.optJSONObject("data") ?: return null
-        if (data.isNull("account")) return null
-        return data.optString("account").takeIf { it.isNotBlank() && it != "null" }
+        val recorded = JSONObject(ExpoRustBridgeModule.nativeRecordServerBook(record.toString()))
+        if (!recorded.optBoolean("success")) {
+            false
+        } else {
+            val files = server.bookFiles(bookId).optJSONArray("files") ?: JSONArray()
+            val expected = (0 until files.length()).mapNotNull { i ->
+                files.optJSONObject(i)?.let { it.optString("name") to it.optLong("size", -1L) }
+            }.filter { it.first.isNotBlank() }
+            DownloadReconciler.linkIfAlreadyPresent(
+                applicationContext, dbPath, outputDirectory, bookId, title, expected.ifEmpty { null },
+            ) != null
+        }
+    } catch (e: Exception) {
+        Log.d(TAG, "Existing-file check for $bookId skipped: ${e.message}")
+        false
     }
 
     /** The book's latest completed task has an output path: the finalize step wrote it. */
@@ -160,29 +178,6 @@ class ServerWantsWorker(
         else JSONObject(trimmed).optJSONArray("items") ?: JSONArray()
         return (0 until array.length()).mapNotNull { array.optJSONObject(it) }
     }
-
-    private fun request(method: String, url: String, token: String): String {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
-            setRequestProperty("Authorization", "Bearer $token")
-            setRequestProperty("Accept", "application/json")
-        }
-        try {
-            val status = connection.responseCode
-            if (status !in 200..299) {
-                val error = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                throw HttpStatusException(status, "$method $url → $status ${error.take(200)}")
-            }
-            return connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun encode(value: String): String =
-        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun joinStrings(array: JSONArray?): String {
         if (array == null) return ""

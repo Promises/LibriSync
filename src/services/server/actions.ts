@@ -12,16 +12,19 @@
  * no download directory, no notification permission). Server refusals come through as
  * the client's `ServerApiError` (e.g. `409 account_cooldown` from `getOnServer`).
  */
+import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
   clearBookDownloadState,
   enqueueProviderDownload,
   initializeDatabase,
+  linkIfAlreadyPresent,
   listDownloadTasks,
+  recordServerBook,
   requestNotificationPermission,
   runServerWantsNow,
 } from '../../../modules/expo-rust-bridge';
-import type { EnqueueStatus } from '../../../modules/expo-rust-bridge';
+import type { Account, EnqueueStatus } from '../../../modules/expo-rust-bridge';
 import { getDatabasePath } from '../../utils/appPaths';
 import { isActiveTask, taskPerBook } from '../downloadTasks';
 import { getServerAccount, getServerClient } from './connection';
@@ -56,15 +59,53 @@ export async function getOnServer(id: string, force = false): Promise<QueueItem>
 }
 
 /**
+ * How "Download to phone" ended: enqueued (the service's status), or `linked_existing`
+ * when the book's files were already in the download folder and were linked instead.
+ */
+export type PhoneDownloadOutcome = EnqueueStatus | 'linked_existing';
+
+/**
+ * The cheap check before downloading a book to the phone: are its files already where a
+ * download would put them (the naming pattern's folder), e.g. from before a reinstall or
+ * from standalone mode? Then link them rather than download them again. Needs the
+ * book in the phone DB to build the path, so it is recorded first, as a download would.
+ * Any doubt or failure answers false, and the caller downloads.
+ */
+async function linkFilesAlreadyOnPhone(
+  client: ServerClient,
+  account: Account,
+  dbPath: string,
+  downloadDir: string,
+  book: BookView,
+): Promise<boolean> {
+  if (Platform.OS !== 'android') return false;
+  try {
+    await recordServerBook(dbPath, account.account_id, book);
+    const files = await client.bookFiles(book.id);
+    const linked = await linkIfAlreadyPresent(dbPath, downloadDir, book.id, book.title, files.files);
+    if (!linked) return false;
+    // The phone has it now; a "server + phone" want for it is done.
+    await client.removeWant(book.id).catch(() => undefined);
+    return true;
+  } catch (error) {
+    console.warn('[server/actions] Existing-file check skipped:', error);
+    return false;
+  }
+}
+
+/**
  * Download a book the server already has onto this phone, through the generic provider
  * path: the Rust `librisync` provider fetches the device plan and records the book, the
  * Kotlin engine executes it (notification, Downloads screen, Library state as for any
  * provider). Pass the `BookView` when you have it, to save a request for title/author.
  *
+ * If the book's files are already in the download folder (where a download would put
+ * them), they are linked instead and nothing is downloaded (`linked_existing`).
+ *
  * The server answering `409 not_on_server` surfaces as a rejected enqueue with that
  * message — call this only for books whose server status is `downloaded`.
  */
-export async function downloadToPhone(id: string, book?: BookView): Promise<EnqueueStatus> {
+export async function downloadToPhone(id: string, book?: BookView): Promise<PhoneDownloadOutcome> {
   const client = await requireClient();
   const account = await getServerAccount();
   if (!account) {
@@ -78,12 +119,6 @@ export async function downloadToPhone(id: string, book?: BookView): Promise<Enqu
       'Choose a download folder in Settings first.',
     );
   }
-  if (!(await requestNotificationPermission())) {
-    throw new ServerActionError(
-      'notification_permission',
-      'Allow notifications to see download progress.',
-    );
-  }
 
   const details = book ?? (await client.getBook(id));
 
@@ -93,6 +128,17 @@ export async function downloadToPhone(id: string, book?: BookView): Promise<Enqu
   const existing = taskPerBook(listDownloadTasks(dbPath)).get(id);
   if (existing && !isActiveTask(existing) && existing.status !== 'completed') {
     await clearBookDownloadState(dbPath, id, false);
+  }
+
+  if (await linkFilesAlreadyOnPhone(client, account, dbPath, downloadDir, details)) {
+    return 'linked_existing';
+  }
+
+  if (!(await requestNotificationPermission())) {
+    throw new ServerActionError(
+      'notification_permission',
+      'Allow notifications to see download progress.',
+    );
   }
 
   return enqueueProviderDownload(

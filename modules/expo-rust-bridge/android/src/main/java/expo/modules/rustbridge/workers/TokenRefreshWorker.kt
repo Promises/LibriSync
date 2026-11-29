@@ -69,9 +69,11 @@ class TokenRefreshWorker(
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database
+            // Load account from SQLite database. Only Audible tokens refresh; scoped so a
+            // store or LibriSync Server account is never handed to Audible's token endpoint.
             val getAccountParams = JSONObject().apply {
                 put("db_path", dbPath)
+                put("provider", "audible")
             }
             val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
             val accountResultObj = JSONObject(accountResultJson)

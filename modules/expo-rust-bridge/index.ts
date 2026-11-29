@@ -134,8 +134,14 @@ export interface Locale {
 /**
  * Which audiobook source an account belongs to. Matches the Rust `ProviderId`
  * and the `Accounts.provider` / `Books.source` column values.
+ *
+ * `librisync` is a LibriSync Server the phone is connected to (connected mode), not a
+ * store: its account is never shown in store lists — see {@link isStoreAccount}.
  */
-export type ProviderId = 'audible' | 'librivox' | 'librofm' | 'chirp';
+export type ProviderId = 'audible' | 'librivox' | 'librofm' | 'chirp' | 'librisync';
+
+/** A real audiobook source — every {@link ProviderId} but the LibriSync Server. */
+export type StoreProviderId = Exclude<ProviderId, 'librisync'>;
 
 /**
  * User account with credentials and identity information.
@@ -158,6 +164,25 @@ export interface Account {
 /** The provider an account belongs to, defaulting legacy rows to Audible. */
 export function accountProvider(account: Pick<Account, 'provider'>): ProviderId {
   return account.provider ?? 'audible';
+}
+
+/**
+ * Whether an account is a store account the user manages on the phone. False for the
+ * LibriSync Server's pseudo-account, which must never appear in store account lists,
+ * the provider picker, account filters or "Sync All".
+ */
+export function isStoreAccount(account: Pick<Account, 'provider'>): boolean {
+  return accountProvider(account) !== 'librisync';
+}
+
+/**
+ * Whether an `Accounts.account_id` is a LibriSync Server's pseudo-account
+ * (`librisync:<deviceId>`, set by the Rust provider). Books downloaded from a server are
+ * linked to it, so code that picks a book's owning account to talk to a *store* must
+ * skip these ids.
+ */
+export function isServerAccountId(accountId: string): boolean {
+  return accountId.startsWith('librisync:');
 }
 
 /**
@@ -1025,6 +1050,14 @@ export interface ExpoRustBridgeModule {
    * Cancel all background workers.
    */
   cancelAllBackgroundTasks(): RustResponse<{ success: boolean }>;
+
+  /** Connected mode: record (or, with null, clear) the connected server account. */
+  setServerConnection(accountId: string | null): RustResponse<void>;
+  /** Connected mode: the native view of the connection. */
+  getServerConnection(): RustResponse<{ account_id: string | null }>;
+  /** Connected mode: run the wants worker once now. No-op when not connected. */
+  runServerWantsNow(): RustResponse<void>;
+
   cancelAllDownloads(): RustResponse<{ cancelled: number }>;
   cancelAllProcesses(): RustResponse<{ cancelled: number }>;
 
@@ -2628,6 +2661,40 @@ function cancelAllBackgroundTasks(): void {
   }
 }
 
+// ============================================================================
+// Connected mode (LibriSync Server)
+// ============================================================================
+
+/**
+ * Tell the native side the phone is connected to a LibriSync Server as `accountId`
+ * (or, with null, that it no longer is). Pauses / resumes the native sync and
+ * auto-download workers and schedules / cancels the wants worker. Call through
+ * `src/services/server/connection.ts`, not directly.
+ */
+function setServerConnection(accountId: string | null): void {
+  const response = NativeModule!.setServerConnection(accountId);
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to update the server connection');
+  }
+}
+
+/** The connected server account id the native side knows about, or null. */
+function getServerConnectionAccountId(): string | null {
+  const response = NativeModule!.getServerConnection();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to read the server connection');
+  }
+  return response.data?.account_id ?? null;
+}
+
+/** Pull ready "server + phone" books now (the app came to the foreground). */
+function runServerWantsNow(): void {
+  const response = NativeModule!.runServerWantsNow();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to check server wants');
+  }
+}
+
 /**
  * Master stop — cancel all downloads only (leaves scheduled sync/token work running).
  * @returns number of persistent download tasks cancelled
@@ -2829,6 +2896,10 @@ export {
   cancelLibrarySync,
   cancelAllBackgroundTasks,
   cancelAllDownloads,
+  // Connected mode
+  setServerConnection,
+  getServerConnectionAccountId,
+  runServerWantsNow,
   cancelAllProcesses,
   getTokenRefreshStatus,
   getLibrarySyncStatus,

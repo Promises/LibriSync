@@ -1616,6 +1616,56 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    // ============================================================================
+    // CONNECTED MODE (LibriSync Server)
+    // ============================================================================
+
+    /**
+     * Record that the phone is connected to a LibriSync Server as `accountId` (the
+     * `librisync:<deviceId>` account), or — with null — that it no longer is.
+     *
+     * Connected pauses every phone-side sync / auto-download path (they consult
+     * [ServerModeState]) and schedules the wants worker; disconnected undoes both.
+     */
+    Function("setServerConnection") { accountId: String? ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        if (accountId.isNullOrBlank()) {
+          ServerModeState.clear(context)
+          WorkerScheduler.cancelServerWants(context)
+        } else {
+          ServerModeState.setConnected(context, accountId)
+          WorkerScheduler.scheduleServerWants(context)
+        }
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** The native view of connected mode: `{ account_id: String | null }`. */
+    Function("getServerConnection") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("account_id" to ServerModeState.connectedAccountId(context)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** Run the wants worker once now (the app came to the foreground). No-op if not connected. */
+    Function("runServerWantsNow") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        if (ServerModeState.isStandalonePaused(context)) {
+          WorkerScheduler.runServerWantsNow(context)
+        }
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
     /**
      * Master stop — cancel all downloads only: cancel every Rust download row (active, queued,
      * paused) and tear down the foreground download engine (abort conversions, clear queues +

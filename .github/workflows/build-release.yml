@@ -43,12 +43,15 @@ jobs:
           VERSION=${VERSION%-play}   # Remove '-play' suffix if present
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-          # Play Store builds don't get the update checker
+          # Play Store builds don't get the update checker, nor connected mode
+          # (server/CONNECTED_MODE.md: off on Play until the owner decides).
           if [[ "$TAG" == *-play ]]; then
             echo "github_release=false" >> $GITHUB_OUTPUT
+            echo "server_mode=false" >> $GITHUB_OUTPUT
             echo "Building Play Store version: $VERSION"
           else
             echo "github_release=true" >> $GITHUB_OUTPUT
+            echo "server_mode=true" >> $GITHUB_OUTPUT
             echo "Building GitHub version: $VERSION"
           fi
 
@@ -89,6 +92,7 @@ jobs:
           BUILD_TYPE: release
           APP_VERSION: ${{ steps.version.outputs.version }}
           GITHUB_RELEASE: ${{ steps.version.outputs.github_release }}
+          ENABLE_SERVER_MODE: ${{ steps.version.outputs.server_mode }}
           KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}

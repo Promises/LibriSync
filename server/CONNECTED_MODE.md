@@ -170,6 +170,18 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
   Download Folder**, which shows the summary and, on `mass_missing`, asks "N books no
   longer found — mark them as not downloaded?" and reruns confirmed. Automatic runs never
   confirm. Library screens reload after a run that changed something.
+- **Details.** Every run except a refused `busy` one (app or daily worker) overwrites
+  `files/last-download-scan.json` (`reconcile/DownloadScanReport.kt`): when, mode
+  (`standalone` / `server` / `verifyOnly`), folder, abort reason, counts, and lists of
+  linked / missing / ambiguous (each candidate with its matcher score) / unmatched /
+  duplicates / present / unverifiable (with reason), each capped at 2000 with a
+  `truncated` flag. `last-download-scan-summary.json` holds the same without lists for
+  the Settings row. Bridge: `getLastDownloadScan()` / `getLastDownloadScanSummary()`.
+  **Duplicates** are report-only: a book whose recorded file plus confident matches (or
+  confident matches alone — then it isn't linked) lie in more than one folder; files of
+  one book in one folder are one copy, so two copies loose in the folder root aren't told
+  apart. Shown by **Settings → Storage → Scan Download Folder → View details**
+  (`DownloadScanScreen`), also reachable from the scan result alert's "Details".
 - **No re-download over existing files.** "Download to phone" and the wants worker first
   record the book and look in the folder the naming pattern would use: the server's files
   by name **and size** (all of them for a multi-file book) → linked instead of

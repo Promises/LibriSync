@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, Switch, Alert, Platform, Linking, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
 import * as Updates from 'expo-updates';
 import Constants from 'expo-constants';
 import { useStyles } from '../hooks/useStyles';
@@ -25,6 +26,7 @@ import {
   getDownloadReconcileLastRun,
   ExpoRustBridge,
 } from '../../modules/expo-rust-bridge';
+import type { DownloadScanSummary } from '../../modules/expo-rust-bridge';
 import { getDatabaseFiles, getDatabasePath } from '../utils/appPaths';
 import { useProviders } from '../contexts/ProvidersContext';
 import { BOOK_SOURCES } from '../services/providers/registry';
@@ -33,7 +35,15 @@ import { getLastSyncReport } from '../services/diagnostics';
 import { checkForUpdate, isGithubReleaseBuild, type UpdateInfo } from '../utils/versionCheck';
 import { isServerModeEnabled } from '../config/serverMode';
 import ServerSettingsSection from '../components/server/ServerSettingsSection';
-import { describeAbort, describeReconcile, runReconcile, type ReconcileTrigger } from '../services/reconcile';
+import {
+  describeAbort,
+  describeReconcile,
+  loadLastScanSummary,
+  runReconcile,
+  summarizeScan,
+  type ReconcileTrigger,
+} from '../services/reconcile';
+import { formatRelative } from '../components/server/serverUi';
 import { pickDirectory, pickDirectoryUri } from '../utils/pickDirectory';
 
 const DOWNLOAD_PATH_KEY = 'download_path';
@@ -67,6 +77,7 @@ export default function SettingsScreen({ navigation }: any) {
   const [isLoading, setIsLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [lastScanAt, setLastScanAt] = useState(0);
+  const [lastScan, setLastScan] = useState<DownloadScanSummary | null>(null);
 
   // Sync settings
   const [syncFrequency, setSyncFrequency] = useState<SyncFrequency>('manual');
@@ -82,10 +93,16 @@ export default function SettingsScreen({ navigation }: any) {
   // Update check
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
+  // The last folder scan can change while away: the details screen, or the daily check.
+  useFocusEffect(
+    useCallback(() => {
+      refreshLastScan();
+    }, []),
+  );
+
   // Load saved settings on mount
   useEffect(() => {
     loadSettings();
-    refreshLastScan();
   }, []);
 
   // Check for updates on GitHub release builds
@@ -182,7 +199,12 @@ export default function SettingsScreen({ navigation }: any) {
     } catch (error) {
       console.warn('[Settings] Could not read the last folder scan time:', error);
     }
+    loadLastScanSummary()
+      .then(setLastScan)
+      .catch((error) => console.warn('[Settings] Could not read the last folder scan:', error));
   };
+
+  const openScanDetails = () => navigation.navigate('DownloadScan');
 
   /**
    * Reconcile the download folder and report the outcome in one alert (prefixed by
@@ -209,6 +231,7 @@ export default function SettingsScreen({ navigation }: any) {
             'Nothing is deleted. If the folder was moved or its storage removed, cancel and fix that first.',
           [
             { text: 'Cancel', style: 'cancel' },
+            { text: 'Details', onPress: openScanDetails },
             {
               text: 'Mark Not Downloaded',
               style: 'destructive',
@@ -219,7 +242,14 @@ export default function SettingsScreen({ navigation }: any) {
       } else if (result.aborted) {
         Alert.alert(intro ? 'Download Folder Set' : 'Scan Not Possible', prefix + describeAbort(result.aborted));
       } else {
-        Alert.alert(intro ? 'Download Folder Set' : 'Download Folder Scanned', prefix + describeReconcile(result));
+        Alert.alert(
+          intro ? 'Download Folder Set' : 'Download Folder Scanned',
+          prefix + describeReconcile(result),
+          [
+            { text: 'Details', onPress: openScanDetails },
+            { text: 'OK', style: 'cancel' },
+          ],
+        );
       }
     } catch (error: any) {
       console.error('[Settings] Download folder scan failed:', error);
@@ -248,8 +278,13 @@ export default function SettingsScreen({ navigation }: any) {
     }
   };
 
-  const formatLastScan = (at: number): string =>
-    at > 0 ? `Last scan: ${new Date(at).toLocaleString()}` : 'Not scanned yet';
+  /** "Last scan: 3 h ago · 2 found · 1 unclear"; scans before details were saved show only when. */
+  const formatLastScan = (): string => {
+    const at = lastScan?.startedAt ?? lastScanAt;
+    if (at <= 0) return 'Not scanned yet';
+    const when = formatRelative(new Date(at).toISOString(), Date.now());
+    return lastScan ? `Last scan: ${when} · ${summarizeScan(lastScan)}` : `Last scan: ${when}`;
+  };
 
   const handleVersionTap = async () => {
     const now = Date.now();
@@ -828,14 +863,23 @@ export default function SettingsScreen({ navigation }: any) {
 
           {Platform.OS === 'android' && (
             <View style={styles.settingItem}>
-              <View style={styles.settingInfo}>
+              <TouchableOpacity
+                style={styles.settingInfo}
+                onPress={openScanDetails}
+                accessibilityRole="button"
+                accessibilityHint="Shows what the last scan found"
+              >
                 <Text style={styles.settingLabel}>Scan Download Folder</Text>
                 <Text style={styles.settingDescription}>
                   Find books already in the folder, and notice downloads that were deleted.
                   Files are never changed.
                 </Text>
-                <Text style={styles.settingMeta}>{formatLastScan(lastScanAt)}</Text>
-              </View>
+                <Text style={styles.settingMeta}>{formatLastScan()}</Text>
+                <View style={styles.detailsLinkRow}>
+                  <Text style={styles.detailsLinkText}>View details</Text>
+                  <Ionicons name="chevron-forward" size={14} color={colors.accent} />
+                </View>
+              </TouchableOpacity>
               <TouchableOpacity
                 style={styles.button}
                 onPress={() => scanDownloadFolder('manual')}
@@ -1234,6 +1278,16 @@ const createStyles = (theme: Theme) => ({
     ...theme.typography.caption,
     marginTop: theme.spacing.xs,
     color: theme.colors.textSecondary,
+  },
+  detailsLinkRow: {
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    marginTop: theme.spacing.xs,
+  },
+  detailsLinkText: {
+    ...theme.typography.caption,
+    color: theme.colors.accent,
+    fontWeight: '600' as const,
   },
   settingHint: {
     ...theme.typography.caption,

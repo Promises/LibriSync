@@ -168,8 +168,123 @@ class DownloadMatchingTest {
         )
         val plan = DiscoveryPlanner.plan(files, matcher, emptySet(), emptyMap(), emptySet())
         assertTrue(plan.links.isEmpty())
-        assertEquals(1, plan.ambiguous.size)
-        assertEquals(listOf("B000000002"), plan.ambiguous[0].bookIds)
+        assertTrue(plan.ambiguous.isEmpty())
+        val duplicates = DuplicateFinder.find(plan.matches, emptyMap(), emptySet())
+        assertEquals(
+            listOf(Duplicate("B000000002", listOf("Backup/Frank Herbert/Dune/Dune.m4b", "Frank Herbert/Dune/Dune.m4b"), linked = false)),
+            duplicates,
+        )
+    }
+
+    @Test
+    fun anUnclearMatchCarriesEachCandidatesScore() {
+        val plan = DiscoveryPlanner.plan(
+            listOf(file("Andy Weir/Project Hail Mary/Project Hail Mary.m4b")), matcher, emptySet(), emptyMap(), emptySet(),
+        )
+        val unclear = plan.ambiguous.single()
+        assertEquals("Andy Weir/Project Hail Mary/Project Hail Mary.m4b", unclear.file.displayPath)
+        assertEquals(setOf("B000000004", "9781234567897"), unclear.candidates.map { it.bookId }.toSet())
+        // Same title, same author: identical scores, which is why it can't be called.
+        assertEquals(1, unclear.candidates.map { it.score }.toSet().size)
+        assertTrue(unclear.candidates.all { it.score >= ReconcileMatcher.MIN_MATCH_SCORE })
+    }
+
+    @Test
+    fun unmatchedFilesAreNamed() {
+        val plan = DiscoveryPlanner.plan(listOf(file("random.mp3")), matcher, emptySet(), emptyMap(), emptySet())
+        assertEquals(listOf("random.mp3"), plan.unmatched.map { it.displayPath })
+    }
+
+    // ---- duplicates -----------------------------------------------------------------
+
+    @Test
+    fun aPresentBookWithACopyInAnotherFolderIsADuplicate() {
+        val recorded = file("Frank Herbert/Dune/Dune.m4b", key = "linked")
+        val copy = file("Old/Dune.m4b")
+        val plan = DiscoveryPlanner.plan(
+            listOf(recorded, copy), matcher,
+            linkedFileKeys = setOf("linked"),
+            linkedFolders = mapOf("Frank Herbert/Dune" to "B000000002"),
+            skipBookIds = setOf("B000000002"),
+        )
+        // Nothing changes for it…
+        assertTrue(plan.links.isEmpty())
+        // …but it is reported, the recorded file first.
+        val duplicates = DuplicateFinder.find(
+            plan.matches,
+            mapOf("B000000002" to RecordedPlace(DuplicateFinder.placeOf(recorded), recorded.displayPath)),
+            emptySet(),
+        )
+        assertEquals(
+            listOf(Duplicate("B000000002", listOf("Frank Herbert/Dune/Dune.m4b", "Old/Dune.m4b"), linked = true)),
+            duplicates,
+        )
+    }
+
+    @Test
+    fun chaptersInOneFolderAreOneCopy() {
+        val folder = "Dennis E. Taylor/Bobiverse 3 - All These Worlds"
+        val first = file("$folder/1 - One.mp3", key = "first")
+        val plan = DiscoveryPlanner.plan(
+            listOf(first, file("$folder/2 - Two.mp3"), file("$folder/3 - Three.mp3")), matcher,
+            linkedFileKeys = setOf("first"),
+            linkedFolders = mapOf(folder to "B000000001"),
+            skipBookIds = setOf("B000000001"),
+        )
+        val recorded = mapOf("B000000001" to RecordedPlace(DuplicateFinder.placeOf(first), first.displayPath))
+        assertTrue(DuplicateFinder.find(plan.matches, recorded, emptySet()).isEmpty())
+    }
+
+    @Test
+    fun aRecordedFileOutsideTheFolderPlusACopyInsideIsADuplicate() {
+        val plan = DiscoveryPlanner.plan(listOf(file("Frank Herbert/Dune/Dune.m4b")), matcher, emptySet(), emptyMap(), setOf("B000000002"))
+        val duplicates = DuplicateFinder.find(
+            plan.matches, mapOf("B000000002" to RecordedPlace("outside:old", "Old Audiobooks/Dune.m4b")), emptySet(),
+        )
+        assertEquals(listOf("Old Audiobooks/Dune.m4b", "Frank Herbert/Dune/Dune.m4b"), duplicates.single().paths)
+    }
+
+    @Test
+    fun booksBeingDownloadedAreNotReportedAsDuplicates() {
+        val files = listOf(file("Frank Herbert/Dune/Dune.m4b"), file("Backup/Dune/Dune.m4b"))
+        val plan = DiscoveryPlanner.plan(files, matcher, emptySet(), emptyMap(), setOf("B000000002"))
+        assertTrue(DuplicateFinder.find(plan.matches, emptyMap(), skipBookIds = setOf("B000000002")).isEmpty())
+    }
+
+    // ---- report helpers -------------------------------------------------------------
+
+    @Test
+    fun longListsAreCappedAndFlagged() {
+        val capped = Capped.of((1..2500).toList(), 2000)
+        assertEquals(2000, capped.items.size)
+        assertEquals(1, capped.items.first())
+        assertTrue(capped.truncated)
+        assertEquals(Capped(listOf(1, 2), false), Capped.of(listOf(1, 2), 2))
+    }
+
+    @Test
+    fun storedLocationsReadRelativeToTheDownloadFolder() {
+        assertEquals(
+            DisplayPath("Author/Book.m4b", inFolder = true),
+            relativeDisplayPath("primary:Audiobooks/Author/Book.m4b", "primary:Audiobooks", isDocumentId = true),
+        )
+        // Not a prefix match on the name: "Audiobooks2" is another folder.
+        assertEquals(
+            DisplayPath("Internal storage/Audiobooks2/Book.m4b", inFolder = false),
+            relativeDisplayPath("primary:Audiobooks2/Book.m4b", "primary:Audiobooks", isDocumentId = true),
+        )
+        // Saved before the folder was changed, or on a card: the path on its storage.
+        assertEquals(
+            DisplayPath("1234-5678/Old/Book.m4b", inFolder = false),
+            relativeDisplayPath("1234-5678:Old/Book.m4b", "primary:Audiobooks", isDocumentId = true),
+        )
+        // A tree at the storage root.
+        assertEquals(
+            DisplayPath("Audiobooks/Book.m4b", inFolder = true),
+            relativeDisplayPath("primary:Audiobooks/Book.m4b", "primary:", isDocumentId = true),
+        )
+        assertEquals(DisplayPath("A/B.mp3", true), relativeDisplayPath("/sdcard/Books/A/B.mp3", "/sdcard/Books", isDocumentId = false))
+        assertEquals(DisplayPath("/other/B.mp3", false), relativeDisplayPath("/other/B.mp3", "/sdcard/Books", isDocumentId = false))
     }
 
     @Test

@@ -358,7 +358,17 @@ export interface ReconcileOptions {
   verifyOnly?: boolean;
 }
 
+/** What a reconcile matched files against. */
+export type ReconcileMode =
+  /** The phone's own library. */
+  | 'standalone'
+  /** The connected server's library. */
+  | 'server'
+  /** Nothing: connected, but the server was unreachable, so downloads were only checked. */
+  | 'verifyOnly';
+
 export interface ReconcileResult {
+  mode: ReconcileMode;
   filesScanned: number;
   /** Recorded downloads that were checked. */
   recorded: number;
@@ -374,8 +384,10 @@ export interface ReconcileResult {
   missingTitles: string[];
   /** Recorded downloads whose storage couldn't be checked; left as they are. */
   unverifiable: number;
-  /** Files that could be more than one book, or a book found in more than one place. */
-  ambiguous: { files: string[]; books: { id: string; title: string }[] }[];
+  /** Files that could be more than one book (not linked). */
+  ambiguous: number;
+  /** Books found in more than one place (reported only). */
+  duplicates: number;
   unmatchedFiles: number;
   /** Whether files were matched to books (false for a verify-only run). */
   discovery: boolean;
@@ -384,6 +396,91 @@ export interface ReconcileResult {
   /** Something was linked or marked missing: library screens should reload. */
   changed: boolean;
   durationMs: number;
+}
+
+/** A book as the scan details describe it. */
+export interface ScanBook {
+  bookId: string;
+  title: string;
+  authors: string[];
+  /** Its store (`audible`, `librofm`, …), when known. */
+  provider: string | null;
+  series: string | null;
+  seriesSequence: number | null;
+}
+
+/** An audio file in the download folder. Size and modified time are -1 when unknown. */
+export interface ScanFile {
+  /** Relative to the download folder. */
+  path: string;
+  uri: string;
+  sizeBytes: number;
+  /** Epoch ms. */
+  modified: number;
+}
+
+/** The lists of a download folder scan, by name. */
+export type ScanListName =
+  | 'linked'
+  | 'missing'
+  | 'ambiguous'
+  | 'unmatched'
+  | 'duplicates'
+  | 'present'
+  | 'unverifiable';
+
+/** When and how the last download folder scan ran, and its counts (no lists). */
+export interface DownloadScanSummary {
+  version: number;
+  /** Epoch ms. */
+  startedAt: number;
+  durationMs: number;
+  mode: ReconcileMode;
+  /** The folder as stored (a SAF tree URI or a path), and as a person reads it. */
+  folder: string | null;
+  folderName: string | null;
+  aborted: ReconcileAbortReason | null;
+  /** Two candidates closer than this are an unclear match. */
+  minScoreMargin: number;
+  counts: {
+    filesScanned: number;
+    recorded: number;
+    present: number;
+    linked: number;
+    missing: number;
+    unverifiable: number;
+    ambiguous: number;
+    unmatched: number;
+    duplicates: number;
+  };
+  errors: string[];
+}
+
+/**
+ * Everything the last download folder scan found, item by item (saved natively by every
+ * run, including the daily one). Each list holds at most 2000 entries; `truncated` says
+ * which were cut, and `counts` stay complete.
+ */
+export interface DownloadScan extends DownloadScanSummary {
+  /** Books linked to a file found this scan. */
+  linked: (ScanBook & ScanFile)[];
+  /**
+   * Books marked not downloaded (aborted with `mass_missing`: that would be). Recorded
+   * paths are relative to the download folder when `inFolder`, else name their storage
+   * ("Internal storage/…").
+   */
+  missing: (ScanBook & { previousPath: string; inFolder: boolean })[];
+  /** Files that could be more than one book, with each candidate's score. */
+  ambiguous: (ScanFile & { candidates: (ScanBook & { score: number })[] })[];
+  /** Audio files that matched no book. */
+  unmatched: (ScanFile & { extension: string })[];
+  /** Books found in more than one place; `linked` = one of them is its recorded download. */
+  duplicates: (ScanBook & { paths: string[]; linked: boolean })[];
+  /** Recorded downloads still in place. */
+  present: (ScanBook & { path: string; inFolder: boolean })[];
+  /** Recorded downloads that couldn't be checked: `no_access` or `storage_unavailable`. */
+  unverifiable: (ScanBook & { path: string; inFolder: boolean; reason: string })[];
+  truncated: Partial<Record<ScanListName, boolean>>;
 }
 
 // ----------------------------------------------------------------------------
@@ -740,6 +837,9 @@ export interface ExpoRustBridgeModule {
 
   /** When a download folder reconcile last ran: epoch ms, 0 = never. */
   getDownloadReconcileLastRun(): RustResponse<{ last_run_at: number }>;
+
+  /** The last download folder scan as saved JSON (without its lists: `summaryOnly`); null when none. */
+  getLastDownloadScan(summaryOnly: boolean): Promise<RustResponse<{ json: string | null }>>;
 
   /** Android folder picker that needs no pre-registered launcher; null on cancel. */
   pickDirectoryNative(): Promise<string | null>;
@@ -2060,6 +2160,21 @@ function getDownloadReconcileLastRun(): number {
 }
 
 /**
+ * The last download folder scan's details, or null when none has been saved yet (no scan
+ * since the app was updated, or not Android).
+ */
+async function getLastDownloadScan(): Promise<DownloadScan | null> {
+  const { json } = unwrapResult(await NativeModule!.getLastDownloadScan(false));
+  return json ? (JSON.parse(json) as DownloadScan) : null;
+}
+
+/** When and how the last scan ran, with its counts but not its lists: cheap enough for Settings. */
+async function getLastDownloadScanSummary(): Promise<DownloadScanSummary | null> {
+  const { json } = unwrapResult(await NativeModule!.getLastDownloadScan(true));
+  return json ? (JSON.parse(json) as DownloadScanSummary) : null;
+}
+
+/**
  * Android folder picker that doesn't depend on an ActivityResultLauncher registered at
  * startup (see `src/utils/pickDirectory.ts`). Resolves with the tree URI, holding a
  * persisted read/write permission, or null when cancelled.
@@ -2981,6 +3096,8 @@ export {
   recordServerBook,
   scheduleDownloadReconcile,
   getDownloadReconcileLastRun,
+  getLastDownloadScan,
+  getLastDownloadScanSummary,
   pickDirectoryNative,
   getBooks,
   getBooksWithFilters,

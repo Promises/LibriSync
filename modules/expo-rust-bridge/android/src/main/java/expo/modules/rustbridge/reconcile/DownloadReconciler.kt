@@ -43,8 +43,21 @@ object DownloadReconciler {
 
     private val running = AtomicBoolean(false)
 
-    /** A book discovery may link a file to. [recordJson] (connected) is upserted on a link. */
-    data class Candidate(val book: MatchBook, val recordJson: String?)
+    /**
+     * A book discovery may link a file to. [recordJson] (connected) is upserted on a link;
+     * [provider] (its store) is only shown in the scan's details.
+     */
+    data class Candidate(val book: MatchBook, val recordJson: String?, val provider: String? = null)
+
+    /** What the files were matched against. */
+    enum class Mode(val code: String) {
+        /** The phone's own library. */
+        STANDALONE("standalone"),
+        /** The connected server's library. */
+        SERVER("server"),
+        /** Nothing: recorded downloads were only checked (the server was unreachable). */
+        VERIFY_ONLY("verifyOnly"),
+    }
 
     data class Options(
         /** Go ahead even if the mass-missing guard trips (the user confirmed). */
@@ -61,9 +74,11 @@ object DownloadReconciler {
         MASS_MISSING("mass_missing"),
     }
 
-    data class Ambiguity(val files: List<String>, val books: List<Pair<String, String>>)
-
     data class Result(
+        val mode: Mode = Mode.STANDALONE,
+        /** The download folder as stored, and as a person reads it. */
+        val folder: String? = null,
+        val folderName: String? = null,
         val filesScanned: Int = 0,
         /** Recorded downloads checked. */
         val recorded: Int = 0,
@@ -76,16 +91,18 @@ object DownloadReconciler {
         val missingTitles: List<String> = emptyList(),
         /** Recorded downloads that couldn't be checked (storage away): left alone. */
         val unverifiable: Int = 0,
-        val ambiguous: List<Ambiguity> = emptyList(),
         val unmatchedFiles: Int = 0,
         val discovery: Boolean = false,
         val errors: List<String> = emptyList(),
         val aborted: Abort? = null,
         val durationMs: Long = 0,
+        /** The lists behind the counts, for the scan details screen (not sent to JS here). */
+        val details: ScanDetails = ScanDetails(),
     ) {
         val changed: Boolean get() = aborted == null && (linkedIds.isNotEmpty() || missingIds.isNotEmpty())
 
         fun toMap(): Map<String, Any?> = mapOf(
+            "mode" to mode.code,
             "filesScanned" to filesScanned,
             "recorded" to recorded,
             "alreadyLinked" to alreadyLinked,
@@ -95,12 +112,8 @@ object DownloadReconciler {
             "missingIds" to missingIds,
             "missingTitles" to missingTitles.take(MAX_LISTED),
             "unverifiable" to unverifiable,
-            "ambiguous" to ambiguous.map { a ->
-                mapOf(
-                    "files" to a.files,
-                    "books" to a.books.map { (id, title) -> mapOf("id" to id, "title" to title) },
-                )
-            },
+            "ambiguous" to details.ambiguous.size,
+            "duplicates" to details.duplicates.size,
             "unmatchedFiles" to unmatchedFiles,
             "discovery" to discovery,
             "errors" to errors,
@@ -111,7 +124,8 @@ object DownloadReconciler {
 
         fun summary(): String = if (aborted != null) "aborted: ${aborted.code}" else
             "$filesScanned files, $alreadyLinked present, ${linkedIds.size} linked, ${missingIds.size} missing, " +
-                "$unverifiable unverifiable, ${ambiguous.size} ambiguous, $unmatchedFiles unmatched"
+                "$unverifiable unverifiable, ${details.ambiguous.size} ambiguous, $unmatchedFiles unmatched, " +
+                "${details.duplicates.size} duplicates"
     }
 
     /** When a reconcile last finished (or was refused by the folder), epoch ms; 0 = never. */
@@ -143,11 +157,16 @@ object DownloadReconciler {
             val result = run(context, dbPath, directory ?: DownloadDirectorySettings.get(context), candidates, options)
                 .copy(durationMs = System.currentTimeMillis() - started)
             Log.i(TAG, "Reconcile: ${result.summary()} in ${result.durationMs} ms")
+            DownloadScanStore.write(context, result, started)
             return result
         } finally {
             running.set(false)
         }
     }
+
+    /** The last run's details as JSON (see [DownloadScanStore]), or null if none was saved. */
+    fun lastScanJson(context: Context, summaryOnly: Boolean = false): String? =
+        DownloadScanStore.read(context, summaryOnly)
 
     private fun run(
         context: Context,
@@ -156,10 +175,17 @@ object DownloadReconciler {
         candidates: List<Candidate>?,
         options: Options,
     ): Result {
+        val mode = when {
+            options.verifyOnly -> Mode.VERIFY_ONLY
+            candidates != null -> Mode.SERVER
+            else -> Mode.STANDALONE
+        }
         val (folder, problem) = DownloadFolder.open(context, directory)
         if (folder == null) {
             recordRun(context)
             return Result(
+                mode = mode,
+                folder = directory,
                 aborted = when (problem) {
                     DownloadFolder.Problem.NOT_SET -> Abort.NO_DIRECTORY
                     DownloadFolder.Problem.NO_PERMISSION -> Abort.NO_PERMISSION
@@ -167,41 +193,54 @@ object DownloadReconciler {
                 }
             )
         }
+        val start = Result(mode = mode, folder = directory, folderName = folder.displayName)
 
         val walk = folder.walk()
         if (!walk.complete) {
             recordRun(context)
-            return Result(
+            return start.copy(
                 filesScanned = walk.entries.size,
                 errors = listOf("Part of the download folder could not be read"),
                 aborted = Abort.NOT_ACCESSIBLE,
             )
         }
         val files = walk.entries.map { it.file }
-        val fileByKey = files.associateBy { it.key }
+        val entryByKey = walk.entries.associateBy { it.file.key }
         val errors = mutableListOf<String>()
 
         // ---- verify ------------------------------------------------------------------
-        val tasks = loadTasks(dbPath, errors) ?: return Result(filesScanned = files.size, errors = errors)
+        val tasks = loadTasks(dbPath, errors) ?: return start.copy(filesScanned = files.size, errors = errors)
         val saved = ReconcilePolicy.savedDownloads(tasks.rows)
         val present = mutableSetOf<String>()
         val unverifiable = mutableSetOf<String>()
         val missing = mutableListOf<String>()
         val linkedFileKeys = mutableSetOf<String>()
         val linkedFolders = mutableMapOf<String, String>()
+        // For the details: where each recorded download is (or was), and why one couldn't be checked.
+        val recordedPlaces = HashMap<String, RecordedPlace>()
+        val recordedPaths = HashMap<String, DisplayPath>()
+        val unverifiableReasons = HashMap<String, String>()
 
         for ((asin, path) in saved) {
             val key = DownloadFolder.keyOf(path)
             linkedFileKeys.add(key)
-            val walked = fileByKey[key]
-            val presence = if (walked != null) DownloadFolder.Presence.PRESENT else folder.presenceOf(path)
-            when (presence) {
+            val walked = entryByKey[key]?.file
+            val check = if (walked != null) DownloadFolder.Check(DownloadFolder.Presence.PRESENT) else folder.presenceOf(path)
+            val displayPath = walked?.let { DisplayPath(it.displayPath, inFolder = true) } ?: folder.displayPathOf(path)
+            recordedPaths[asin] = displayPath
+            when (check.presence) {
                 DownloadFolder.Presence.PRESENT -> {
                     present.add(asin)
                     if (walked != null && walked.folderPath.isNotEmpty()) linkedFolders[walked.folderPath] = asin
+                    recordedPlaces[asin] = RecordedPlace(
+                        if (walked != null) DuplicateFinder.placeOf(walked) else "outside:$key", displayPath.path,
+                    )
                 }
                 DownloadFolder.Presence.MISSING -> missing.add(asin)
-                DownloadFolder.Presence.UNVERIFIABLE -> unverifiable.add(asin)
+                DownloadFolder.Presence.UNVERIFIABLE -> {
+                    unverifiable.add(asin)
+                    unverifiableReasons[asin] = (check.reason ?: DownloadFolder.Unverifiable.STORAGE_AWAY).code
+                }
             }
         }
 
@@ -211,34 +250,64 @@ object DownloadReconciler {
         val titles = HashMap<String, String>()
         tasks.titles.forEach { (id, title) -> titles[id] = title }
         books.forEach { titles[it.book.id] = it.book.title }
+        val busy = ReconcilePolicy.busyBooks(tasks.rows) + StageProgressStore.activeIds()
 
         val plan = if (discover && books.isNotEmpty()) {
             // A missing book is not skipped, so discovery may find it again (moved/renamed).
-            val busy = ReconcilePolicy.busyBooks(tasks.rows) + StageProgressStore.activeIds()
             DiscoveryPlanner.plan(
                 files, ReconcileMatcher(books.map { it.book }), linkedFileKeys, linkedFolders,
                 skipBookIds = present + unverifiable + busy,
             )
         } else {
-            DiscoveryPlan(emptyList(), emptyList(), 0)
+            DiscoveryPlan(emptyList(), emptyList(), emptyList())
         }
+
+        // What is known of each book, for the details. The candidates first; recorded
+        // downloads outside them (connected mode, or verify only) from the phone's library,
+        // read only if some are needed.
+        val candidateInfo = books.associate { it.book.id to bookInfo(it) }
+        val phoneInfo by lazy {
+            if (candidates == null && discover) emptyMap()
+            else loadPhoneBooks(dbPath, mutableListOf()).associate { it.book.id to bookInfo(it) }
+        }
+        fun infoOf(id: String): ScanDetails.BookInfo =
+            candidateInfo[id] ?: phoneInfo[id] ?: ScanDetails.BookInfo(id, titles[id] ?: id)
+        fun fileInfo(file: MatchFile): ScanDetails.FileInfo {
+            val entry = entryByKey[file.key]
+            return ScanDetails.FileInfo(file.displayPath, file.uri, entry?.size ?: -1L, entry?.modified ?: -1L)
+        }
+        fun duplicates(recorded: Map<String, RecordedPlace>) =
+            DuplicateFinder.find(plan.matches, recorded, busy).map {
+                ScanDetails.DuplicateItem(infoOf(it.bookId), it.paths, it.linked)
+            }
+        val unknownPath = DisplayPath("", inFolder = false)
+        fun missingDetails(ids: List<String>) = ids.map { ScanDetails.BookAt(infoOf(it), recordedPaths[it] ?: unknownPath) }
 
         val relinked = plan.links.map { it.bookId }.toSet()
         val stillMissing = missing.filter { it !in relinked }
-        val ambiguous = plan.ambiguous.map { find ->
-            Ambiguity(find.files, find.bookIds.map { it to (titles[it] ?: it) })
-        }
-        val base = Result(
+        val details = ScanDetails(
+            missing = missingDetails(stillMissing),
+            ambiguous = plan.ambiguous.map { a ->
+                ScanDetails.AmbiguousItem(fileInfo(a.file), a.candidates.map { infoOf(it.bookId) to it.score })
+            },
+            unmatched = plan.unmatched.map(::fileInfo),
+            duplicates = duplicates(recordedPlaces),
+            present = present.map { ScanDetails.BookAt(infoOf(it), recordedPaths[it] ?: unknownPath) },
+            unverifiable = unverifiable.map {
+                ScanDetails.UnverifiableItem(infoOf(it), recordedPaths[it] ?: unknownPath, unverifiableReasons[it] ?: "")
+            },
+        )
+        val base = start.copy(
             filesScanned = files.size,
             recorded = saved.size,
             alreadyLinked = present.size,
             missingIds = stillMissing,
             missingTitles = stillMissing.map { titles[it] ?: it },
             unverifiable = unverifiable.size,
-            ambiguous = ambiguous,
             unmatchedFiles = plan.unmatchedFiles,
             discovery = discover,
             errors = errors,
+            details = details,
         )
 
         if (ReconcilePolicy.isMassMissing(stillMissing.size, saved.size) && !options.confirmMassMissing) {
@@ -251,7 +320,7 @@ object DownloadReconciler {
 
         val byId = books.associateBy { it.book.id }
         val recordAccount = if (candidates != null) ServerModeState.connectedAccountId(context) else null
-        val linked = mutableListOf<String>()
+        val linked = mutableListOf<PlannedLink>()
         for (link in plan.links) {
             val candidate = byId[link.bookId] ?: continue
             if (candidates != null) {
@@ -264,17 +333,35 @@ object DownloadReconciler {
                 if (!recordServerBook(dbPath, recordAccount, record, errors)) continue
             }
             if (setFilePath(dbPath, link.bookId, candidate.book.title, link.file.uri, errors)) {
-                linked.add(link.bookId)
+                linked.add(link)
             }
         }
 
+        // A book just linked is recorded now: other copies of it are duplicates.
+        val recordedNow = HashMap(recordedPlaces)
+        linked.forEach { recordedNow[it.bookId] = RecordedPlace(DuplicateFinder.placeOf(it.file), it.file.displayPath) }
+
         recordRun(context)
         return base.copy(
-            linkedIds = linked,
+            linkedIds = linked.map { it.bookId },
             missingIds = cleared,
             missingTitles = cleared.map { titles[it] ?: it },
+            details = details.copy(
+                linked = linked.map { ScanDetails.LinkedItem(infoOf(it.bookId), fileInfo(it.file)) },
+                missing = missingDetails(cleared),
+                duplicates = duplicates(recordedNow),
+            ),
         )
     }
+
+    private fun bookInfo(candidate: Candidate) = ScanDetails.BookInfo(
+        candidate.book.id,
+        candidate.book.title,
+        candidate.book.authors,
+        candidate.provider,
+        candidate.book.series,
+        candidate.book.seriesSequence,
+    )
 
     /**
      * Before downloading [bookId], look for its files where a download would put them
@@ -374,6 +461,7 @@ object DownloadReconciler {
                             parseSeriesSequence(book.opt("series_sequence")),
                         ),
                         recordJson = null,
+                        provider = book.optStringOrNull("source"),
                     )
                 )
             }
@@ -455,6 +543,7 @@ object DownloadReconciler {
                         parseSeriesSequence(item.opt("seriesSequence")),
                     ),
                     recordJson = item.toString(),
+                    provider = item.optStringOrNull("provider"),
                 )
             )
         }

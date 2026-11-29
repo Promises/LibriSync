@@ -51,11 +51,16 @@ data class MatchFile(
     val displayPath: String = (folders + name).joinToString("/")
 }
 
+/** A book and the score a file got against it. */
+data class ScoredBook(val bookId: String, val score: Int)
+
 /** What a file matched. */
 sealed class FileMatch {
     object None : FileMatch()
-    /** Two or more books score too close to call. Never guessed. */
-    data class Ambiguous(val bookIds: List<String>) : FileMatch()
+    /** Two or more books score too close to call (best first). Never guessed. */
+    data class Ambiguous(val candidates: List<ScoredBook>) : FileMatch() {
+        val bookIds: List<String> get() = candidates.map { it.bookId }
+    }
     data class Match(val bookId: String, val score: Int) : FileMatch()
 }
 
@@ -174,7 +179,7 @@ class ReconcileMatcher(books: List<MatchBook>) {
         if (bestScore < ID_SCORE) {
             val close = scored.drop(1).filter { bestScore - it.second < MIN_SCORE_MARGIN }
             if (close.isNotEmpty()) {
-                return FileMatch.Ambiguous(listOf(best.book.id) + close.map { it.first.book.id })
+                return FileMatch.Ambiguous((listOf(scored[0]) + close).map { ScoredBook(it.first.book.id, it.second) })
             }
         }
         return FileMatch.Match(best.book.id, bestScore)
@@ -255,15 +260,24 @@ class ReconcileMatcher(books: List<MatchBook>) {
 /** A file to link to a book (the book's recorded download). */
 data class PlannedLink(val bookId: String, val file: MatchFile)
 
-/** Files that could belong to more than one book, or a book found in more than one place. */
-data class AmbiguousFind(val files: List<String>, val bookIds: List<String>)
+/** A file that could belong to more than one book (scores too close to call). */
+data class AmbiguousFile(val file: MatchFile, val candidates: List<ScoredBook>)
 
 data class DiscoveryPlan(
     val links: List<PlannedLink>,
-    val ambiguous: List<AmbiguousFind>,
+    /** Files that could be more than one book: reported, never linked. */
+    val ambiguous: List<AmbiguousFile>,
     /** Audio files that matched no book and aren't part of a linked book's folder. */
-    val unmatchedFiles: Int,
-)
+    val unmatched: List<MatchFile>,
+    /**
+     * Every confident match, by book — including books discovery was told to skip, and
+     * books left unlinked because their best files lie in more than one folder. What
+     * [DuplicateFinder] reports from; it changes nothing.
+     */
+    val matches: Map<String, List<MatchFile>> = emptyMap(),
+) {
+    val unmatchedFiles: Int get() = unmatched.size
+}
 
 object DiscoveryPlanner {
     /**
@@ -286,8 +300,9 @@ object DiscoveryPlanner {
      *
      * A book's files are linked only when its best-scoring files are all in one folder;
      * of the files matched to it there, the first by name is linked — the same file a
-     * download records for a multi-file book (its first track). A book found in two
-     * folders is reported as ambiguous, never guessed.
+     * download records for a multi-file book (its first track). A book whose best files
+     * lie in two folders is not linked (never guessed); [DuplicateFinder] reports it from
+     * [DiscoveryPlan.matches].
      */
     fun plan(
         files: List<MatchFile>,
@@ -296,21 +311,23 @@ object DiscoveryPlanner {
         linkedFolders: Map<String, String>,
         skipBookIds: Set<String>,
     ): DiscoveryPlan {
-        val ambiguous = mutableListOf<AmbiguousFind>()
+        val ambiguous = mutableListOf<AmbiguousFile>()
         val byBook = LinkedHashMap<String, MutableList<Pair<MatchFile, Int>>>()
-        var unmatched = 0
+        val matches = LinkedHashMap<String, MutableList<MatchFile>>()
+        val unmatched = mutableListOf<MatchFile>()
 
         for (file in files) {
             if (file.key in linkedFileKeys) continue
             val folderBook = if (file.folderPath.isNotEmpty()) linkedFolders[file.folderPath] else null
 
             when (val match = matcher.match(file)) {
-                FileMatch.None -> if (folderBook == null) unmatched++
+                FileMatch.None -> if (folderBook == null) unmatched.add(file)
                 is FileMatch.Ambiguous -> if (folderBook == null) {
-                    ambiguous.add(AmbiguousFind(listOf(file.displayPath), match.bookIds))
+                    ambiguous.add(AmbiguousFile(file, match.candidates))
                 }
                 is FileMatch.Match -> {
                     if (folderBook != null && folderBook != match.bookId && match.score < STRONG_SCORE) continue
+                    matches.getOrPut(match.bookId) { mutableListOf() }.add(file)
                     if (match.bookId in skipBookIds) continue
                     byBook.getOrPut(match.bookId) { mutableListOf() }.add(file to match.score)
                 }
@@ -321,10 +338,7 @@ object DiscoveryPlanner {
         for ((bookId, matched) in byBook) {
             val best = matched.maxOf { it.second }
             val bestFolders = matched.filter { it.second == best }.map { it.first.folderPath }.toSet()
-            if (bestFolders.size > 1) {
-                ambiguous.add(AmbiguousFind(matched.filter { it.second == best }.map { it.first.displayPath }, listOf(bookId)))
-                continue
-            }
+            if (bestFolders.size > 1) continue
             val folder = bestFolders.single()
             val first = matched.map { it.first }
                 .filter { it.folderPath == folder }
@@ -332,8 +346,94 @@ object DiscoveryPlanner {
                 ?: continue
             links.add(PlannedLink(bookId, first))
         }
-        return DiscoveryPlan(links, ambiguous, unmatched)
+        return DiscoveryPlan(links, ambiguous, unmatched, matches)
     }
+}
+
+/** Where a book's recorded (or just linked) download is, for [DuplicateFinder]. */
+data class RecordedPlace(
+    /** [DuplicateFinder.placeOf] for a file in the folder; any other unique key outside it. */
+    val place: String,
+    val displayPath: String,
+)
+
+/** A book whose files were found in more than one place. Reported only, never acted on. */
+data class Duplicate(
+    val bookId: String,
+    /** One file per place, the recorded download (if any) first. */
+    val paths: List<String>,
+    /** Whether the book has a download recorded (it was present, or linked this run). */
+    val linked: Boolean,
+)
+
+object DuplicateFinder {
+    /**
+     * A "place" is a folder: the files of one book in one folder (an MP3-per-chapter
+     * book's chapters) are one copy. Files loose in the download folder's root share a
+     * place, so two copies side by side there are not told apart.
+     */
+    fun placeOf(file: MatchFile): String = "folder:${file.folderPath}"
+
+    /**
+     * Books found in more than one place: a recorded download plus confident matches in
+     * another folder, or (not linked) confident matches in two or more folders.
+     *
+     * @param matches [DiscoveryPlan.matches].
+     * @param recorded each book's recorded download, when it is present (or just linked).
+     * @param skipBookIds books not to report (a download under way may be mid-write).
+     */
+    fun find(
+        matches: Map<String, List<MatchFile>>,
+        recorded: Map<String, RecordedPlace>,
+        skipBookIds: Set<String>,
+    ): List<Duplicate> {
+        val out = mutableListOf<Duplicate>()
+        for ((bookId, files) in matches) {
+            if (bookId in skipBookIds) continue
+            val own = recorded[bookId]
+            val elsewhere = files.groupBy(::placeOf).filterKeys { it != own?.place }
+            val places = elsewhere.size + (if (own != null) 1 else 0)
+            if (places < 2) continue
+            val others = elsewhere.entries.sortedWith(compareBy(NaturalOrder) { it.key }).map { (_, inPlace) ->
+                inPlace.sortedWith(compareBy(NaturalOrder) { it.name }).first().displayPath
+            }
+            out.add(Duplicate(bookId, listOfNotNull(own?.displayPath) + others, linked = own != null))
+        }
+        return out
+    }
+}
+
+/** A list cut to at most [max] items, and whether anything was cut. */
+data class Capped<T>(val items: List<T>, val truncated: Boolean) {
+    companion object {
+        fun <T> of(list: List<T>, max: Int): Capped<T> =
+            if (list.size <= max) Capped(list, false) else Capped(list.take(max), true)
+    }
+}
+
+/** A stored location as a person reads it; [inFolder]: [path] is relative to the download folder. */
+data class DisplayPath(val path: String, val inFolder: Boolean)
+
+/**
+ * A stored location as a person reads it: relative to the download folder ([base]: its
+ * SAF document id or directory path) when it lies inside it. Otherwise a SAF document id
+ * names its storage (`primary:Old/Book.m4b` → `Internal storage/Old/Book.m4b`) and a
+ * path is kept whole.
+ */
+fun relativeDisplayPath(location: String, base: String?, isDocumentId: Boolean): DisplayPath {
+    if (!base.isNullOrEmpty()) {
+        val prefix = if (isDocumentId && base.endsWith(":")) base else base.trimEnd('/') + "/"
+        if (location.startsWith(prefix)) return DisplayPath(location.removePrefix(prefix), inFolder = true)
+    }
+    if (!isDocumentId || ':' !in location) return DisplayPath(location, inFolder = false)
+    val volume = location.substringBefore(':')
+    val rest = location.substringAfter(':')
+    val shown = when (volume) {
+        "primary" -> "Internal storage/$rest"
+        "raw" -> rest // the Downloads provider's raw:/storage/… ids are already a path
+        else -> "$volume/$rest" // a removable card, by its volume id
+    }
+    return DisplayPath(shown, inFolder = false)
 }
 
 /** "2 - x" before "10 - x": chapter files sort the way a player plays them. */
@@ -415,8 +515,11 @@ object ReconcilePolicy {
     }
 }
 
-/** An audio file in the download folder and its size in bytes (-1 when unknown). */
-data class FolderEntry(val file: MatchFile, val size: Long)
+/**
+ * An audio file in the download folder, its size in bytes and when it was last modified
+ * (epoch ms); -1 when unknown.
+ */
+data class FolderEntry(val file: MatchFile, val size: Long, val modified: Long = -1L)
 
 /**
  * The single-book check before a download: is this book's download already sitting

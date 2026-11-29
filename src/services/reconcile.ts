@@ -22,11 +22,18 @@ import * as SecureStore from 'expo-secure-store';
 import {
   getDownloadDirectory,
   getDownloadReconcileLastRun,
+  getLastDownloadScan,
+  getLastDownloadScanSummary,
   initializeDatabase,
   reconcileDownloads,
   scheduleDownloadReconcile,
 } from '../../modules/expo-rust-bridge';
-import type { ReconcileCandidate, ReconcileResult } from '../../modules/expo-rust-bridge';
+import type {
+  DownloadScan,
+  DownloadScanSummary,
+  ReconcileCandidate,
+  ReconcileResult,
+} from '../../modules/expo-rust-bridge';
 import { getDatabasePath } from '../utils/appPaths';
 import { getConnection, getServerClient, subscribeToConnection } from './server/connection';
 import type { ServerClient } from './server/client';
@@ -109,7 +116,8 @@ async function reconcileNow(trigger: ReconcileTrigger, confirmMassMissing: boole
   console.log(
     `[reconcile] ${trigger}: ${result.aborted ? `aborted (${result.aborted})` : 'done'} — ` +
       `${result.filesScanned} files, ${result.alreadyLinked} present, ${result.linked} linked, ` +
-      `${result.missing} missing, ${result.ambiguous.length} ambiguous, ${result.durationMs} ms`,
+      `${result.missing} missing, ${result.ambiguous} ambiguous, ${result.duplicates} duplicates, ` +
+      `${result.durationMs} ms`,
   );
 
   // The phone has these books now: the server needn't hold them for it any longer.
@@ -209,11 +217,11 @@ export function describeReconcile(result: ReconcileResult): string {
   if (result.unverifiable > 0) {
     lines.push(`• ${result.unverifiable} ${plural(result.unverifiable)} on storage that couldn't be checked (left as they are)`);
   }
-  if (result.ambiguous.length > 0) {
-    const examples = result.ambiguous
-      .slice(0, 3)
-      .map((item) => `   ${item.files[0]}${item.files.length > 1 ? ` (+${item.files.length - 1})` : ''}`);
-    lines.push(`• ${result.ambiguous.length} unclear ${result.ambiguous.length === 1 ? 'match' : 'matches'}, not linked:`, ...examples);
+  if (result.ambiguous > 0) {
+    lines.push(`• ${result.ambiguous} unclear ${result.ambiguous === 1 ? 'match' : 'matches'}, not linked`);
+  }
+  if (result.duplicates > 0) {
+    lines.push(`• ${result.duplicates} ${plural(result.duplicates)} found in more than one place`);
   }
   if (result.unmatchedFiles > 0) {
     lines.push(`• ${result.unmatchedFiles} ${result.unmatchedFiles === 1 ? 'file' : 'files'} didn't match a book`);
@@ -241,4 +249,42 @@ export function describeAbort(reason: NonNullable<ReconcileResult['aborted']>): 
     case 'mass_missing':
       return 'Many downloaded books are missing from the folder. Nothing was changed.';
   }
+}
+
+/** The last scan with everything it found (Settings → Download folder scan); null if none yet. */
+export async function loadLastScan(): Promise<DownloadScan | null> {
+  if (Platform.OS !== 'android') return null;
+  return getLastDownloadScan();
+}
+
+/** The last scan's time, mode and counts, without its lists; null if none yet. */
+export async function loadLastScanSummary(): Promise<DownloadScanSummary | null> {
+  if (Platform.OS !== 'android') return null;
+  return getLastDownloadScanSummary();
+}
+
+/** One line for the Settings row: "2 found · 1 unclear", or why it stopped. */
+export function summarizeScan(scan: DownloadScanSummary): string {
+  switch (scan.aborted) {
+    case 'no_directory':
+      return 'no download folder chosen';
+    case 'no_permission':
+      return 'no access to the folder';
+    case 'not_accessible':
+      return "the folder couldn't be read";
+    case 'mass_missing':
+      return `${scan.counts.missing} books not found — needs your OK`;
+    case 'busy':
+      return 'another scan was running';
+  }
+  const { counts } = scan;
+  const parts = [
+    counts.linked > 0 ? `${counts.linked} found` : null,
+    counts.missing > 0 ? `${counts.missing} no longer found` : null,
+    counts.ambiguous > 0 ? `${counts.ambiguous} unclear` : null,
+    counts.duplicates > 0 ? `${counts.duplicates} found twice` : null,
+    counts.unverifiable > 0 ? `${counts.unverifiable} couldn't be checked` : null,
+  ].filter(Boolean);
+  if (parts.length > 0) return parts.join(' · ');
+  return `${counts.present} in place, nothing changed`;
 }

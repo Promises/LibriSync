@@ -1,8 +1,12 @@
 //! Authentication: the single admin user (argon2), cookie sessions, and the API key.
 //!
-//! Every `/api/*` route except the anonymous ones below needs either a session cookie
-//! or the API key (`X-Api-Key` header or `?apikey=` query). `GET /ping` and the
-//! embedded web UI are anonymous.
+//! Every `/api/*` route except the anonymous ones below needs a session cookie, the API
+//! key (`X-Api-Key` header or `?apikey=` query) or a paired device's token
+//! (`Authorization: Bearer`). `GET /ping` and the embedded web UI are anonymous.
+//!
+//! Device tokens may use the whole API except what would let a lost phone take over the
+//! server: the password, the API key, device administration and changing settings
+//! ([`device_may`]).
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -18,6 +22,7 @@ use sqlx::SqlitePool;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 
+use crate::devices::{self, DeviceView};
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::time;
@@ -26,13 +31,28 @@ pub const COOKIE: &str = "librisync_session";
 pub const SESSION_DAYS: i64 = 30;
 pub const MIN_PASSWORD: usize = 8;
 
-const ANONYMOUS: &[&str] = &["/api/v1/auth/state", "/api/v1/auth/setup", "/api/v1/auth/login"];
+/// `devices/pair` authenticates itself: the pairing code (or the API key) is the
+/// credential, and every attempt is rate-limited there.
+const ANONYMOUS: &[&str] = &["/api/v1/auth/state", "/api/v1/auth/setup", "/api/v1/auth/login", "/api/v1/devices/pair"];
 
 /// Who is calling, attached to authenticated requests.
 #[derive(Debug, Clone)]
 pub struct Principal {
-    /// The session's user; `None` when authenticated by API key.
+    /// The session's user; `None` when authenticated by API key or device token.
     pub user: Option<(i64, String)>,
+    /// The paired device, when authenticated by its bearer token.
+    pub device: Option<DeviceView>,
+}
+
+impl Principal {
+    fn api_key() -> Self {
+        Self { user: None, device: None }
+    }
+
+    /// The admin: a session or the API key, not a device.
+    pub fn is_admin(&self) -> bool {
+        self.device.is_none()
+    }
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
@@ -212,7 +232,7 @@ pub fn cookie_token(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn api_key_from(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+pub fn api_key_from(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         return Some(k.to_string());
     }
@@ -223,15 +243,42 @@ fn api_key_from(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     })
 }
 
-/// Resolve the caller from the API key or session cookie.
+/// Is `key` the API key?
+pub fn is_api_key(app: &AppState, key: &str) -> bool {
+    constant_time_eq(key.as_bytes(), app.api_key().as_bytes())
+}
+
+/// The `Authorization: Bearer <token>` value, if any.
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
+}
+
+/// Resolve the caller from the API key, a device token or the session cookie, in that
+/// order. A bearer token that doesn't name a live device is refused even if a valid
+/// cookie comes with it.
 pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri) -> Option<Principal> {
     if let Some(key) = api_key_from(headers, uri) {
-        let expected = app.api_key();
-        return constant_time_eq(key.as_bytes(), expected.as_bytes()).then_some(Principal { user: None });
+        return is_api_key(app, &key).then(Principal::api_key);
+    }
+    if let Some(token) = bearer_token(headers) {
+        return match devices::by_token(&app.db, &token).await {
+            Ok(Some(mut device)) => {
+                devices::touch(&app.db, &mut device).await;
+                Some(Principal { user: None, device: Some(device) })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!("Device lookup failed: {e}");
+                None
+            }
+        };
     }
     let token = cookie_token(headers)?;
     match session_user(&app.db, &token).await {
-        Ok(Some(user)) => Some(Principal { user: Some(user) }),
+        Ok(Some(user)) => Some(Principal { user: Some(user), device: None }),
         Ok(None) => None,
         Err(e) => {
             tracing::error!("Session lookup failed: {e}");
@@ -266,11 +313,31 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         .any(|h| h.trim().eq_ignore_ascii_case(&authority))
 }
 
+/// May a device token make this request? Not: the password, the API key, device
+/// administration (pairing codes, the device list, revoking) and changing settings.
+/// Reading settings is allowed (the API key in them is masked for devices).
+pub fn device_may(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1") else { return true };
+    if rest == "/auth/password" || rest == "/settings/api-key/regenerate" {
+        return false;
+    }
+    if rest == "/settings" && method != Method::GET && method != Method::HEAD {
+        return false;
+    }
+    if rest == "/devices" {
+        return false;
+    }
+    if let Some(sub) = rest.strip_prefix("/devices/") {
+        return sub.split('/').next() == Some("me");
+    }
+    true
+}
+
 /// Middleware guarding `/api/*`.
 ///
 /// A cookie-authenticated request that changes something must also pass
 /// [`same_origin`] (CSRF): the session cookie is sent by the browser on cross-site
-/// requests too, the API key never is, so API-key requests are exempt.
+/// requests too, the API key and device tokens never are, so those are exempt.
 pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     if is_anonymous(&path) {
@@ -282,6 +349,9 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
             if principal.user.is_some() && !safe && !same_origin(req.headers()) {
                 tracing::warn!("Refused a cross-site {} {path}", req.method());
                 return ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Cross-site request refused").into_response();
+            }
+            if principal.device.is_some() && !device_may(req.method(), &path) {
+                return ApiError::forbidden("A paired device can't do this; use the web interface").into_response();
             }
             req.extensions_mut().insert(principal);
             next.run(req).await
@@ -336,5 +406,47 @@ mod tests {
         assert!(is_anonymous("/api/v1/auth/state"));
         assert!(!is_anonymous("/api/v1/auth/logout"));
         assert!(!is_anonymous("/api/v1/books"));
+        assert!(is_anonymous("/api/v1/devices/pair"));
+        assert!(!is_anonymous("/api/v1/devices/pairing"));
+    }
+
+    #[test]
+    fn bearer_tokens() {
+        let mut h = HeaderMap::new();
+        assert_eq!(bearer_token(&h), None);
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer  abc "));
+        assert_eq!(bearer_token(&h).as_deref(), Some("abc"));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(bearer_token(&h), None);
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert_eq!(bearer_token(&h), None);
+    }
+
+    #[test]
+    fn what_a_device_may_do() {
+        let allowed = [
+            (Method::GET, "/api/v1/books"),
+            (Method::POST, "/api/v1/books/B1/download"),
+            (Method::GET, "/api/v1/settings"),
+            (Method::GET, "/api/v1/devices/me"),
+            (Method::POST, "/api/v1/devices/me/wants"),
+            (Method::DELETE, "/api/v1/devices/me/wants/B1"),
+            (Method::GET, "/api/v1/accounts"),
+        ];
+        for (m, p) in allowed {
+            assert!(device_may(&m, p), "{m} {p}");
+        }
+        let denied = [
+            (Method::POST, "/api/v1/auth/password"),
+            (Method::POST, "/api/v1/settings/api-key/regenerate"),
+            (Method::PUT, "/api/v1/settings"),
+            (Method::GET, "/api/v1/devices"),
+            (Method::POST, "/api/v1/devices/pairing"),
+            (Method::DELETE, "/api/v1/devices/some-id"),
+            (Method::DELETE, "/api/v1/devices/mean"),
+        ];
+        for (m, p) in denied {
+            assert!(!device_may(&m, p), "{m} {p}");
+        }
     }
 }

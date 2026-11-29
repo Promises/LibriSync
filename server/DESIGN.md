@@ -36,7 +36,7 @@ app and the iOS port):
 | Path | What |
 |---|---|
 | `/config/librisync.db` | the rust-core database (Accounts, Books, …) — same schema as the app |
-| `/config/server.db` | server-only state: settings, users, sessions, queue, history, cooldowns, notifications |
+| `/config/server.db` | server-only state: settings, users, sessions, queue, history, cooldowns, notifications, paired devices and their wants |
 | `/config/logs/` | rolling log files |
 | `/config/work/` | per-book scratch dirs (`work/<queue id>/`); partial downloads resume from here |
 | `/audiobooks` | the library root (`LIBRISYNC_LIBRARY_DIR`) |
@@ -203,6 +203,18 @@ secret entered again, so a stored secret can never be redirected to another serv
   Request bodies must be `application/json`.
 - The API key (generated on first start, shown under Settings → General) authenticates
   `X-Api-Key` or `?apikey=`. `GET /ping` is anonymous.
+- **Device tokens** (connected mode, `CONNECTED_MODE.md`): each paired phone has its own
+  256-bit bearer token, stored only as a SHA-256 hash and revocable on its own. A token is
+  obtained once, with a one-time pairing code (8 characters, 10 minutes, single use; also
+  only hashed) or by presenting the API key to `POST /devices/pair`. Pairing is
+  rate-limited before any credential is looked at: 10 attempts a minute per TCP peer and 30
+  in total, so a code can't be guessed in its lifetime (31^8 codes). A token can use the
+  API except what would let a lost phone take over the server: the password, the API key
+  (regenerating it, and reading it — `GET /settings` masks it for devices), device
+  administration and `PUT /settings`. Bearer requests skip the CSRF check (browsers never
+  attach them). The token travels in device plans' download headers, so the phone's
+  engine authenticates file downloads the same way; files are served only from the book's
+  recorded folder inside the library, after canonicalising (no `..`, no symlink escapes).
 - Account credentials live in `librisync.db` in `/config`. That volume is the secret;
   the README says so.
 

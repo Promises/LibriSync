@@ -10,6 +10,7 @@ import type {
   BulkDownloadResult,
   Credentials,
   DeviceCodeSession,
+  DeviceView,
   ExternalLoginSession,
   HealthItem,
   HistoryItem,
@@ -21,6 +22,7 @@ import type {
   NotificationTestResult,
   Page,
   PageParams,
+  PairingCode,
   ProviderInfo,
   QueueItem,
   QueuePriority,
@@ -138,6 +140,12 @@ export const settingsApi = {
   put: (body: Settings) => request<Settings>('/settings', { method: 'PUT', body }),
   regenerateApiKey: () =>
     request<{ apiKey: string }>('/settings/api-key/regenerate', { method: 'POST' }),
+};
+
+export const devicesApi = {
+  list: () => request<DeviceView[]>('/devices'),
+  createPairing: () => request<PairingCode>('/devices/pairing', { method: 'POST' }),
+  revoke: (id: string) => request<void>(`/devices/${seg(id)}`, { method: 'DELETE' }),
 };
 
 export const notificationsApi = {

@@ -74,10 +74,18 @@ impl Executor for FakeExecutor {
 }
 
 pub async fn test_app_with(executor: Arc<FakeExecutor>) -> (AppState, tempfile::TempDir) {
+    test_app_configured(executor, |_| {}).await
+}
+
+/// [`test_app_with`], with the configuration adjusted first.
+pub async fn test_app_configured(
+    executor: Arc<FakeExecutor>,
+    adjust: impl FnOnce(&mut Config),
+) -> (AppState, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let library = dir.path().join("library");
     std::fs::create_dir_all(&library).expect("library dir");
-    let cfg = Config {
+    let mut cfg = Config {
         config_dir: dir.path().join("config"),
         library_dir: library,
         port: 0,
@@ -87,6 +95,7 @@ pub async fn test_app_with(executor: Arc<FakeExecutor>) -> (AppState, tempfile::
         ffprobe: "ffprobe".into(),
         application_url: String::new(),
     };
+    adjust(&mut cfg);
     let app = App::build(Deps {
         cfg,
         executor,
@@ -100,4 +109,47 @@ pub async fn test_app_with(executor: Arc<FakeExecutor>) -> (AppState, tempfile::
 
 pub async fn test_app() -> (AppState, tempfile::TempDir) {
     test_app_with(Arc::new(FakeExecutor::default())).await
+}
+
+/// A signed-in store account (fake credentials).
+pub async fn add_account(app: &AppState, id: &str, provider: &str) {
+    let json = serde_json::json!({
+        "account_id": id,
+        "account_name": id,
+        "provider": provider,
+        "locale": { "country_code": "us" },
+        "identity": { "access_token": "test-token" },
+    });
+    rust_core::storage::accounts::save_account(app.core.pool(), id, &json.to_string())
+        .await
+        .unwrap();
+    crate::accounts::ensure_state(app, id).await.unwrap();
+}
+
+/// A store book owned by `account`, in a series.
+pub async fn add_book(app: &AppState, account: &str, provider: &str, id: &str, title: &str) {
+    let authors = vec!["Ann Author".to_string()];
+    rust_core::storage::queries::insert_store_book(
+        app.core.pool(),
+        &rust_core::storage::queries::StoreBook {
+            source: provider,
+            product_id: id,
+            title,
+            subtitle: None,
+            authors: &authors,
+            narrators: &[],
+            publisher: None,
+            description: "",
+            length_in_minutes: 60,
+            cover_url: None,
+            language: "english",
+            date_published: Some("2020-01-01"),
+            is_abridged: false,
+            is_downloadable: true,
+            series: Some(rust_core::storage::queries::StoreSeries { series_key: "s1", name: "Saga", order: Some("2") }),
+            account,
+        },
+    )
+    .await
+    .unwrap();
 }

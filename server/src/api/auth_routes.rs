@@ -28,8 +28,8 @@ pub async fn state(State(app): State<AppState>, headers: HeaderMap, uri: Uri) ->
     let setup_required = auth::user_count(&app.db).await? == 0;
     let principal = auth::authenticate(&app, &headers, &uri).await;
     let username = match &principal {
-        Some(Principal { user: Some((_, name)) }) => Some(name.clone()),
-        Some(Principal { user: None }) => auth::first_user(&app.db).await?.map(|u| u.1),
+        Some(Principal { user: Some((_, name)), .. }) => Some(name.clone()),
+        Some(Principal { user: None, .. }) => auth::first_user(&app.db).await?.map(|u| u.1),
         None => None,
     };
     Ok(Json(json!({

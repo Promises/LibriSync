@@ -59,6 +59,7 @@ fn book_query(app: &AppState, q: ListQuery) -> Result<BookQuery, ApiError> {
         page,
         page_size,
         id: None,
+        ids: None,
         include_plus: app.settings().audible.include_plus_catalog,
     })
 }
@@ -93,7 +94,7 @@ pub struct BookDetail {
     history: Vec<HistoryItem>,
 }
 
-async fn view_or_404(app: &AppState, id: &str) -> ApiResult<BookView> {
+pub(super) async fn view_or_404(app: &AppState, id: &str) -> ApiResult<BookView> {
     books::get(&app.db, id, app.settings().audible.include_plus_catalog)
         .await?
         .ok_or_else(|| ApiError::not_found("Book not found"))
@@ -112,7 +113,7 @@ pub struct DownloadBody {
     force: bool,
 }
 
-fn enqueue_error(e: EnqueueError) -> ApiError {
+pub(super) fn enqueue_error(e: EnqueueError) -> ApiError {
     match e {
         EnqueueError::NotFound => ApiError::not_found("Book not found"),
         EnqueueError::NoAccount => ApiError::conflict("No signed-in account owns this book"),

@@ -3,6 +3,7 @@ import { Cover } from '../../components/Cover';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { BookStatusBadge, PlusBadge } from '../../components/StatusBadge';
 import t from '../../components/Table.module.css';
+import { WantedByChips } from '../../components/WantedBy';
 import { formatDate, formatLength, joinNames } from '../../lib/format';
 import styles from './BookTable.module.css';
 
@@ -79,6 +80,7 @@ export function BookTable({
                     </span>
                   )}
                   <span className={`${t.sub} ${t.mobileOnly}`}>{joinNames(book.authors, 2)}</span>
+                  <WantedByChips devices={book.wantedBy} compact />
                 </td>
                 <td className={t.hideOnPhone}>{joinNames(book.authors, 2)}</td>
                 <td className={`${t.hideOnPhone} ${t.nowrap}`}>{formatLength(book.lengthMinutes)}</td>

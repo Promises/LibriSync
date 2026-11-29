@@ -12,7 +12,7 @@ to fetch books, and pulls finished books onto the phone.
 | On/off | **Build-time flag** `ENABLE_SERVER_MODE=true` → `extra.enableServerMode` in `app.config.js` (same pattern as `isGithubRelease`). GitHub release builds: on. Play builds: off until the owner decides. Debug/dev builds: on. Flag off ⇒ no connected-mode UI is reachable and the manifest is unchanged. |
 | Phone's own store accounts | When connecting, the app **offers to move** each one: the user signs that store in again **on the server** (tokens are never copied off the phone), then the phone copy is **paused**. Paused accounts are kept, not synced, not used for downloads, and resume on disconnect. |
 | Library source | **Live from the server** (`GET /api/v1/books`). Not mirrored into the phone DB. The phone only records what it has downloaded. |
-| Auth | **Per-device token** obtained by **QR pairing**; manual URL + code entry as fallback. Each phone can be revoked on its own. |
+| Auth | **Per-device token** obtained by **QR pairing**; manual URL + code entry as fallback; **or URL + the server's API key** as an alternative. With the API key the app exchanges it once for a device token (`POST /devices/pair` authenticated with `X-Api-Key`, no code) and **does not store the key**. Every phone ends up with its own revocable device token either way. |
 | Transport | HTTPS (the owner's reverse proxy) is the normal path. Plain HTTP is allowed **only in flag-on builds** (cleartext enabled by a config plugin keyed to the flag). |
 
 ## Modes
@@ -57,7 +57,7 @@ type DeviceView = { id: string; name: string; platform: string; createdAt: strin
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | POST | `/devices/pairing` | admin (session or API key) | → `{ code, expiresAt }`. One-time code, 10 min, 8 chars from an unambiguous alphabet. The **web UI** renders the QR from its own origin: `librisync://pair?url=<origin>&code=<code>` (the UI knows the URL the user actually reaches the server on, e.g. through the reverse proxy; `LIBRISYNC_APPLICATION_URL` is used if set). |
-| POST | `/devices/pair` | **anon**, code is the credential | `{ code, name, platform }` → `{ deviceId, token }`. Code is single-use; rate-limited; token (256-bit) is returned once and stored only as a SHA-256 hash. |
+| POST | `/devices/pair` | **anon** with a code, **or** the admin API key | `{ code, name, platform }` → `{ deviceId, token }`; or with header `X-Api-Key` and body `{ name, platform }` (no code). Code is single-use; rate-limited (failed API keys count too); token (256-bit) is returned once and stored only as a SHA-256 hash. A session cookie does not count as the API-key path. |
 | GET | `/devices` | admin | `DeviceView[]` |
 | DELETE | `/devices/{id}` | admin | revoke |
 | GET | `/devices/me` | device | `DeviceView` (lets the app verify its token) |

@@ -133,6 +133,54 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
   pair → offer to move phone accounts (per account: "Sign in on server" or "Skip") → pause
   the moved ones → done.
 
+## Download folder reconcile
+
+Keeps "on phone" honest in both modes: the phone's record of downloaded books (a
+completed task **with** an output path) is checked against the download folder, and
+audio files already in the folder are adopted. Native: `reconcile/DownloadReconciler.kt`
+(matching and policy, JVM-tested, in `reconcile/DownloadMatching.kt`); JS:
+`src/services/reconcile.ts`.
+
+- **Verify.** Each recorded download's output path is looked up in one tree walk
+  (SAF `DocumentsContract` child queries with a projection), else queried directly (it
+  may predate a folder change). For a multi-file book (MP3 per chapter, a store zip) the
+  output path is its **first** file, and that is what is checked. Gone → its download
+  state is cleared, like "Mark as not downloaded", **without deleting anything**. A file
+  on storage that can't be checked (lost permission, card removed) is left alone.
+- **Discover.** Audio files no download points at are matched (title / author / series /
+  product id in the path; indexed, fine for thousands of files and books) against
+  **standalone:** the phone's library, or **connected:** the server's library (JS pages
+  `GET /books` at 500 and passes `{id, title, subtitle, authors, series, seriesSequence,
+  provider, …}`). A confident unique match is linked; in connected mode the server book is
+  first recorded in the phone DB as the `librisync` provider does (`nativeRecordServerBook`,
+  source = its store) and this device's want for it is removed. A file that could be two
+  books (the same title in two stores), or a book found in two folders, is **reported,
+  never guessed**. Files beside a linked book's file (its other chapters) aren't given to
+  another book unless they match it strongly. Books being downloaded are skipped.
+- **Safety.** Never deletes or moves files. An inaccessible folder (no persisted
+  permission, missing, partly unlistable) aborts with nothing changed. If more than 25 %
+  of recorded downloads (and ≥ 5) would be marked missing in one run, it aborts with
+  `mass_missing` unless confirmed; missing books found again elsewhere in the folder are
+  relinked, not counted. One run at a time (a native lock; the JS service also joins its
+  own in-flight run).
+- **Triggers.** Choosing a download folder (Settings); connecting to a server; the app
+  coming to the foreground, at most every 6 h (native `last_run_at`); after an Audible
+  library sync (JS and `LibrarySyncWorker`); a daily WorkManager job (battery not low;
+  connected with the server unreachable → verify only); **Settings → Storage → Scan
+  Download Folder**, which shows the summary and, on `mass_missing`, asks "N books no
+  longer found — mark them as not downloaded?" and reruns confirmed. Automatic runs never
+  confirm. Library screens reload after a run that changed something.
+- **No re-download over existing files.** "Download to phone" and the wants worker first
+  record the book and look in the folder the naming pattern would use: the server's files
+  by name **and size** (all of them for a multi-file book) → linked instead of
+  downloaded. Anything less certain downloads as before.
+
+Also: Android's `Directory.pickDirectoryAsync` can throw "Attempting to launch an
+unregistered ActivityResultLauncher" after the activity was recreated under a surviving
+JS runtime. `src/utils/pickDirectory.ts` then falls back to the module's
+`pickDirectoryNative()` (`ACTION_OPEN_DOCUMENT_TREE` via `OnActivityResult`, persisted
+read/write permission); cancelling either picker is not an error.
+
 ## Out of scope (first version)
 Listening progress sync; multiple servers at once; iOS; server-side LibriVox; push
 notifications (polling only); offline browsing of the server library.

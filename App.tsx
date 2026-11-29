@@ -9,6 +9,7 @@ import { getDatabasePath } from './src/utils/appPaths';
 import { isServerModeEnabled } from './src/config/serverMode';
 import { ServerProvider } from './src/services/server/ServerContext';
 import { reconcileServerMode } from './src/services/server/connection';
+import { startReconcileTriggers } from './src/services/reconcile';
 
 /** Connected mode exists only in builds with the flag; elsewhere this is a pass-through. */
 function ServerModeProvider({ children }: { children: React.ReactNode }) {
@@ -30,9 +31,22 @@ export default function App() {
   }, []);
 
   // Align the native connected-mode state with this build and the stored connection
-  // (also undoes a connection inherited by a build without connected mode).
+  // (also undoes a connection inherited by a build without connected mode). Then keep
+  // recorded downloads in step with the download folder — daily in the background, on
+  // coming to the foreground (at most every 6 h) and after connecting to a server —
+  // started only once the native side knows whether the phone is connected.
   useEffect(() => {
-    reconcileServerMode().catch((error) => console.warn('[App] Server mode check failed:', error));
+    let active = true;
+    let stopTriggers: (() => void) | undefined;
+    reconcileServerMode()
+      .catch((error) => console.warn('[App] Server mode check failed:', error))
+      .finally(() => {
+        if (active) stopTriggers = startReconcileTriggers();
+      });
+    return () => {
+      active = false;
+      stopTriggers?.();
+    };
   }, []);
 
   // Pick up store User-Agent changes published since this build (at most daily).

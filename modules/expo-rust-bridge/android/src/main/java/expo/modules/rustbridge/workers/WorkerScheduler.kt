@@ -24,6 +24,7 @@ object WorkerScheduler {
     private const val LIBRARY_SYNC_NOW_WORK = "library_sync_now"
     private const val SERVER_WANTS_WORK = "server_wants_periodic"
     private const val SERVER_WANTS_NOW_WORK = "server_wants_now"
+    private const val DOWNLOAD_RECONCILE_WORK = "download_reconcile_daily"
     // AutoDownloadWorker's preferences; the wants worker shares its Wi-Fi rule.
     private const val AUTO_DOWNLOAD_PREFS = "auto_download_prefs"
     private const val AUTO_DOWNLOAD_WIFI_ONLY = "wifi_only"
@@ -191,6 +192,28 @@ object WorkerScheduler {
             ExistingWorkPolicy.KEEP,
             workRequest
         )
+    }
+
+    /**
+     * Schedule the daily download folder reconcile ([DownloadReconcileWorker]) unless it is
+     * already scheduled — KEEP, so calling this on every app start doesn't push the next
+     * run back a day each time. Battery-not-low: it walks the whole download folder.
+     */
+    fun scheduleDownloadReconcile(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiresBatteryNotLow(true)
+            .build()
+        val workRequest = PeriodicWorkRequestBuilder<DownloadReconcileWorker>(24, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .setInitialDelay(1, TimeUnit.HOURS)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            DOWNLOAD_RECONCILE_WORK,
+            ExistingPeriodicWorkPolicy.KEEP,
+            workRequest
+        )
+        Log.d(TAG, "Download folder reconcile scheduled (daily, battery not low)")
     }
 
     /** Stop both the periodic and any pending one-off wants run (on disconnect). */

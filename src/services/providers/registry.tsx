@@ -142,8 +142,8 @@ const AUDIBLE: ProviderEntry = {
 
     return {
       ok: true,
-      finish: async (dbPath: string) => {
-        const linked = await linkExistingDownloads(dbPath, downloadDir);
+      finish: async () => {
+        const linked = await linkExistingDownloads(downloadDir);
         return linked === null ? null : `Existing downloads linked: ${linked}`;
       },
     };

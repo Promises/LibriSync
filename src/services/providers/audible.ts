@@ -8,19 +8,19 @@
  */
 import { Alert, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import { Directory, Paths } from 'expo-file-system';
 import {
   accountProvider,
   cancelAllBackgroundTasks,
   deleteAccount,
   saveAccount,
-  scanDownloadDirectory,
   scheduleLibrarySync,
   scheduleTokenRefresh,
   setDownloadDirectory,
 } from '../../../modules/expo-rust-bridge';
 import type { Account } from '../../../modules/expo-rust-bridge';
 import { isDemoAccount } from '../demo/demoMode';
+import { runReconcile } from '../reconcile';
+import { pickDirectoryUri } from '../../utils/pickDirectory';
 
 /**
  * The iPhone device type the app registers as since v0.0.30. Audible throttles
@@ -157,18 +157,15 @@ export async function ensureDownloadDirectory(): Promise<string | null> {
     const shouldChoose = await promptForDownloadDirectory();
     if (!shouldChoose) return null;
 
-    const selectedDirectory = await Directory.pickDirectoryAsync(
-      Platform.OS === 'android' ? undefined : Paths.document?.uri
-    );
+    const selectedUri = await pickDirectoryUri();
+    if (!selectedUri) return null;
 
-    if (!selectedDirectory?.uri) return null;
-
-    await SecureStore.setItemAsync(DOWNLOAD_PATH_KEY, selectedDirectory.uri);
+    await SecureStore.setItemAsync(DOWNLOAD_PATH_KEY, selectedUri);
     if (Platform.OS === 'android') {
-      setDownloadDirectory(selectedDirectory.uri);
+      setDownloadDirectory(selectedUri);
     }
 
-    return selectedDirectory.uri;
+    return selectedUri;
   } catch (error: any) {
     console.error('[providers/audible] Directory picker error:', error);
     Alert.alert('Download Directory Required', error.message || 'Failed to select directory');
@@ -177,25 +174,24 @@ export async function ensureDownloadDirectory(): Promise<string | null> {
 }
 
 /**
- * Match already-downloaded files in the user's directory to library rows, so a
- * reinstall doesn't present the whole library as un-downloaded.
+ * Reconcile the download folder against the freshly synced library: link files already
+ * there (so a reinstall doesn't present the whole library as un-downloaded) and notice
+ * deleted ones. See `services/reconcile.ts`.
  *
- * Android-only (SAF); returns null when there is nothing to scan.
+ * Android-only; returns the number of books linked, or null when nothing ran.
  */
-export async function linkExistingDownloads(
-  dbPath: string,
-  downloadDir: string | null,
-): Promise<number | null> {
+export async function linkExistingDownloads(downloadDir: string | null): Promise<number | null> {
   if (Platform.OS !== 'android' || !downloadDir) return null;
 
   try {
-    const stats = await scanDownloadDirectory(dbPath, downloadDir);
-    if (stats.errors.length > 0) {
-      console.warn('[providers/audible] Existing download scan warnings:', stats.errors);
+    const result = await runReconcile('library_sync');
+    if (!result || result.aborted) return null;
+    if (result.errors.length > 0) {
+      console.warn('[providers/audible] Download folder reconcile warnings:', result.errors);
     }
-    return stats.books_linked;
+    return result.linked;
   } catch (error) {
-    console.warn('[providers/audible] Existing download scan failed:', error);
+    console.warn('[providers/audible] Download folder reconcile failed:', error);
     return null;
   }
 }

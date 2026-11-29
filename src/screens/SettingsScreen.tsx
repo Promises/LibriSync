@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, Switch, Alert, Platform, Linking } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, Switch, Alert, Platform, Linking, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Updates from 'expo-updates';
@@ -7,7 +7,7 @@ import Constants from 'expo-constants';
 import { useStyles } from '../hooks/useStyles';
 import { useTheme } from '../styles/theme';
 import type { Theme } from '../hooks/useStyles';
-import { Directory, File, Paths } from 'expo-file-system';
+import { File, Paths } from 'expo-file-system';
 import * as DocumentPicker from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
 import {
@@ -22,6 +22,7 @@ import {
   cancelAllDownloads,
   cancelAllProcesses,
   copyTextToClipboard,
+  getDownloadReconcileLastRun,
   ExpoRustBridge,
 } from '../../modules/expo-rust-bridge';
 import { getDatabaseFiles, getDatabasePath } from '../utils/appPaths';
@@ -32,6 +33,8 @@ import { getLastSyncReport } from '../services/diagnostics';
 import { checkForUpdate, isGithubReleaseBuild, type UpdateInfo } from '../utils/versionCheck';
 import { isServerModeEnabled } from '../config/serverMode';
 import ServerSettingsSection from '../components/server/ServerSettingsSection';
+import { describeAbort, describeReconcile, runReconcile, type ReconcileTrigger } from '../services/reconcile';
+import { pickDirectory, pickDirectoryUri } from '../utils/pickDirectory';
 
 const DOWNLOAD_PATH_KEY = 'download_path';
 const NAMING_PATTERN_KEY = 'naming_pattern';
@@ -62,6 +65,8 @@ export default function SettingsScreen({ navigation }: any) {
   const [downloadMode, setDownloadMode] = useState<DownloadMode>('parallel');
   const [downloadFormat, setDownloadFormat] = useState<DownloadFormat>('m4b');
   const [isLoading, setIsLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [lastScanAt, setLastScanAt] = useState(0);
 
   // Sync settings
   const [syncFrequency, setSyncFrequency] = useState<SyncFrequency>('manual');
@@ -80,6 +85,7 @@ export default function SettingsScreen({ navigation }: any) {
   // Load saved settings on mount
   useEffect(() => {
     loadSettings();
+    refreshLastScan();
   }, []);
 
   // Check for updates on GitHub release builds
@@ -169,27 +175,81 @@ export default function SettingsScreen({ navigation }: any) {
     }
   };
 
+  const refreshLastScan = () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      setLastScanAt(getDownloadReconcileLastRun());
+    } catch (error) {
+      console.warn('[Settings] Could not read the last folder scan time:', error);
+    }
+  };
+
+  /**
+   * Reconcile the download folder and report the outcome in one alert (prefixed by
+   * `intro` when the scan follows choosing a folder). A run that would mark many books
+   * not downloaded asks first and reruns confirmed.
+   */
+  const scanDownloadFolder = async (
+    trigger: ReconcileTrigger,
+    intro?: string,
+    confirmMassMissing = false,
+  ) => {
+    setScanning(true);
+    try {
+      const result = await runReconcile(trigger, { confirmMassMissing });
+      const prefix = intro ? `${intro}\n\n` : '';
+      if (!result) {
+        if (intro) Alert.alert('Download Folder Set', intro);
+      } else if (result.aborted === 'mass_missing') {
+        const shown = result.missingTitles.slice(0, 5).map((title) => `• ${title}`).join('\n');
+        const more = result.missing > 5 ? `\n…and ${result.missing - 5} more` : '';
+        Alert.alert(
+          `${result.missing} books no longer found`,
+          `${prefix}Mark them as not downloaded?\n\n${shown}${more}\n\n` +
+            'Nothing is deleted. If the folder was moved or its storage removed, cancel and fix that first.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Mark Not Downloaded',
+              style: 'destructive',
+              onPress: () => scanDownloadFolder('manual', undefined, true),
+            },
+          ],
+        );
+      } else if (result.aborted) {
+        Alert.alert(intro ? 'Download Folder Set' : 'Scan Not Possible', prefix + describeAbort(result.aborted));
+      } else {
+        Alert.alert(intro ? 'Download Folder Set' : 'Download Folder Scanned', prefix + describeReconcile(result));
+      }
+    } catch (error: any) {
+      console.error('[Settings] Download folder scan failed:', error);
+      Alert.alert('Scan Failed', error?.message || String(error));
+    } finally {
+      setScanning(false);
+      refreshLastScan();
+    }
+  };
+
   const handleChooseDirectory = async () => {
     try {
-      // Use the new Directory.pickDirectoryAsync API
-      const selectedDirectory = await Directory.pickDirectoryAsync(
-        Platform.OS === 'android' ? undefined : Paths.document?.uri
-      );
+      const selectedUri = await pickDirectoryUri();
+      if (!selectedUri) return;
 
-      if (selectedDirectory) {
-        const selectedUri = selectedDirectory.uri;
-        setDownloadPath(selectedUri);
-        await saveSettings(DOWNLOAD_PATH_KEY, selectedUri);
-        if (Platform.OS === 'android') {
-          ExpoRustBridge.setDownloadDirectory(selectedUri);
-        }
-        Alert.alert('Success', `Download directory updated successfully\n\n${(selectedDirectory as any).name || 'Selected directory'}`);
+      setDownloadPath(selectedUri);
+      await saveSettings(DOWNLOAD_PATH_KEY, selectedUri);
+      if (Platform.OS === 'android') {
+        ExpoRustBridge.setDownloadDirectory(selectedUri);
       }
+      // Books already in the chosen folder are linked; the scan reports what it found.
+      await scanDownloadFolder('folder_chosen', `Downloads now go to ${getDisplayPath(selectedUri)}.`);
     } catch (error: any) {
       console.error('[Settings] Directory picker error:', error);
       Alert.alert('Error', error.message || 'Failed to select directory');
     }
   };
+
+  const formatLastScan = (at: number): string =>
+    at > 0 ? `Last scan: ${new Date(at).toLocaleString()}` : 'Not scanned yet';
 
   const handleVersionTap = async () => {
     const now = Date.now();
@@ -606,9 +666,11 @@ export default function SettingsScreen({ navigation }: any) {
       // VACUUM INTO produces a single consistent snapshot of the live database
       exportDatabase(dbPath, cacheFile.uri.replace(/^file:\/\//, ''));
 
-      const directory = await Directory.pickDirectoryAsync(
-        Platform.OS === 'android' ? undefined : Paths.document.uri
-      );
+      const directory = await pickDirectory();
+      if (!directory) {
+        cacheFile.delete();
+        return;
+      }
       const destFile = directory.createFile(fileName, 'application/x-sqlite3');
       destFile.write(await cacheFile.bytes(), {});
       cacheFile.delete();
@@ -762,6 +824,32 @@ export default function SettingsScreen({ navigation }: any) {
             <Text style={styles.settingHint}>
               Full path: {downloadPath}
             </Text>
+          )}
+
+          {Platform.OS === 'android' && (
+            <View style={styles.settingItem}>
+              <View style={styles.settingInfo}>
+                <Text style={styles.settingLabel}>Scan Download Folder</Text>
+                <Text style={styles.settingDescription}>
+                  Find books already in the folder, and notice downloads that were deleted.
+                  Files are never changed.
+                </Text>
+                <Text style={styles.settingMeta}>{formatLastScan(lastScanAt)}</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.button}
+                onPress={() => scanDownloadFolder('manual')}
+                disabled={isLoading || scanning || !downloadPath}
+                accessibilityRole="button"
+                accessibilityState={{ busy: scanning, disabled: isLoading || scanning || !downloadPath }}
+              >
+                {scanning ? (
+                  <ActivityIndicator size="small" color={colors.accent} />
+                ) : (
+                  <Text style={styles.buttonText}>Scan</Text>
+                )}
+              </TouchableOpacity>
+            </View>
           )}
 
           <View style={styles.settingItem}>
@@ -1141,6 +1229,11 @@ const createStyles = (theme: Theme) => ({
   },
   settingDescription: {
     ...theme.typography.caption,
+  },
+  settingMeta: {
+    ...theme.typography.caption,
+    marginTop: theme.spacing.xs,
+    color: theme.colors.textSecondary,
   },
   settingHint: {
     ...theme.typography.caption,

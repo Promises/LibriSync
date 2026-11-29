@@ -40,7 +40,7 @@ import {
 import type {Book, Account, DownloadTask, EnqueueStatus, ProviderId, StageProgress} from '../../modules/expo-rust-bridge';
 import * as SecureStore from 'expo-secure-store';
 import * as DocumentPicker from 'expo-document-picker';
-import {Directory, Paths} from 'expo-file-system';
+import {pickDirectory} from '../utils/pickDirectory';
 import {getDatabasePath} from '../utils/appPaths';
 import {getBook} from '../services/librivox';
 import LegacyAccountBanner from '../components/LegacyAccountBanner';
@@ -48,6 +48,7 @@ import {hasLegacyAudibleAccounts} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
 import {isStandalonePaused} from '../services/server/connection';
 import {formatEtaShort, isBetweenParts, isSavedTask, taskPerBook} from '../services/downloadTasks';
+import {subscribeToReconcile} from '../services/reconcile';
 import {DEMO_BOOKS, DEMO_SERIES, DEMO_CATEGORIES, DEMO_ACCOUNT} from '../services/demo/demoData';
 import {isDemoAccountId, isDemoBook, filterSortPaginate} from '../services/demo/demoMode';
 import * as demoDownloads from '../services/demo/demoDownloads';
@@ -188,13 +189,18 @@ export default function LibraryScreen() {
     // Debounce search
     const searchTimeout = useRef<NodeJS.Timeout | null>(null);
 
+    // Bumped when a download folder reconcile links or clears books, to reload the list.
+    const [reconcileVersion, setReconcileVersion] = useState(0);
+
     // Load saved preferences on mount
     useEffect(() => {
         loadPreferences();
         loadFilterOptions();
     }, []);
 
-    // Load books when filters change
+    useEffect(() => subscribeToReconcile(() => setReconcileVersion(version => version + 1)), []);
+
+    // Load books when filters change (or a reconcile changed what is downloaded)
     useEffect(() => {
         // Debounce search
         if (searchTimeout.current) {
@@ -210,7 +216,7 @@ export default function LibraryScreen() {
                 clearTimeout(searchTimeout.current);
             }
         };
-    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts]);
+    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts, reconcileVersion]);
 
     // Reload books when tab is focused
     useFocusEffect(
@@ -769,9 +775,8 @@ export default function LibraryScreen() {
                 return;
             }
 
-            const directory = await Directory.pickDirectoryAsync(
-                Platform.OS === 'android' ? undefined : Paths.document.uri
-            );
+            const directory = await pickDirectory();
+            if (!directory) return;
             const files = await exportLibrary(books, directory, {
                 formats: exportFormats,
                 sortField: exportSortField,

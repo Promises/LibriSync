@@ -9,7 +9,8 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
 import expo.modules.rustbridge.ExpoRustBridgeModule
-import expo.modules.rustbridge.ExistingDownloadScanner
+import expo.modules.rustbridge.DownloadDirectorySettings
+import expo.modules.rustbridge.reconcile.DownloadReconciler
 import expo.modules.rustbridge.ServerModeState
 import expo.modules.rustbridge.tasks.BackgroundTaskManager
 import kotlinx.coroutines.Dispatchers
@@ -210,20 +211,18 @@ class LibrarySyncWorker(
 
             Log.d(TAG, "Library sync complete: $totalItemsSynced items ($totalItemsAdded added, $totalItemsUpdated updated)")
 
-            val downloadDirectory = ExistingDownloadScanner.getSavedDownloadDirectory(applicationContext)
-            if (!downloadDirectory.isNullOrBlank()) {
+            // Reconcile the download folder against the freshly synced library: link files
+            // already there, notice ones deleted. Changes nothing if the folder is unreadable
+            // or a mass-missing run would need confirming.
+            if (DownloadDirectorySettings.get(applicationContext) != null) {
                 try {
-                    val scanResult = ExistingDownloadScanner.scan(applicationContext, dbPath, downloadDirectory)
-                    Log.d(
-                        TAG,
-                        "Existing download scan complete: ${scanResult.booksLinked} linked, " +
-                            "${scanResult.booksAlreadyLinked} already linked, ${scanResult.filesUnmatched} unmatched"
-                    )
+                    val result = DownloadReconciler.reconcile(applicationContext, dbPath, null, null)
+                    Log.d(TAG, "Download folder reconcile after sync: ${result.summary()}")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Existing download scan failed after successful library sync", e)
+                    Log.w(TAG, "Download folder reconcile failed after successful library sync", e)
                 }
             } else {
-                Log.d(TAG, "No download directory configured; skipping existing download scan")
+                Log.d(TAG, "No download directory configured; skipping download folder reconcile")
             }
 
             // Let auto-download react to the freshly synced library. This is the WorkManager

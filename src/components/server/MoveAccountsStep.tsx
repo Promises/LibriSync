@@ -25,7 +25,8 @@ import { errorText, useServerClient } from './serverUi';
 
 const STORE_PROVIDERS = new Set<string>(['audible', 'librofm', 'chirp']);
 
-type RowState = 'pending' | 'moved' | 'skipped';
+/** `onServer`: the server already has an account with this id — nothing to move. */
+type RowState = 'pending' | 'moved' | 'skipped' | 'onServer';
 
 interface Props {
   serverName: string;
@@ -51,13 +52,26 @@ export default function MoveAccountsStep({ serverName, onDone }: Props) {
         // Unscoped on purpose: every store's accounts are offered.
         const all = await getAllAccounts(dbPath);
         const moved = await getMovedAccountIds();
+        // Account ids are built the same way on the phone and the server (Audible
+        // `<user>:<cc>`, Libro.fm email, Chirp `chirp:<id>`), so an equal id means the
+        // server already has this account. If the server can't be asked, offer every one.
+        const onServer = new Set<string>();
+        try {
+          for (const acc of await api().listAccounts()) onServer.add(acc.id);
+        } catch (error) {
+          console.warn('[MoveAccountsStep] Could not list the server accounts:', error);
+        }
         if (cancelled) return;
         const stores = all.filter(
           (acc) => STORE_PROVIDERS.has(accountProvider(acc)) && !isDemoAccount(acc),
         );
         setAccounts(stores);
         setRows(Object.fromEntries(
-          stores.map((acc) => [acc.account_id, moved.includes(acc.account_id) ? 'moved' : 'pending']),
+          stores.map((acc): [string, RowState] => [
+            acc.account_id,
+            onServer.has(acc.account_id) ? 'onServer'
+              : moved.includes(acc.account_id) ? 'moved' : 'pending',
+          ]),
         ));
       } catch (error) {
         console.error('[MoveAccountsStep] Could not read phone accounts:', error);
@@ -144,6 +158,9 @@ export default function MoveAccountsStep({ serverName, onDone }: Props) {
                     <Text style={[styles.badge, { color: colors.success }]}>Moved</Text>
                   )}
                   {state === 'skipped' && <Text style={styles.badge}>Skipped</Text>}
+                  {state === 'onServer' && (
+                    <Text style={[styles.badge, { color: colors.success }]}>Already on the server</Text>
+                  )}
                 </View>
                 {state === 'pending' && (
                   provider ? (

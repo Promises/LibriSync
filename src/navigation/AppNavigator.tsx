@@ -16,6 +16,7 @@ import { isServerModeEnabled } from '../config/serverMode';
 
 import LibraryScreen from '../screens/LibraryScreen';
 import DownloadsScreen from '../screens/DownloadsScreen';
+import DownloadScanScreen from '../screens/DownloadScanScreen';
 import AccountsScreen from '../screens/AccountsScreen';
 import LibriVoxBrowseScreen from '../screens/LibriVoxBrowseScreen';
 import SettingsScreen from '../screens/SettingsScreen';
@@ -44,6 +45,7 @@ const SERVER_MODE = isServerModeEnabled();
 type SettingsStackParamList = {
   SettingsMain: undefined;
   Downloads: undefined;
+  DownloadScan: undefined;
   // Connected mode (registered only when the build has server mode).
   ConnectServer: undefined;
   Pair: PairScreenParams;
@@ -102,13 +104,15 @@ function AccountsStackScreen() {
 }
 
 /**
- * Settings, with Downloads pushed from its top row. Both screens draw their own headers.
+ * Settings, with Downloads pushed from its top row and the download folder scan's details
+ * from Storage. Every screen draws its own header.
  */
 function SettingsStackScreen() {
   return (
     <SettingsStack.Navigator screenOptions={{ headerShown: false }}>
       <SettingsStack.Screen name="SettingsMain" component={SettingsScreen} />
       <SettingsStack.Screen name="Downloads" component={DownloadsScreen} />
+      <SettingsStack.Screen name="DownloadScan" component={DownloadScanScreen} />
       {SERVER_MODE && (
         <>
           <SettingsStack.Screen name="ConnectServer" component={ConnectServerScreen} />

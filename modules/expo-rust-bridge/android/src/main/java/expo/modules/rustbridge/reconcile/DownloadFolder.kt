@@ -33,6 +33,17 @@ class DownloadFolder private constructor(
 
     enum class Presence { PRESENT, MISSING, UNVERIFIABLE }
 
+    /** Why a recorded download couldn't be checked. */
+    enum class Unverifiable(val code: String) {
+        /** The app no longer holds a permission for where it was saved. */
+        NO_ACCESS("no_access"),
+        /** The storage it is on doesn't answer (an SD card taken out, say). */
+        STORAGE_AWAY("storage_unavailable"),
+    }
+
+    /** A recorded download's [presence]; [reason] when it is [Presence.UNVERIFIABLE]. */
+    data class Check(val presence: Presence, val reason: Unverifiable? = null)
+
     companion object {
         private const val TAG = "DownloadFolder"
         /** Deeper than any naming pattern produces; stops a pathological tree. */
@@ -132,7 +143,13 @@ class DownloadFolder private constructor(
                         if (folders.size < MAX_DEPTH) visit(child, folders + child.name)
                     } else if (isAudioName(child.name)) {
                         val path = child.absolutePath
-                        entries.add(FolderEntry(MatchFile(keyOf(path), path, folders, child.name), child.length()))
+                        entries.add(
+                            FolderEntry(
+                                MatchFile(keyOf(path), path, folders, child.name),
+                                child.length(),
+                                child.lastModified().takeIf { it > 0 } ?: -1L,
+                            )
+                        )
                     }
                 }
             }
@@ -146,6 +163,7 @@ class DownloadFolder private constructor(
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
             DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
         val authority = tree.authority
         val pending = ArrayDeque<Pair<String, List<String>>>()
@@ -175,7 +193,8 @@ class DownloadFolder private constructor(
                     } else if (isAudioName(name, mime)) {
                         val uri = DocumentsContract.buildDocumentUriUsingTree(tree, childId).toString()
                         val size = if (c.isNull(3)) -1L else c.getLong(3)
-                        entries.add(FolderEntry(MatchFile("saf:$authority:$childId", uri, folders, name), size))
+                        val modified = if (c.isNull(4)) -1L else (c.getLong(4).takeIf { it > 0 } ?: -1L)
+                        entries.add(FolderEntry(MatchFile("saf:$authority:$childId", uri, folders, name), size, modified))
                     }
                 }
             }
@@ -192,14 +211,18 @@ class DownloadFolder private constructor(
      * permission or an unmounted card reads as [Presence.UNVERIFIABLE], never as gone);
      * for a plain path, its nearest existing ancestor is a real, readable folder.
      */
-    fun presenceOf(location: String): Presence {
+    fun presenceOf(location: String): Check {
         if (!location.startsWith("content://")) {
             val file = File(location.removePrefix("file://"))
-            if (file.exists()) return Presence.PRESENT
+            if (file.exists()) return Check(Presence.PRESENT)
             var ancestor = file.parentFile
             while (ancestor != null && !ancestor.exists()) ancestor = ancestor.parentFile
             val volumeLevel = ancestor == null || ancestor.absolutePath.count { it == '/' } < 3
-            return if (volumeLevel || !ancestor!!.canRead()) Presence.UNVERIFIABLE else Presence.MISSING
+            return when {
+                volumeLevel -> Check(Presence.UNVERIFIABLE, Unverifiable.STORAGE_AWAY)
+                !ancestor!!.canRead() -> Check(Presence.UNVERIFIABLE, Unverifiable.NO_ACCESS)
+                else -> Check(Presence.MISSING)
+            }
         }
 
         val uri = Uri.parse(location)
@@ -207,19 +230,52 @@ class DownloadFolder private constructor(
             val exists = resolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
                 ?.use { it.moveToFirst() }
             when {
-                exists == true -> Presence.PRESENT
-                storageAnswersFor(uri) -> Presence.MISSING
-                else -> Presence.UNVERIFIABLE
+                exists == true -> Check(Presence.PRESENT)
+                storageAnswersFor(uri) -> Check(Presence.MISSING)
+                else -> unverifiable(uri)
             }
         } catch (e: SecurityException) {
-            Presence.UNVERIFIABLE
+            Check(Presence.UNVERIFIABLE, Unverifiable.NO_ACCESS)
         } catch (e: Exception) {
             // Providers report a deleted document as FileNotFoundException, or (asking
             // whether it is inside the tree) IllegalArgumentException.
             val looksMissing = e is FileNotFoundException || e is IllegalArgumentException
-            if (looksMissing && storageAnswersFor(uri)) Presence.MISSING else Presence.UNVERIFIABLE
+            if (looksMissing && storageAnswersFor(uri)) Check(Presence.MISSING) else unverifiable(uri)
         }
     }
+
+    /** A SAF location whose storage didn't answer: lost permission, or storage that's away. */
+    private fun unverifiable(uri: Uri): Check {
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+        val held = treeId != null && resolver.persistedUriPermissions.any {
+            it.isReadPermission && it.uri.authority == uri.authority &&
+                runCatching { DocumentsContract.getTreeDocumentId(it.uri) }.getOrNull() == treeId
+        }
+        return Check(Presence.UNVERIFIABLE, if (held) Unverifiable.STORAGE_AWAY else Unverifiable.NO_ACCESS)
+    }
+
+    /**
+     * [location] (a recorded download) as a person reads it: relative to this folder
+     * when inside it, else the path on its storage.
+     */
+    fun displayPathOf(location: String): DisplayPath {
+        if (!location.startsWith("content://")) {
+            return relativeDisplayPath(location.removePrefix("file://"), rootFile?.absolutePath, isDocumentId = false)
+        }
+        val docId = runCatching { DocumentsContract.getDocumentId(Uri.parse(location)) }.getOrNull()
+            ?: return DisplayPath(location, inFolder = false)
+        val treeId = treeUri?.let { runCatching { DocumentsContract.getTreeDocumentId(it) }.getOrNull() }
+        return relativeDisplayPath(docId, treeId, isDocumentId = true)
+    }
+
+    /** The folder's name as a person reads it ("Audiobooks"), not its URI. */
+    val displayName: String
+        get() {
+            val tree = treeUri ?: return rootFile?.absolutePath ?: location
+            val treeId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return location
+            val path = treeId.substringAfter(':', treeId)
+            return path.ifBlank { if (treeId.startsWith("primary:")) "Internal storage" else treeId.trimEnd(':') }
+        }
 
     private val treeAnswers = HashMap<String, Boolean>()
 

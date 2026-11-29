@@ -59,6 +59,7 @@ class DownloadReconcileWorker(
                             parseSeriesSequence(book.opt("seriesSequence")),
                         ),
                         recordJson = book.toString(),
+                        provider = book.optString("provider").takeIf { it.isNotBlank() && it != "null" },
                     )
                 }
             } catch (e: Exception) {

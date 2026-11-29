@@ -485,6 +485,20 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    /**
+     * The last download folder scan's details (lists of what was linked, missing, unclear,
+     * …) as the JSON string the reconcile saved, or null if none was saved yet.
+     * `summaryOnly`: the same without the lists (when, mode, folder, counts).
+     */
+    AsyncFunction("getLastDownloadScan") { summaryOnly: Boolean ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("json" to DownloadReconciler.lastScanJson(context, summaryOnly)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
     /** When a download folder reconcile last ran (epoch ms, 0 = never). */
     Function("getDownloadReconcileLastRun") {
       try {

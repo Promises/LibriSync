@@ -9,6 +9,7 @@ import expo.modules.rustbridge.DownloadDirectorySettings
 import expo.modules.rustbridge.ServerApi
 import expo.modules.rustbridge.reconcile.DownloadReconciler
 import expo.modules.rustbridge.reconcile.MatchBook
+import expo.modules.rustbridge.reconcile.parseSeriesSequence
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -55,6 +56,7 @@ class DownloadReconcileWorker(
                             id, title,
                             (0 until (authors?.length() ?: 0)).mapNotNull { authors!!.optString(it).takeIf(String::isNotBlank) },
                             book.optString("series").takeIf { it.isNotBlank() && it != "null" },
+                            parseSeriesSequence(book.opt("seriesSequence")),
                         ),
                         recordJson = book.toString(),
                     )

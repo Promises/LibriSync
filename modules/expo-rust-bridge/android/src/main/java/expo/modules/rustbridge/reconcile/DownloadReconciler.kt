@@ -369,7 +369,10 @@ object DownloadReconciler {
                 if (id.isBlank() || title.isBlank()) continue
                 books.add(
                     Candidate(
-                        MatchBook(id, title, strings(book.optJSONArray("authors")), book.optStringOrNull("series_name")),
+                        MatchBook(
+                            id, title, strings(book.optJSONArray("authors")), book.optStringOrNull("series_name"),
+                            parseSeriesSequence(book.opt("series_sequence")),
+                        ),
                         recordJson = null,
                     )
                 )
@@ -447,7 +450,10 @@ object DownloadReconciler {
             if (id.isBlank() || title.isBlank()) continue
             out.add(
                 Candidate(
-                    MatchBook(id, title, strings(item.optJSONArray("authors")), item.optStringOrNull("series")),
+                    MatchBook(
+                        id, title, strings(item.optJSONArray("authors")), item.optStringOrNull("series"),
+                        parseSeriesSequence(item.opt("seriesSequence")),
+                    ),
                     recordJson = item.toString(),
                 )
             )

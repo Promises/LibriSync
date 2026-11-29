@@ -35,6 +35,37 @@ class DownloadMatchingTest {
         assertEquals("B000000001", (match as FileMatch.Match).bookId)
     }
 
+    /** Book 1's title is the series name, so it is in every path of the series. */
+    private val seriesWhoseFirstTitleIsTheSeries = ReconcileMatcher(listOf(
+        MatchBook("B08V8B2CGV", "Dungeon Crawler Carl", listOf("Matt Dinniman"), "Dungeon Crawler Carl", 1.0),
+        MatchBook("B0934GTSGT", "Carl's Doomsday Scenario", listOf("Matt Dinniman"), "Dungeon Crawler Carl", 2.0),
+        MatchBook("B094XCNV6G", "The Dungeon Anarchist's Cookbook", listOf("Matt Dinniman"), "Dungeon Crawler Carl", 3.0),
+        MatchBook("B09ZJ82C7Y", "The Butcher's Masquerade", listOf("Matt Dinniman"), "Dungeon Crawler Carl", 5.0),
+    ))
+
+    @Test
+    fun theSeriesNumberInThePathPicksTheBookWhenTheFirstTitleIsTheSeriesName() {
+        // Paths exactly as the phone's naming pattern wrote them (seen on a Pixel 10).
+        for ((path, id) in listOf(
+            "Matt Dinniman/Dungeon Crawler Carl 2 - Carls Doomsday Scenario/Dungeon Crawler Carl 2 - Carl's Doomsday Scenario.m4b" to "B0934GTSGT",
+            "Matt Dinniman/Dungeon Crawler Carl 3 - The Dungeon Anarchist's Cookbook/Dungeon Crawler Carl 3 - The Dungeon Anarchist's Cookbook.m4b" to "B094XCNV6G",
+            "Matt Dinniman/Dungeon Crawler Carl 5 - The Butcher's Masquerade/Dungeon Crawler Carl 5 - The Butcher's Masquerade.m4b" to "B09ZJ82C7Y",
+            "Matt Dinniman/Dungeon Crawler Carl 1 - Dungeon Crawler Carl/Dungeon Crawler Carl 1 - Dungeon Crawler Carl.m4b" to "B08V8B2CGV",
+        )) {
+            val match = seriesWhoseFirstTitleIsTheSeries.match(file(path))
+            assertTrue("$path → $match", match is FileMatch.Match && match.bookId == id)
+        }
+    }
+
+    @Test
+    fun seriesPositionsParseFromBothStores() {
+        assertEquals(2.0, parseSeriesSequence("2")!!, 0.0)
+        assertEquals(2.5, parseSeriesSequence("2.5")!!, 0.0)
+        assertEquals(3.0, parseSeriesSequence(3.0)!!, 0.0)
+        assertNull(parseSeriesSequence("Book Three"))
+        assertNull(parseSeriesSequence(null))
+    }
+
     @Test
     fun productIdInThePathWinsOutright() {
         val match = matcher.match(file("misc/B000000002_download.m4b"))

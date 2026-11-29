@@ -21,7 +21,16 @@ data class MatchBook(
     val title: String,
     val authors: List<String> = emptyList(),
     val series: String? = null,
+    /** Position in [series] ("2", 2.0). Breaks ties between books of one series. */
+    val seriesSequence: Double? = null,
 )
+
+/** Parse a series position as the stores give it ("2", "2.5", 2.0); null if absent. */
+fun parseSeriesSequence(raw: Any?): Double? = when (raw) {
+    is Number -> raw.toDouble().takeIf { it.isFinite() && it > 0 }
+    is String -> raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+    else -> null
+}
 
 /**
  * An audio file found in the download folder.
@@ -90,6 +99,14 @@ class ReconcileMatcher(books: List<MatchBook>) {
         const val MIN_MATCH_SCORE = 700
         /** The best book must beat the runner-up by this much, or the file is ambiguous. */
         const val MIN_SCORE_MARGIN = 40
+        /**
+         * The path names the book's position right after the series name ("Dungeon Crawler
+         * Carl 2 - …"). A file of book 2 otherwise ties with book 1 when book 1's title is
+         * the series name, since that title is in every path of the series.
+         */
+        const val SEQUENCE_MATCH_BONUS = 60
+        /** The path names a different position in this series: almost certainly another book. */
+        const val SEQUENCE_MISMATCH_PENALTY = 200
         /** Ids shorter than this are too likely to appear by accident. */
         private const val MIN_ID_LENGTH = 6
         private const val MAX_JOINED_WORD = 40
@@ -103,6 +120,11 @@ class ReconcileMatcher(books: List<MatchBook>) {
         val titleTokens = TextNorm.tokens(book.title)
         val compactAuthors = book.authors.map(TextNorm::compact).filter { it.length >= 5 }
         val compactSeries = book.series?.let(TextNorm::compact).orEmpty()
+        /** "<series> [book|vol|volume|part|no] <n>" in a normalized path; only for whole-number positions. */
+        val sequencePattern: Regex? = book.series?.let(TextNorm::normalize)
+            ?.takeIf { it.length >= 5 && book.seriesSequence != null && book.seriesSequence % 1.0 == 0.0 }
+            ?.let { Regex("(?:^| )" + Regex.escape(it) + " (?:book |vol |volume |part |no )?(\\d+)(?: |$)") }
+        val wholeSequence: Long? = book.seriesSequence?.takeIf { it % 1.0 == 0.0 }?.toLong()
         val upperId = book.id.uppercase(Locale.US)
     }
 
@@ -212,6 +234,14 @@ class ReconcileMatcher(books: List<MatchBook>) {
         if (score > 0 && book.compactAuthors.any { file.compactSearchText.contains(it) }) score += 150
         if (score > 0 && book.compactSeries.length >= 5 && file.compactSearchText.contains(book.compactSeries)) {
             score += 80
+        }
+        if (score > 0 && book.sequencePattern != null) {
+            val named = book.sequencePattern.findAll(file.searchText)
+                .mapNotNull { it.groupValues[1].toLongOrNull() }
+                .toSet()
+            if (named.isNotEmpty()) {
+                score += if (book.wholeSequence in named) SEQUENCE_MATCH_BONUS else -SEQUENCE_MISMATCH_PENALTY
+            }
         }
         return score
     }

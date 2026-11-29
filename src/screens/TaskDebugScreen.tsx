@@ -73,7 +73,8 @@ export default function TaskDebugScreen() {
       const dbPath = getDatabasePath();
 
       initializeDatabase(dbPath);
-      const account = await getPrimaryAccount(dbPath);
+      // The debug tasks drive the Audible pipeline.
+      const account = await getPrimaryAccount(dbPath, 'audible');
       setHasAccount(account !== null);
     } catch (error) {
       console.error('[TaskDebug] Error checking account:', error);

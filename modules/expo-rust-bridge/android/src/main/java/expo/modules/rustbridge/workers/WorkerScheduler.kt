@@ -22,6 +22,11 @@ object WorkerScheduler {
     private const val TOKEN_REFRESH_WORK = "token_refresh_periodic"
     private const val LIBRARY_SYNC_WORK = "library_sync_periodic"
     private const val LIBRARY_SYNC_NOW_WORK = "library_sync_now"
+    private const val SERVER_WANTS_WORK = "server_wants_periodic"
+    private const val SERVER_WANTS_NOW_WORK = "server_wants_now"
+    // AutoDownloadWorker's preferences; the wants worker shares its Wi-Fi rule.
+    private const val AUTO_DOWNLOAD_PREFS = "auto_download_prefs"
+    private const val AUTO_DOWNLOAD_WIFI_ONLY = "wifi_only"
 
     /**
      * Schedule periodic token refresh worker
@@ -135,6 +140,65 @@ object WorkerScheduler {
             Log.e(TAG, "Failed to enqueue immediate library sync", e)
             throw e
         }
+    }
+
+    /**
+     * Schedule the connected-mode wants worker ([ServerWantsWorker]) every 15 minutes
+     * (WorkManager's minimum).
+     *
+     * Uses auto-download's Wi-Fi setting (`auto_download_prefs` / `wifi_only`, default on)
+     * — pulling a book onto the phone is the same kind of transfer.
+     */
+    fun scheduleServerWants(context: Context) {
+        val wifiOnly = context.getSharedPreferences(AUTO_DOWNLOAD_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(AUTO_DOWNLOAD_WIFI_ONLY, true)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+
+        val workRequest = PeriodicWorkRequestBuilder<ServerWantsWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            SERVER_WANTS_WORK,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            workRequest
+        )
+        Log.d(TAG, "Server wants worker scheduled (every 15 min, WiFi-only: $wifiOnly)")
+    }
+
+    /**
+     * Run the wants worker once, now — called when the app comes to the foreground, the
+     * moment a download service start is certain to be allowed. Same network rule as the
+     * periodic run.
+     */
+    fun runServerWantsNow(context: Context) {
+        val wifiOnly = context.getSharedPreferences(AUTO_DOWNLOAD_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(AUTO_DOWNLOAD_WIFI_ONLY, true)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+
+        // Not expedited: before Android 12 an expedited CoroutineWorker must supply
+        // foreground info, and an ordinary one-off request with the app open runs promptly.
+        val workRequest = OneTimeWorkRequestBuilder<ServerWantsWorker>()
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            SERVER_WANTS_NOW_WORK,
+            ExistingWorkPolicy.KEEP,
+            workRequest
+        )
+    }
+
+    /** Stop both the periodic and any pending one-off wants run (on disconnect). */
+    fun cancelServerWants(context: Context) {
+        val workManager = WorkManager.getInstance(context)
+        workManager.cancelUniqueWork(SERVER_WANTS_WORK)
+        workManager.cancelUniqueWork(SERVER_WANTS_NOW_WORK)
+        Log.d(TAG, "Server wants worker cancelled")
     }
 
     /**

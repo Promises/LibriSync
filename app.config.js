@@ -5,6 +5,16 @@ const versionCode = Math.floor(Date.now() / 10000);
 // Use APP_VERSION from environment (set by CI/CD from git tag), or fallback to default
 const version = process.env.APP_VERSION || "0.0.4";
 
+// Connected mode (the app as a client of a LibriSync Server; server/CONNECTED_MODE.md).
+// GitHub release builds set ENABLE_SERVER_MODE=true; Play builds leave it unset.
+const serverModeRequested = process.env.ENABLE_SERVER_MODE === 'true';
+// The JS flag is also on in development, like enableDebugScreen.
+const enableServerMode = serverModeRequested || process.env.NODE_ENV === 'development';
+// The cleartext plugin keys on the explicit request only: `expo prebuild` itself sets
+// NODE_ENV=development when it is unset, so keying on enableServerMode would put
+// usesCleartextTraffic into every Play build's manifest. Debug builds don't need it —
+// React Native's debug manifest already allows cleartext (for Metro).
+
 export default {
   expo: {
     name: "LibriSync",
@@ -80,7 +90,8 @@ export default {
       "./plugins/withReleaseSigning",
       "./plugins/withAbiSplits",
       "./plugins/withOptionalPortraitScreen",
-      "./plugins/withNdkVersion"
+      "./plugins/withNdkVersion",
+      ["./plugins/withServerModeCleartext", { enabled: serverModeRequested }]
     ],
     extra: {
       eas: {
@@ -90,7 +101,9 @@ export default {
       // Override with: EXPO_PUBLIC_ENABLE_DEBUG_SCREEN=true/false
       enableDebugScreen: process.env.EXPO_PUBLIC_ENABLE_DEBUG_SCREEN === 'true' || process.env.NODE_ENV === 'development',
       // Set GITHUB_RELEASE=true during CI/APK builds to enable update checks
-      isGithubRelease: process.env.GITHUB_RELEASE === 'true'
+      isGithubRelease: process.env.GITHUB_RELEASE === 'true',
+      // Connected mode; see enableServerMode above.
+      enableServerMode
     }
   }
 };

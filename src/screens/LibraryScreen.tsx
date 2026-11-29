@@ -12,6 +12,8 @@ import {
     getAllSeries,
     getAllCategories,
     getAllAccounts,
+    isServerAccountId,
+    isStoreAccount,
     initializeDatabase,
     refreshToken,
     enqueueDownloadNew,
@@ -44,6 +46,7 @@ import {getBook} from '../services/librivox';
 import LegacyAccountBanner from '../components/LegacyAccountBanner';
 import {hasLegacyAudibleAccounts} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
+import {isStandalonePaused} from '../services/server/connection';
 import {formatEtaShort, isBetweenParts, isSavedTask, taskPerBook} from '../services/downloadTasks';
 import {DEMO_BOOKS, DEMO_SERIES, DEMO_CATEGORIES, DEMO_ACCOUNT} from '../services/demo/demoData';
 import {isDemoAccountId, isDemoBook, filterSortPaginate} from '../services/demo/demoMode';
@@ -328,8 +331,9 @@ export default function LibraryScreen() {
                 initializeDatabase(dbPath);
                 const series = getAllSeries(dbPath);
                 const categories = getAllCategories(dbPath);
-                // Unscoped on purpose: the account filter chips span every provider.
-                const accounts = await getAllAccounts(dbPath);
+                // Unscoped on purpose: the account filter chips span every store
+                // provider — but not the LibriSync Server's pseudo-account.
+                const accounts = (await getAllAccounts(dbPath)).filter(isStoreAccount);
 
                 setAllSeries(series);
                 setAllCategories(categories);
@@ -470,10 +474,14 @@ export default function LibraryScreen() {
             let remoteEpisodeCount: number | null = null;
 
             try {
-                const accountId = podcast.account?.split(',').find(Boolean) || singleAccountFilter;
-                const account = accountId
-                    ? await getAccount(dbPath, accountId)
-                    : await getPrimaryAccount(dbPath, 'audible');
+                const accountId = getBookAccountIds(podcast)[0] || singleAccountFilter;
+                // Connected to a LibriSync Server: the phone's Audible account is paused,
+                // so show the episodes already stored rather than syncing more.
+                const account = isStandalonePaused()
+                    ? null
+                    : accountId
+                        ? await getAccount(dbPath, accountId)
+                        : await getPrimaryAccount(dbPath, 'audible');
 
                 if (account) {
                     const syncStats = await syncPodcastEpisodes(
@@ -945,11 +953,13 @@ export default function LibraryScreen() {
             ));
     };
 
+    // Store accounts only: a book pulled from a LibriSync Server is also linked to the
+    // server's pseudo-account, which can neither label nor download it here.
     const getBookAccountIds = (book: Book): string[] => {
         return (book.account || '')
             .split(',')
             .map(value => value.trim())
-            .filter(Boolean);
+            .filter(value => value && !isServerAccountId(value));
     };
 
     const getBookAccountLabels = (book: Book): string[] => {

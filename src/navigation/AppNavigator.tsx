@@ -12,6 +12,7 @@ import Constants from 'expo-constants';
 import * as SecureStore from 'expo-secure-store';
 import { useTheme } from '../styles/theme';
 import { checkForUpdate, isGithubReleaseBuild } from '../utils/versionCheck';
+import { isServerModeEnabled } from '../config/serverMode';
 
 import LibraryScreen from '../screens/LibraryScreen';
 import DownloadsScreen from '../screens/DownloadsScreen';
@@ -19,6 +20,7 @@ import AccountsScreen from '../screens/AccountsScreen';
 import LibriVoxBrowseScreen from '../screens/LibriVoxBrowseScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import TaskDebugScreen from '../screens/TaskDebugScreen';
+import PairScreen, { type PairScreenParams } from '../screens/server/PairScreen';
 
 const Tab = createBottomTabNavigator();
 const AccountsStack = createNativeStackNavigator();
@@ -28,9 +30,15 @@ const DEBUG_MODE_KEY = 'debug_mode_enabled';
 /**
  * In-app links. `librisync://downloads` — what tapping a download notification opens —
  * lands on Settings → Downloads with Settings underneath, so Back still leads somewhere.
+ * `librisync://pair?url=…&code=…` — a LibriSync Server's pairing QR code — opens
+ * Settings → Pair with the query as params, in builds with connected mode only.
  * The scheme is declared in app.config.js.
  */
-type SettingsStackParamList = { SettingsMain: undefined; Downloads: undefined };
+type SettingsStackParamList = {
+  SettingsMain: undefined;
+  Downloads: undefined;
+  Pair: PairScreenParams;
+};
 type RootTabParamList = {
   Library: undefined;
   Accounts: undefined;
@@ -47,6 +55,7 @@ const linking: LinkingOptions<RootTabParamList> = {
         screens: {
           SettingsMain: 'settings',
           Downloads: 'downloads',
+          ...(isServerModeEnabled() ? { Pair: 'pair' } : {}),
         },
       },
     },
@@ -76,6 +85,7 @@ function SettingsStackScreen() {
     <SettingsStack.Navigator screenOptions={{ headerShown: false }}>
       <SettingsStack.Screen name="SettingsMain" component={SettingsScreen} />
       <SettingsStack.Screen name="Downloads" component={DownloadsScreen} />
+      {isServerModeEnabled() && <SettingsStack.Screen name="Pair" component={PairScreen} />}
     </SettingsStack.Navigator>
   );
 }

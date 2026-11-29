@@ -11,7 +11,7 @@
  */
 import React from 'react';
 import { accountProvider } from '../../../modules/expo-rust-bridge';
-import type { Account, ProviderId } from '../../../modules/expo-rust-bridge';
+import type { Account, ProviderId, StoreProviderId } from '../../../modules/expo-rust-bridge';
 import type { ColorScheme } from '../../styles/theme';
 import LoginScreen from '../../screens/LoginScreen';
 import CredentialLoginScreen from '../../screens/CredentialLoginScreen';
@@ -55,7 +55,7 @@ export interface SyncPreparation {
 }
 
 export interface ProviderEntry {
-  id: ProviderId;
+  id: StoreProviderId;
   name: string;
   description: string;
   /** Drawn at the caller's size, in `tint`. */
@@ -106,7 +106,7 @@ export interface ProviderEntry {
  * stable across renders.
  */
 function credentialLogin(
-  provider: ProviderId,
+  provider: StoreProviderId,
   providerName: string,
   blurb: string,
 ): React.ComponentType<ProviderLoginProps> {
@@ -222,7 +222,7 @@ export function planDownloadProvider(source: ProviderId | undefined): ProviderEn
  * LibriVox: a catalogue, not an account. Presented as a browse destination.
  */
 export const LIBRIVOX_BROWSE = {
-  id: 'librivox' as ProviderId,
+  id: 'librivox' as StoreProviderId,
   name: 'LibriVox',
   description: 'Free public domain audiobooks. No account needed.',
   Icon: LibriVoxIcon,
@@ -233,7 +233,7 @@ export const LIBRIVOX_BROWSE = {
  * Every source a book can come from — for the library's source filter and the Settings
  * switches that turn a store on or off.
  */
-export const BOOK_SOURCES: { id: ProviderId; name: string; description: string }[] = [
+export const BOOK_SOURCES: { id: StoreProviderId; name: string; description: string }[] = [
   AUDIBLE,
   LIBRIVOX_BROWSE,
   ...ACCOUNT_PROVIDERS.filter((e) => e.id !== AUDIBLE.id),

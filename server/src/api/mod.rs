@@ -3,6 +3,10 @@
 mod accounts;
 mod auth_routes;
 mod books;
+#[cfg(test)]
+mod device_tests;
+mod devices;
+mod files;
 mod notifications;
 mod queue;
 mod settings;
@@ -19,6 +23,8 @@ use axum::{middleware, Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tower_http::catch_panic::CatchPanicLayer;
+use axum::http::{Extensions, HeaderMap, Version};
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
@@ -64,6 +70,11 @@ pub fn router(app: AppState) -> Router {
         .route("/books/{id}/unskip", post(books::unskip))
         .route("/books/{id}/forget", post(books::forget))
         .route("/books/{id}/cover", get(books::cover))
+        // Files for paired devices
+        .route("/books/{id}/files", get(files::list))
+        .route("/books/{id}/files/{name}", get(files::file))
+        .route("/books/{id}/archive.zip", get(files::archive))
+        .route("/books/{id}/device-plan", get(files::device_plan))
         .route("/wanted", get(books::wanted))
         // Queue and history
         .route("/queue", get(queue::list))
@@ -71,6 +82,14 @@ pub fn router(app: AppState) -> Router {
         .route("/queue/{id}/retry", post(queue::retry))
         .route("/queue/{id}/move", post(queue::move_item))
         .route("/history", get(queue::history))
+        // Devices (connected mode)
+        .route("/devices", get(devices::list))
+        .route("/devices/pairing", post(devices::create_pairing))
+        .route("/devices/pair", post(devices::pair))
+        .route("/devices/me", get(devices::me))
+        .route("/devices/me/wants", get(devices::wants).post(devices::add_want))
+        .route("/devices/me/wants/{book}", axum::routing::delete(devices::remove_want))
+        .route("/devices/{id}", axum::routing::delete(devices::revoke))
         // Settings
         .route("/settings", get(settings::get).put(settings::put))
         .route("/settings/api-key/regenerate", post(settings::regenerate_api_key))
@@ -88,10 +107,17 @@ pub fn router(app: AppState) -> Router {
         .nest("/api/v1", api)
         .fallback(crate::web::serve)
         .layer(middleware::from_fn_with_state(app.clone(), auth::require_auth))
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(compressible()))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(TraceLayer::new_for_http())
         .with_state(app)
+}
+
+/// The default predicate, minus responses that serve byte ranges (book files and
+/// archives): gzip would break their `Content-Length` and ranges, and audio doesn't
+/// shrink anyway.
+fn compressible() -> impl Predicate {
+    DefaultPredicate::new().and(|_: StatusCode, _: Version, h: &HeaderMap, _: &Extensions| !h.contains_key(header::ACCEPT_RANGES))
 }
 
 async fn ping() -> Json<serde_json::Value> {

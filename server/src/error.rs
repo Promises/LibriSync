@@ -30,6 +30,15 @@ impl ApiError {
     pub fn bad_credentials() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid username or password")
     }
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+    }
+    pub fn not_on_server(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "not_on_server", message)
+    }
     pub fn not_found(what: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", what)
     }

@@ -40,6 +40,8 @@ pub struct App {
     pub notifier: Notifier,
     pub executor: SharedExecutor,
     pub shutdown: CancellationToken,
+    /// `POST /devices/pair` attempts.
+    pub pair_limiter: crate::devices::PairLimiter,
     settings: RwLock<Settings>,
     api_key: RwLock<String>,
     tools: RwLock<Option<Result<String, String>>>,
@@ -88,6 +90,7 @@ impl App {
             tasks: Tasks::new(),
             executor: deps.executor,
             shutdown: CancellationToken::new(),
+            pair_limiter: Default::default(),
             settings: RwLock::new(settings),
             api_key: RwLock::new(api_key),
             tools: RwLock::new(None),

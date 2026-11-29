@@ -8,6 +8,7 @@ use rust_core::pipeline::BookMeta;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use crate::devices::{self, WantedBy};
 use crate::queue::SLOT_STATES_SQL;
 use crate::template::TemplateValues;
 use crate::time;
@@ -41,6 +42,8 @@ pub struct BookView {
     pub downloaded_at: Option<String>,
     pub last_error: Option<String>,
     pub backoff_until: Option<String>,
+    /// Paired devices waiting for this book ("server + phone").
+    pub wanted_by: Vec<WantedBy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,8 @@ pub struct BookQuery {
     pub page_size: i64,
     /// Restrict to one book (detail view).
     pub id: Option<String>,
+    /// Restrict to these books (a device's wants).
+    pub ids: Option<Vec<String>>,
     /// `audible.includePlusCatalog`: when false, a Plus title that would otherwise be
     /// `wanted` is `excluded`.
     pub include_plus: bool,
@@ -103,6 +108,7 @@ impl Default for BookQuery {
             page: 1,
             page_size: 50,
             id: None,
+            ids: None,
             include_plus: false,
         }
     }
@@ -188,6 +194,10 @@ fn base_sql(q: &BookQuery, now: &str, binds: &mut Vec<Bind>) -> String {
     if let Some(id) = &q.id {
         binds.push(Bind::Text(id.clone()));
         sql.push_str(&format!(" AND b.audible_product_id = ?{}", binds.len()));
+    }
+    if let Some(ids) = &q.ids {
+        binds.push(Bind::Text(serde_json::to_string(ids).unwrap_or_else(|_| "[]".into())));
+        sql.push_str(&format!(" AND b.audible_product_id IN (SELECT value FROM json_each(?{}))", binds.len()));
     }
     if let Some(p) = &q.provider {
         binds.push(Bind::Text(p.clone()));
@@ -348,6 +358,8 @@ async fn relations(pool: &SqlitePool, ids: &[i64]) -> sqlx::Result<HashMap<i64, 
 async fn hydrate(pool: &SqlitePool, rows: Vec<Row>) -> sqlx::Result<Vec<BookView>> {
     let ids: Vec<i64> = rows.iter().map(|r| r.bid).collect();
     let mut rel = relations(pool, &ids).await?;
+    let product_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let mut wanted = devices::wanted_by(pool, &product_ids).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -357,6 +369,7 @@ async fn hydrate(pool: &SqlitePool, rows: Vec<Row>) -> sqlx::Result<Vec<BookView
                 None => (None, None),
             };
             let show_error = matches!(r.status.as_str(), "failed" | "queued" | "downloading");
+            let wanted_by = wanted.remove(&r.id).unwrap_or_default();
             BookView {
                 id: r.id,
                 provider: r.provider,
@@ -379,6 +392,7 @@ async fn hydrate(pool: &SqlitePool, rows: Vec<Row>) -> sqlx::Result<Vec<BookView
                 downloaded_at: r.downloaded_at,
                 last_error: if show_error { r.qerror } else { None },
                 backoff_until: r.backoff_until,
+                wanted_by,
             }
         })
         .collect())

@@ -3,19 +3,22 @@
 The contract between `server/src` (backend) and `server/web` (UI). JSON in and out,
 `camelCase` keys, timestamps are RFC 3339 UTC strings, ids are strings unless noted.
 
-**Auth.** Every `/api/v1/*` route except those marked *anon* requires either a session
-cookie (`librisync_session`, set by `auth/login`) or the API key (`X-Api-Key` header or
-`?apikey=` query). Unauthenticated → `401 {"error":"unauthorized"}`.
+**Auth.** Every `/api/v1/*` route except those marked *anon* requires a session cookie
+(`librisync_session`, set by `auth/login`), the API key (`X-Api-Key` header or `?apikey=`
+query), or a paired device's token (`Authorization: Bearer <token>`, see
+[Devices](#devices-connected-mode); device tokens can't do everything).
+Unauthenticated → `401 {"error":"unauthorized"}`.
 Cookie-authenticated requests other than GET/HEAD must come from the UI's own origin
 (CSRF): `Sec-Fetch-Site` must be `same-origin` or `none`, or, without that header, `Origin`
 must match `Host` (or `X-Forwarded-Host`); otherwise `403 {"error":"forbidden"}`. API-key
-requests are exempt. A request body must be sent as `Content-Type: application/json`.
+and device-token requests are exempt. A request body must be sent as `Content-Type: application/json`.
 
 **Errors.** Any non-2xx carries `{"error": "<machine_code>", "message": "<human text>"}`,
 plus `"field": "<dotted.path>"` on `400 invalid_input` when one field is at fault
 (e.g. `"audible.dailyLicenceCap"`, `"currentPassword"`).
 Machine codes include `unauthorized`, `forbidden`, `not_found`, `invalid_input`, `conflict`,
-`setup_required`, `license_throttled`, `account_cooldown`, `provider_error`, `internal`.
+`setup_required`, `license_throttled`, `account_cooldown`, `provider_error`, `rate_limited`
+(429, with `Retry-After`), `not_on_server`, `internal`.
 
 **Pagination.** List endpoints that page take `page` (1-based, default 1) and `pageSize`
 (default 50, max 500) and return `{"total": n, "page": p, "pageSize": s, "items": [...]}`.
@@ -64,6 +67,11 @@ sync failed), `notifications` (last delivery failed).
   completed download, so counts and `syncing` stay live)
 - `health` — `HealthItem[]`
 - `task` — `ScheduledTask`
+- `device` — `DeviceView` (a device paired)
+- `deviceRemoved` — `{ "id": string }` (a device was revoked)
+- `deviceWant` — `{ "deviceId": string, "bookId": string }`: a book a device wants has just
+  been downloaded (the want is now `ready`)
+- `wantChanged` — `{ "deviceId": string, "bookId": string }`: a want was added or removed
 
 ## Auth
 
@@ -179,6 +187,7 @@ type BookView = {
   downloadedAt: string | null;
   lastError: string | null;
   backoffUntil: string | null;
+  wantedBy: { deviceId: string; name: string }[];   // paired devices that want it (connected mode)
 };
 ```
 
@@ -205,6 +214,104 @@ the Audible back-fill. While `audible.includePlusCatalog` is off, Audible Plus t
 
 A manual download (`POST /books/{id}/download`, `/books/download`) of an `excluded` Plus
 title is allowed; automatic downloads never queue one.
+
+## Devices (connected mode)
+
+The LibriSync app can connect to this server as its client (design: `CONNECTED_MODE.md`).
+Each phone pairs once and gets its own **device token**, sent as
+`Authorization: Bearer <token>`.
+
+```ts
+type DeviceView = { id: string; name: string; platform: string; createdAt: string; lastSeen: string | null };
+type PairingCode = { code: string; expiresAt: string; url: string | null };
+type DeviceWant = { bookId: string; addedAt: string; ready: boolean; serverStatus: BookStatus | null };
+type FilesView = { format: 'm4b' | 'mp3'; files: { name: string; size: number }[] };
+type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan: rust_core::providers, snake_case
+```
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is `LIBRISYNC_APPLICATION_URL` when set, else `null` (the UI then uses its own origin). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
+| POST | `/api/v1/devices/pair` | *anon* (the code is the credential) **or** the API key | `{ code, name, platform? }` → `{ deviceId, token }`; or with `X-Api-Key` / `?apikey=` and `{ name, platform? }` (no code). See below |
+| GET | `/api/v1/devices` | admin | → `DeviceView[]` (revoked devices are not listed) |
+| DELETE | `/api/v1/devices/{id}` | admin | revoke → `204`; its token stops working at once (`401`) and its wants are deleted. `404` if unknown or already revoked |
+| GET | `/api/v1/devices/me` | device | → `DeviceView` (lets the app verify its token) |
+| GET | `/api/v1/devices/me/wants` | device | → `DeviceWant[]`, oldest first |
+| POST | `/api/v1/devices/me/wants` | device | `{ bookId, queueOnServer?: boolean, force?: boolean }` → `DeviceWant` |
+| DELETE | `/api/v1/devices/me/wants/{bookId}` | device | → `204` (also when there was no such want) |
+
+**Pairing** (`POST /devices/pair`):
+- The code is compared case-insensitively, ignoring spaces and dashes (`abcd-efgh` =
+  `ABCDEFGH`). An unknown, used or expired code → `401 unauthorized`; no code (and no API
+  key) → `400 invalid_input` with `field: "code"`. `name` is required (≤ 100 characters,
+  `field: "name"`); `platform` defaults to `"unknown"` (≤ 32). A bad body never spends the
+  code.
+- **API-key pairing:** with `X-Api-Key` or `?apikey=` the code is not needed; a wrong key →
+  `401 unauthorized`. A session cookie does **not** count: a cookie-only request needs a
+  code like an anonymous one. The app exchanges the key once and does not keep it.
+- **Rate limit:** every attempt counts, successful or not, codes and API keys alike: 10 per
+  minute per client address and 30 per minute in total → `429 rate_limited` with
+  `Retry-After` (seconds). The address is the TCP peer: behind a reverse proxy all phones
+  share the proxy's allowance (forwarded addresses are not trusted, any client can set them).
+- The token is 256 random bits (64 hex characters), returned once; only its SHA-256 is
+  stored. A paired device starts with `lastSeen: null`; it is updated at most once a
+  minute while the token is used.
+
+**What a device token may do:** the whole API, **except** `POST /auth/password`,
+`POST /settings/api-key/regenerate`, `PUT /settings`, and device administration
+(`POST /devices/pairing`, `GET /devices`, `DELETE /devices/{id}`) → `403 forbidden`.
+`GET /settings` is allowed but returns `general.apiKey` masked as `"********"` (the key would
+make the phone admin). Bearer requests are not CSRF-checked (no cookies). Device-only
+endpoints (`/devices/me…`, `/books/{id}/device-plan`) answer `403 forbidden` to the admin.
+An unknown or revoked token → `401 unauthorized`, even if a valid session cookie comes with it.
+
+**Wants** ("server + phone"): `ready` is true once the server has the book downloaded;
+`serverStatus` is its `BookView.status`, or `null` if the book has left the server's library.
+`POST` is idempotent (an existing want keeps its `addedAt`). With `queueOnServer` the book
+is queued at manual priority exactly like `POST /books/{id}/download` (same `404`, `409
+conflict`, `409 account_cooldown` unless `force`), and nothing is recorded when that is
+refused; a book the server already has is not queued again. The want is `ready`
+immediately in that case. `404` if the book isn't in the library.
+
+### Files for the phone
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/v1/books/{id}/files` | → `FilesView`: the audio files of a downloaded book, in playback order (by name). `404` if the server has no download of it, or its folder is gone |
+| GET/HEAD | `/api/v1/books/{id}/files/{name}` | one file of the book's folder (audio, or a sidecar such as `cover.jpg`) |
+| GET/HEAD | `/api/v1/books/{id}/archive.zip` | a stored (uncompressed) ZIP of the audio files, in playback order, plus `cover.jpg` |
+| GET | `/api/v1/books/{id}/device-plan` | device only → `DevicePlanView` |
+
+Any authenticated caller may fetch files; the phone uses its device token.
+
+- **Ranges.** Both downloads answer `Accept-Ranges: bytes`, `Content-Length`, a strong
+  `ETag` and `Last-Modified`. One `Range: bytes=…` (`a-b`, `a-`, `-n`) → `206` with
+  `Content-Range`; a start past the end → `416` with `Content-Range: bytes */<size>`;
+  several ranges or another unit → the whole file (`200`). `If-Range` with a different
+  ETag/date → the whole file; `If-None-Match` → `304`. Never gzip-encoded.
+- **Only the book's folder.** `{name}` must be a single file name inside the folder
+  recorded for the book (no `/`, `\`, `..`, NUL or leading `.`); symlinks are followed only
+  if they stay in that folder; a recorded folder outside the library serves nothing.
+  Anything else → `404`.
+- **The archive** is streamed, never held in memory, with its exact `Content-Length`. Every
+  local header carries the CRC-32 and sizes (no data descriptors, so `java.util.zip.ZipInputStream`
+  reads it); names are bare file names, UTF-8 flagged when not ASCII; ZIP64 records only when
+  a size or offset passes 4 GiB. Its `ETag` changes when any file's name, size or time does.
+- **Device plan.** One `plain` part (`url` = absolute URL of `/files/{name}`, `filename` = the
+  name) for a single-file book, one `zip` part (`url` = absolute URL of `archive.zip`) for
+  several; both with `headers: { "Authorization": "Bearer <the caller's token>" }`.
+  `embed_metadata`, `join_parts` and `licence_throttled` are false and `chapters` empty: the
+  server's files are final. The JSON is serde's form of `rust_core::providers::DownloadPlan`:
+  ```json
+  { "plan": { "parts": [{ "kind": "plain", "url": "https://books.example/api/v1/books/B0X/files/Title.m4b",
+                          "headers": { "Authorization": "Bearer 3f…" }, "filename": "Title.m4b" }],
+              "embed_metadata": false, "chapters": [], "join_parts": false, "licence_throttled": false },
+    "book": { "id": "B0X", "status": "downloaded", … } }
+  ```
+  The base URL is `LIBRISYNC_APPLICATION_URL` when set; otherwise `X-Forwarded-Proto` (http/https)
+  and `X-Forwarded-Host` (+ `X-Forwarded-Port`) from a reverse proxy, else the request's `Host`.
+  `404` if the book isn't in the library; `409 not_on_server` if the server hasn't downloaded
+  it, or its files are missing on disk.
 
 ## Queue (Activity)
 

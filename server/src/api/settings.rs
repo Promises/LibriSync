@@ -1,13 +1,21 @@
 use axum::extract::State;
-use axum::Json;
+use axum::{Extension, Json};
 use serde_json::json;
 
+use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult, JsonBody};
 use crate::settings::{self, Settings};
 use crate::state::AppState;
 
-pub async fn get(State(app): State<AppState>) -> Json<Settings> {
-    Json(app.settings())
+/// A paired device may read settings but not the API key, which would make it admin.
+pub const MASK: &str = "********";
+
+pub async fn get(State(app): State<AppState>, Extension(principal): Extension<Principal>) -> Json<Settings> {
+    let mut s = app.settings();
+    if !principal.is_admin() {
+        s.general.api_key = MASK.to_string();
+    }
+    Json(s)
 }
 
 pub async fn put(State(app): State<AppState>, JsonBody(new): JsonBody<Settings>) -> ApiResult<Json<Settings>> {

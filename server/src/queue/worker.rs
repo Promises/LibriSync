@@ -581,6 +581,7 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
             )
             .await;
             accounts::publish(app, &row.account_id).await;
+            crate::devices::announce_ready(app, &row.book_id).await;
         }
         Outcome::Throttled(message) => {
             // The cooldown is recorded already. Not this title's fault: back to the

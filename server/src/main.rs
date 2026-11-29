@@ -10,9 +10,11 @@ mod books;
 mod config;
 mod covers;
 mod db;
+mod devices;
 mod error;
 mod events;
 mod executor;
+mod files;
 mod health;
 mod history;
 mod logging;
@@ -27,6 +29,7 @@ mod sync;
 mod template;
 mod time;
 mod web;
+mod zipstream;
 
 #[cfg(test)]
 mod test_support;
@@ -142,7 +145,8 @@ async fn serve() -> Result<()> {
 
     let shutdown = app.shutdown.clone();
     let router = api::router(app.clone());
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+    // Connect info gives `devices/pair` the client address for its rate limit.
+    let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
         wait_for_signal().await;
         shutdown.cancel();
     });

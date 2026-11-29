@@ -3,6 +3,7 @@ import { Cover } from '../../components/Cover';
 import { ProgressBar } from '../../components/Progress';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { BookStatusBadge, PlusBadge } from '../../components/StatusBadge';
+import { WantedByChips } from '../../components/WantedBy';
 import { joinNames } from '../../lib/format';
 import styles from './BookGrid.module.css';
 
@@ -59,6 +60,7 @@ export function BookGrid({
                 </span>
               )}
             </button>
+            <WantedByChips devices={book.wantedBy} compact />
           </li>
         );
       })}

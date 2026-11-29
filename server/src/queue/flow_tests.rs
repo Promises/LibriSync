@@ -5,54 +5,12 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use rust_core::pipeline::{FailureKind, PipelineError};
-use rust_core::storage::queries::{self, StoreBook, StoreSeries};
 
 use super::dispatch::dispatch_once;
 use super::*;
 use crate::executor::{PlanFailure, PlanFailureKind};
 use crate::state::AppState;
-use crate::test_support::{test_app_with, FakeExecutor};
-
-async fn add_account(app: &AppState, id: &str, provider: &str) {
-    let json = serde_json::json!({
-        "account_id": id,
-        "account_name": id,
-        "provider": provider,
-        "locale": { "country_code": "us" },
-        "identity": { "access_token": "test-token" },
-    });
-    rust_core::storage::accounts::save_account(app.core.pool(), id, &json.to_string())
-        .await
-        .unwrap();
-    crate::accounts::ensure_state(app, id).await.unwrap();
-}
-
-async fn add_book(app: &AppState, account: &str, provider: &str, id: &str, title: &str) {
-    let authors = vec!["Ann Author".to_string()];
-    queries::insert_store_book(
-        app.core.pool(),
-        &StoreBook {
-            source: provider,
-            product_id: id,
-            title,
-            subtitle: None,
-            authors: &authors,
-            narrators: &[],
-            publisher: None,
-            description: "",
-            length_in_minutes: 60,
-            cover_url: None,
-            language: "english",
-            date_published: Some("2020-01-01"),
-            is_abridged: false,
-            is_downloadable: true,
-            series: Some(StoreSeries { series_key: "s1", name: "Saga", order: Some("2") }),
-            account,
-        },
-    )
-    .await
-    .unwrap();
-}
+use crate::test_support::{add_account, add_book, test_app_with, FakeExecutor};
 
 /// Dispatch, then wait until every worker has finished.
 async fn settle(app: &AppState) {

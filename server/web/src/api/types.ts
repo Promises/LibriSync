@@ -172,7 +172,11 @@ export type BookView = {
   downloadedAt: Timestamp | null;
   lastError: string | null;
   backoffUntil: Timestamp | null;
+  /** Paired devices waiting for this book ("server + phone"). */
+  wantedBy: WantedBy[];
 };
+
+export type WantedBy = { deviceId: string; name: string };
 
 export type BookDetail = BookView & {
   description: string;
@@ -400,6 +404,23 @@ export type AbsLibrary = { id: string; name: string; folders: string[] };
 /** The value the server returns in place of a stored secret; sending it back keeps it. */
 export const SECRET_MASK = '********';
 
+// ---- Devices (connected mode) ------------------------------------------------------
+
+export type DeviceView = {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: Timestamp;
+  lastSeen: Timestamp | null;
+};
+
+export type PairingCode = {
+  code: string;
+  expiresAt: Timestamp;
+  /** LIBRISYNC_APPLICATION_URL when set; otherwise the QR uses the browser's origin. */
+  url: string | null;
+};
+
 // ---- Errors ------------------------------------------------------------------------
 
 export type ApiErrorCode =
@@ -412,4 +433,6 @@ export type ApiErrorCode =
   | 'license_throttled'
   | 'account_cooldown'
   | 'provider_error'
+  | 'rate_limited'
+  | 'not_on_server'
   | 'internal';

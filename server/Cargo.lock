@@ -1446,10 +1446,12 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "crc32fast",
  "fs2",
  "futures-util",
  "hex",
  "http-body-util",
+ "httpdate",
  "mime_guess",
  "rand",
  "reqwest",
@@ -1472,6 +1474,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "zip",
 ]
 
 [[package]]

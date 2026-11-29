@@ -3,6 +3,7 @@ import {
   accountsApi,
   authApi,
   booksApi,
+  devicesApi,
   historyApi,
   notificationsApi,
   providersApi,
@@ -27,6 +28,7 @@ export const keys = {
   historyList: (q: HistoryQuery) => ['history', q] as const,
   settings: ['settings'] as const,
   notifications: ['notifications'] as const,
+  devices: ['devices'] as const,
   status: ['system', 'status'] as const,
   health: ['system', 'health'] as const,
   tasks: ['system', 'tasks'] as const,
@@ -75,6 +77,9 @@ export const useHistory = (q: HistoryQuery) =>
 
 export const useSettings = () =>
   useQuery({ queryKey: keys.settings, queryFn: settingsApi.get, staleTime: Infinity });
+
+/** Kept fresh by SSE (`device`, `deviceRemoved`). */
+export const useDevices = () => useQuery({ queryKey: keys.devices, queryFn: devicesApi.list });
 
 export const useNotifications = () =>
   useQuery({ queryKey: keys.notifications, queryFn: notificationsApi.list });

@@ -11,6 +11,7 @@ import { Modal } from '../../components/Modal';
 import { ProgressBar } from '../../components/Progress';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { BookStatusBadge, PlusBadge } from '../../components/StatusBadge';
+import { WantedByChips } from '../../components/WantedBy';
 import { useNow } from '../../hooks/useNow';
 import {
   formatDate,
@@ -93,6 +94,7 @@ function BookDetails({ book }: { book: BookDetail }) {
             {book.plusCatalog && <PlusBadge />}
             {book.format && <Badge tone="neutral">{book.format.toUpperCase()}</Badge>}
           </div>
+          <WantedByChips devices={book.wantedBy} />
         </div>
       </div>
 

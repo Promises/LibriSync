@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import AppNavigator from './src/navigation/AppNavigator';
 import ErrorBoundary from './src/components/ErrorBoundary';
 import { ProvidersProvider } from './src/contexts/ProvidersContext';
+import { ServerProvider } from './src/services/server/ServerContext';
 import { refreshClientProfiles, startBackgroundService } from './modules/expo-rust-bridge';
 import { getDatabasePath } from './src/utils/appPaths';
 
@@ -36,8 +37,10 @@ export default function App() {
   return (
     <ErrorBoundary>
       <ProvidersProvider>
-        <AppNavigator />
-        <StatusBar style={colorScheme === 'dark' ? 'light' : 'dark'} />
+        <ServerProvider>
+          <AppNavigator />
+          <StatusBar style={colorScheme === 'dark' ? 'light' : 'dark'} />
+        </ServerProvider>
       </ProvidersProvider>
     </ErrorBoundary>
   );

@@ -212,8 +212,9 @@ class LibrarySyncWorker(
             Log.d(TAG, "Library sync complete: $totalItemsSynced items ($totalItemsAdded added, $totalItemsUpdated updated)")
 
             // Reconcile the download folder against the freshly synced library: link files
-            // already there, notice ones deleted. Changes nothing if the folder is unreadable
-            // or a mass-missing run would need confirming.
+            // already there, report ones deleted. An automatic run never marks books not
+            // downloaded (auto-download below would fetch them all again); only the user's
+            // own scan does. Changes nothing if the folder is unreadable.
             if (DownloadDirectorySettings.get(applicationContext) != null) {
                 try {
                     val result = DownloadReconciler.reconcile(applicationContext, dbPath, null, null)

@@ -503,6 +503,20 @@ object ReconcilePolicy {
             .map { it.asin }
             .toSet()
 
+    /**
+     * Whether [bookId] is as the run found it, so a change planned from that snapshot may
+     * still be applied: no download of it has started since ([busyNow]), and its saved
+     * download ([savedNow]) is the one the run checked ([checked]; absent when it had
+     * none). A book downloaded, re-linked or cleared in the meantime is left alone — the
+     * scan of a large folder takes a while, and the user may act during it.
+     */
+    fun unchangedSince(
+        bookId: String,
+        checked: Map<String, String>,
+        savedNow: Map<String, String>,
+        busyNow: Set<String>,
+    ): Boolean = bookId !in busyNow && savedNow[bookId] == checked[bookId]
+
     private fun representatives(newestFirst: List<TaskRow>): Collection<TaskRow> {
         val representative = LinkedHashMap<String, TaskRow>()
         for (task in newestFirst) {

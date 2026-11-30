@@ -45,6 +45,14 @@ interface SectionMeta {
   describe: (scan: DownloadScan) => string;
 }
 
+/**
+ * Whether the scan's missing books were marked not downloaded. Automatic scans only report
+ * them (`missingCleared: false`); scans saved before that field existed did clear them.
+ */
+function missingWereCleared(scan: DownloadScan): boolean {
+  return !scan.aborted && scan.missingCleared !== false;
+}
+
 /** Display order. "Still in place" starts collapsed: it is usually most of the library. */
 const SECTIONS: ScanListName[] = ['linked', 'missing', 'ambiguous', 'unmatched', 'duplicates', 'unverifiable', 'present'];
 
@@ -55,10 +63,13 @@ const SECTION_META: Record<ScanListName, SectionMeta> = {
   },
   missing: {
     title: 'No longer found',
-    describe: (scan) =>
-      scan.aborted === 'mass_missing'
-        ? 'Not in the folder any more. Not changed yet — see above.'
-        : 'Not in the folder any more, so marked as not downloaded. Nothing was deleted.',
+    describe: (scan) => {
+      if (scan.aborted === 'mass_missing') return 'Not in the folder any more. Not changed yet — see above.';
+      if (!missingWereCleared(scan)) {
+        return 'Not in the folder any more. This was an automatic check, so they were not changed — tap Scan again to mark them as not downloaded.';
+      }
+      return 'Not in the folder any more, so marked as not downloaded. Nothing was deleted.';
+    },
   },
   ambiguous: {
     title: 'Unclear matches',
@@ -331,6 +342,24 @@ export default function DownloadScanScreen({ navigation }: any) {
   const renderAbort = (current: DownloadScan) => {
     switch (current.aborted) {
       case null:
+        if (current.counts.missing === 0 || missingWereCleared(current)) return null;
+        return (
+          <Banner
+            tone="info"
+            title={`${current.counts.missing} downloaded ${current.counts.missing === 1 ? 'book was' : 'books were'} not found`}
+            action={
+              <Button
+                title="Scan now to update them"
+                variant="outlined"
+                onPress={() => scanNow()}
+                disabled={scanning}
+              />
+            }
+          >
+            This was an automatic check, which never marks books as not downloaded — so nothing was changed. A scan
+            you start marks them as not downloaded (nothing is deleted).
+          </Banner>
+        );
       case 'busy':
         return null;
       case 'mass_missing':
@@ -460,9 +489,9 @@ export default function DownloadScanScreen({ navigation }: any) {
         return {
           title: row.item.title,
           subtitle:
-            scan?.aborted === 'mass_missing'
-              ? 'Not found where it was saved. Not changed yet.'
-              : 'Not found where it was saved, so marked as not downloaded. Nothing was deleted.',
+            scan && missingWereCleared(scan)
+              ? 'Not found where it was saved, so marked as not downloaded. Nothing was deleted.'
+              : 'Not found where it was saved. Not changed — a scan you start marks it as not downloaded.',
           body: [fact('Was saved at', path), ...bookFacts(row.item)],
           path,
         };

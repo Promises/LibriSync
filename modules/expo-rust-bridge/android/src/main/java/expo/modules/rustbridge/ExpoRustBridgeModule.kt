@@ -24,6 +24,7 @@ import android.content.Intent
 import expo.modules.kotlin.functions.Queues
 import expo.modules.rustbridge.reconcile.DownloadFolder
 import expo.modules.rustbridge.reconcile.DownloadReconciler
+import expo.modules.rustbridge.reconcile.UserClearedBooks
 import expo.modules.rustbridge.workers.WorkerScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -413,7 +414,10 @@ class ExpoRustBridgeModule : Module() {
      * @param candidatesJson connected mode: the server's books
      *   `[{id, title, subtitle, authors, series, seriesSequence, provider, …}]`, recorded
      *   in the phone DB when linked; null = match the phone's own library (standalone).
-     * @param optionsJson `{ confirmMassMissing?: boolean, verifyOnly?: boolean }`.
+     * @param optionsJson `{ clearMissing?, confirmMassMissing?, relinkUserCleared?,
+     *   verifyOnly? }` (all false by default). `clearMissing` and `relinkUserCleared` are
+     *   for the user's own scan only: automatic runs report missing books and leave books
+     *   the user marked not downloaded alone.
      */
     AsyncFunction("reconcileDownloads") Coroutine { dbPath: String, directory: String?, candidatesJson: String?, optionsJson: String? ->
       try {
@@ -426,7 +430,9 @@ class ExpoRustBridgeModule : Module() {
             directory,
             candidatesJson?.let(DownloadReconciler::parseCandidates),
             DownloadReconciler.Options(
+              clearMissing = options.optBoolean("clearMissing", false),
               confirmMassMissing = options.optBoolean("confirmMassMissing", false),
+              relinkUserCleared = options.optBoolean("relinkUserCleared", false),
               verifyOnly = options.optBoolean("verifyOnly", false),
             ),
           )
@@ -1479,6 +1485,22 @@ class ExpoRustBridgeModule : Module() {
     }
 
     /**
+     * Remember that the user marked a book as not downloaded, so automatic download
+     * folder reconciles don't link its leftover files to it again (see
+     * [UserClearedBooks]). Call after the user's own "Mark as Not Downloaded" /
+     * "Remove from phone", not when clearing a stale task before a retry.
+     */
+    Function("markDownloadClearedByUser") { bookId: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        UserClearedBooks.add(context, bookId)
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
      * Set the file path for a book manually.
      *
      * Allows marking a book as downloaded by associating it with an existing
@@ -1497,8 +1519,12 @@ class ExpoRustBridgeModule : Module() {
           put("title", title)
           put("file_path", filePath)
         }
-        val result = nativeSetBookFilePath(params.toString())
-        parseJsonResponse(result)
+        val result = parseJsonResponse(nativeSetBookFilePath(params.toString()))
+        // The user linked a file to it: no longer a book they marked not downloaded.
+        if (result["success"] == true) {
+          appContext.reactContext?.let { UserClearedBooks.remove(it, asin) }
+        }
+        result
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
       }

@@ -2,16 +2,19 @@
  * Download folder reconcile: keep the phone's record of downloaded books in step with
  * what is actually in the download folder (`DownloadReconciler.kt` does the work).
  *
- *  - **Verify:** a recorded download whose file was deleted is marked not downloaded
- *    (nothing is deleted).
+ *  - **Verify:** a recorded download whose file was deleted is reported. Only the
+ *    user's own scan (`manual`) marks it not downloaded (nothing is deleted); automatic
+ *    runs leave it as it is, since auto-download would fetch every cleared book again
+ *    (for Audible, a licence burst is what gets an account throttled).
  *  - **Discover:** audio files in the folder are matched to books and linked —
  *    standalone against the phone's library, connected against the server's (books
  *    linked this way are recorded in the phone DB and this device's want for them is
- *    dropped). If the server can't be reached, the run only verifies.
+ *    dropped). If the server can't be reached, the run only verifies. Books the user
+ *    marked not downloaded are linked only by the user's own scan.
  *
- * Safety lives natively: an unreadable folder aborts with nothing changed, and a run
- * that would mark more than a quarter of the recorded downloads (and at least five) as
- * gone aborts with `mass_missing` until the user confirms. Runs never overlap.
+ * Safety lives natively: an unreadable folder aborts with nothing changed, and a manual
+ * run that would mark more than a quarter of the recorded downloads (and at least five)
+ * as gone aborts with `mass_missing` until the user confirms. Runs never overlap.
  *
  * Triggers: choosing a download folder (Settings), connecting to a server, the app
  * coming to the foreground (at most every 6 h), after an Audible library sync, the
@@ -57,8 +60,9 @@ let inFlight: Promise<ReconcileResult | null> | null = null;
 const listeners = new Set<(result: ReconcileResult) => void>();
 
 /**
- * Be told after a run that linked or cleared something, so a library screen can reload.
- * Returns the unsubscribe function.
+ * Be told after a run that linked or cleared something, so a library screen can refresh
+ * those books (`linkedIds`, and `missingIds` when `missingCleared`). Returns the
+ * unsubscribe function.
  */
 export function subscribeToReconcile(listener: (result: ReconcileResult) => void): () => void {
   listeners.add(listener);
@@ -93,6 +97,8 @@ function toCandidate(book: BookView): ReconcileCandidate {
 }
 
 async function reconcileNow(trigger: ReconcileTrigger, confirmMassMissing: boolean): Promise<ReconcileResult> {
+  // Only the user's own scan may mark books not downloaded or re-link books they cleared.
+  const manual = trigger === 'manual';
   const dbPath = getDatabasePath();
   initializeDatabase(dbPath);
   const directory = (await SecureStore.getItemAsync(DOWNLOAD_PATH_KEY)) ?? getDownloadDirectory();
@@ -112,11 +118,17 @@ async function reconcileNow(trigger: ReconcileTrigger, confirmMassMissing: boole
     }
   }
 
-  const result = await reconcileDownloads(dbPath, directory, candidates, { confirmMassMissing, verifyOnly });
+  const result = await reconcileDownloads(dbPath, directory, candidates, {
+    clearMissing: manual,
+    confirmMassMissing: manual && confirmMassMissing,
+    relinkUserCleared: manual,
+    verifyOnly,
+  });
   console.log(
     `[reconcile] ${trigger}: ${result.aborted ? `aborted (${result.aborted})` : 'done'} — ` +
       `${result.filesScanned} files, ${result.alreadyLinked} present, ${result.linked} linked, ` +
-      `${result.missing} missing, ${result.ambiguous} ambiguous, ${result.duplicates} duplicates, ` +
+      `${result.missing} missing (${result.missingCleared ? 'cleared' : 'reported'}), ` +
+      `${result.ambiguous} ambiguous, ${result.duplicates} duplicates, ` +
       `${result.durationMs} ms`,
   );
 
@@ -133,7 +145,9 @@ async function reconcileNow(trigger: ReconcileTrigger, confirmMassMissing: boole
 /**
  * Run a reconcile now. An automatic trigger joins a run already in progress (from this
  * JS side); the user's own (`manual`, `folder_chosen`) waits for it and then runs, since
- * the folder or the confirmation may have changed. A run started by the background
+ * the folder or the confirmation may have changed. Only `manual` — Settings → Scan
+ * Download Folder — marks missing books not downloaded; choosing a folder reports them
+ * like the automatic triggers do. A run started by the background
  * worker makes this resolve with `aborted: 'busy'`. Resolves null where there is
  * nothing to reconcile (iOS).
  */
@@ -212,7 +226,11 @@ export function describeReconcile(result: ReconcileResult): string {
   lines.push(`• ${result.alreadyLinked} downloaded ${plural(result.alreadyLinked)} still in place`);
   if (result.linked > 0) lines.push(`• ${result.linked} ${plural(result.linked)} found and marked downloaded`);
   if (result.missing > 0) {
-    lines.push(`• ${result.missing} ${plural(result.missing)} no longer found, marked not downloaded`);
+    lines.push(
+      result.missingCleared
+        ? `• ${result.missing} ${plural(result.missing)} no longer found, marked not downloaded`
+        : `• ${result.missing} ${plural(result.missing)} no longer found — not changed; run Scan Download Folder to update`,
+    );
   }
   if (result.unverifiable > 0) {
     lines.push(`• ${result.unverifiable} ${plural(result.unverifiable)} on storage that couldn't be checked (left as they are)`);
@@ -280,7 +298,9 @@ export function summarizeScan(scan: DownloadScanSummary): string {
   const { counts } = scan;
   const parts = [
     counts.linked > 0 ? `${counts.linked} found` : null,
-    counts.missing > 0 ? `${counts.missing} no longer found` : null,
+    counts.missing > 0
+      ? `${counts.missing} no longer found${scan.missingCleared === false ? ' (not changed)' : ''}`
+      : null,
     counts.ambiguous > 0 ? `${counts.ambiguous} unclear` : null,
     counts.duplicates > 0 ? `${counts.duplicates} found twice` : null,
     counts.unverifiable > 0 ? `${counts.unverifiable} couldn't be checked` : null,

@@ -17,21 +17,27 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  1. **Verify** — every book whose download is recorded (a completed task **with** an
  *     output path, the rule the Library uses) is checked on disk. For a multi-file book
  *     (MP3 per chapter, a store's zip of parts) the output path is its first file, and
- *     that is what is checked. A book whose file is gone has its download state cleared,
- *     as "Mark as not downloaded" does — without deleting anything.
+ *     that is what is checked. A book whose file is gone is reported; only the user's
+ *     own scan ([Options.clearMissing]) clears its download state, as "Mark as not
+ *     downloaded" does — without deleting anything. Automatic runs never clear: auto-
+ *     download would fetch every cleared book again, and for Audible a burst of licence
+ *     requests is what gets an account throttled.
  *  2. **Discover** — audio files no recorded download points at are matched against
  *     the candidate books (standalone: the phone's library; connected: the server's,
  *     passed in by JS or fetched by the worker). A confident, unique match is linked
  *     (a completed task with the file as output path); in connected mode the server book
  *     is first recorded in the phone DB as the `librisync` provider would. Anything that
- *     could be two books is reported, never guessed.
+ *     could be two books is reported, never guessed. Books the user marked not
+ *     downloaded ([UserClearedBooks]) are only linked by the user's own scan.
  *
  * Safety: nothing is ever deleted or moved. An unreadable folder (no persisted
- * permission, gone, partly unlistable) aborts before any change. If more than a quarter
- * of the recorded downloads (and at least five) would be marked missing at once — an
- * unmounted card, a moved folder — the run aborts with `mass_missing` and changes
+ * permission, gone, partly unlistable) aborts before any change. If a clearing run would
+ * mark more than a quarter of the recorded downloads (and at least five) missing at
+ * once — an unmounted card, a moved folder — it aborts with `mass_missing` and changes
  * nothing unless the caller confirms. Missing books that discovery finds again (a moved
- * or renamed file) are relinked rather than counted missing. Runs never overlap.
+ * or renamed file) are relinked rather than counted missing. Before applying anything,
+ * the download tasks are read again and books whose state changed during the scan are
+ * left alone. Runs never overlap.
  */
 object DownloadReconciler {
     private const val TAG = "DownloadReconciler"
@@ -60,8 +66,15 @@ object DownloadReconciler {
     }
 
     data class Options(
-        /** Go ahead even if the mass-missing guard trips (the user confirmed). */
+        /**
+         * Mark books whose file is gone as not downloaded. Only the user's own scan sets
+         * it; without it missing books are reported and left as they are.
+         */
+        val clearMissing: Boolean = false,
+        /** Go ahead even if the mass-missing guard trips (the user confirmed). Needs [clearMissing]. */
         val confirmMassMissing: Boolean = false,
+        /** Let discovery link books the user marked not downloaded (the user's own scan). */
+        val relinkUserCleared: Boolean = false,
         /** Verify recorded downloads only; no discovery (the server is unreachable). */
         val verifyOnly: Boolean = false,
     )
@@ -86,9 +99,15 @@ object DownloadReconciler {
         val alreadyLinked: Int = 0,
         /** Books linked to a file found in the folder (including missing ones found again). */
         val linkedIds: List<String> = emptyList(),
-        /** Books marked not downloaded — or, when aborted with mass_missing, that would be. */
+        /**
+         * Recorded downloads whose file is gone: marked not downloaded when
+         * [missingCleared], otherwise only reported (an automatic run, or aborted with
+         * mass_missing).
+         */
         val missingIds: List<String> = emptyList(),
         val missingTitles: List<String> = emptyList(),
+        /** Whether [missingIds] were marked not downloaded this run. */
+        val missingCleared: Boolean = false,
         /** Recorded downloads that couldn't be checked (storage away): left alone. */
         val unverifiable: Int = 0,
         val unmatchedFiles: Int = 0,
@@ -99,7 +118,8 @@ object DownloadReconciler {
         /** The lists behind the counts, for the scan details screen (not sent to JS here). */
         val details: ScanDetails = ScanDetails(),
     ) {
-        val changed: Boolean get() = aborted == null && (linkedIds.isNotEmpty() || missingIds.isNotEmpty())
+        val changed: Boolean
+            get() = aborted == null && (linkedIds.isNotEmpty() || (missingCleared && missingIds.isNotEmpty()))
 
         fun toMap(): Map<String, Any?> = mapOf(
             "mode" to mode.code,
@@ -111,6 +131,7 @@ object DownloadReconciler {
             "missing" to missingIds.size,
             "missingIds" to missingIds,
             "missingTitles" to missingTitles.take(MAX_LISTED),
+            "missingCleared" to missingCleared,
             "unverifiable" to unverifiable,
             "ambiguous" to details.ambiguous.size,
             "duplicates" to details.duplicates.size,
@@ -123,7 +144,8 @@ object DownloadReconciler {
         )
 
         fun summary(): String = if (aborted != null) "aborted: ${aborted.code}" else
-            "$filesScanned files, $alreadyLinked present, ${linkedIds.size} linked, ${missingIds.size} missing, " +
+            "$filesScanned files, $alreadyLinked present, ${linkedIds.size} linked, " +
+                "${missingIds.size} missing${if (missingCleared) " (cleared)" else " (reported)"}, " +
                 "$unverifiable unverifiable, ${details.ambiguous.size} ambiguous, $unmatchedFiles unmatched, " +
                 "${details.duplicates.size} duplicates"
     }
@@ -251,12 +273,14 @@ object DownloadReconciler {
         tasks.titles.forEach { (id, title) -> titles[id] = title }
         books.forEach { titles[it.book.id] = it.book.title }
         val busy = ReconcilePolicy.busyBooks(tasks.rows) + StageProgressStore.activeIds()
+        // The user said these aren't downloaded; only their own scan may say otherwise.
+        val userCleared = if (options.relinkUserCleared) emptySet() else UserClearedBooks.all(context)
 
         val plan = if (discover && books.isNotEmpty()) {
             // A missing book is not skipped, so discovery may find it again (moved/renamed).
             DiscoveryPlanner.plan(
                 files, ReconcileMatcher(books.map { it.book }), linkedFileKeys, linkedFolders,
-                skipBookIds = present + unverifiable + busy,
+                skipBookIds = present + unverifiable + busy + userCleared,
             )
         } else {
             DiscoveryPlan(emptyList(), emptyList(), emptyList())
@@ -310,18 +334,37 @@ object DownloadReconciler {
             details = details,
         )
 
-        if (ReconcilePolicy.isMassMissing(stillMissing.size, saved.size) && !options.confirmMassMissing) {
+        if (options.clearMissing && !options.confirmMassMissing &&
+            ReconcilePolicy.isMassMissing(stillMissing.size, saved.size)
+        ) {
             recordRun(context)
             return base.copy(aborted = Abort.MASS_MISSING)
         }
 
         // ---- apply -------------------------------------------------------------------
-        val cleared = stillMissing.filter { clearDownloadState(dbPath, it, errors) }
+        // The walk and the matching take a while: re-read the tasks and leave alone any
+        // book whose download started, finished or was cleared since the snapshot.
+        val fresh = loadTasks(dbPath, errors)
+        if (fresh == null) {
+            recordRun(context)
+            return base.copy(errors = errors)
+        }
+        val savedNow = ReconcilePolicy.savedDownloads(fresh.rows)
+        val busyNow = ReconcilePolicy.busyBooks(fresh.rows) + StageProgressStore.activeIds()
+        fun unchanged(id: String) = ReconcilePolicy.unchangedSince(id, saved, savedNow, busyNow)
+
+        val cleared = if (options.clearMissing) {
+            stillMissing.filter { unchanged(it) && clearDownloadState(dbPath, it, errors) }
+        } else {
+            emptyList()
+        }
+        val reportedMissing = if (options.clearMissing) cleared else stillMissing.filter(::unchanged)
 
         val byId = books.associateBy { it.book.id }
         val recordAccount = if (candidates != null) ServerModeState.connectedAccountId(context) else null
         val linked = mutableListOf<PlannedLink>()
         for (link in plan.links) {
+            if (!unchanged(link.bookId)) continue
             val candidate = byId[link.bookId] ?: continue
             if (candidates != null) {
                 // Server books may not be in the phone DB yet; the task needs a book row.
@@ -337,6 +380,9 @@ object DownloadReconciler {
             }
         }
 
+        // Linked (only the user's scan links a book they had cleared): downloaded again.
+        UserClearedBooks.removeAll(context, linked.map { it.bookId })
+
         // A book just linked is recorded now: other copies of it are duplicates.
         val recordedNow = HashMap(recordedPlaces)
         linked.forEach { recordedNow[it.bookId] = RecordedPlace(DuplicateFinder.placeOf(it.file), it.file.displayPath) }
@@ -344,11 +390,12 @@ object DownloadReconciler {
         recordRun(context)
         return base.copy(
             linkedIds = linked.map { it.bookId },
-            missingIds = cleared,
-            missingTitles = cleared.map { titles[it] ?: it },
+            missingIds = reportedMissing,
+            missingTitles = reportedMissing.map { titles[it] ?: it },
+            missingCleared = options.clearMissing,
             details = details.copy(
                 linked = linked.map { ScanDetails.LinkedItem(infoOf(it.bookId), fileInfo(it.file)) },
-                missing = missingDetails(cleared),
+                missing = missingDetails(reportedMissing),
                 duplicates = duplicates(recordedNow),
             ),
         )
@@ -398,7 +445,11 @@ object DownloadReconciler {
         val taken = ReconcilePolicy.savedDownloads(tasks.rows).values.map(DownloadFolder::keyOf).toSet()
         if (found.file.key in taken) return null
 
-        return if (setFilePath(dbPath, bookId, title, found.file.uri, errors)) found.file.uri else {
+        return if (setFilePath(dbPath, bookId, title, found.file.uri, errors)) {
+            // In place of a download: the book is downloaded again.
+            UserClearedBooks.remove(context, bookId)
+            found.file.uri
+        } else {
             Log.w(TAG, "Linking existing file for $bookId failed: $errors")
             null
         }

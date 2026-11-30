@@ -183,7 +183,8 @@ export async function cancelWant(id: string): Promise<void> {
 export async function removeFromPhone(id: string): Promise<{ fileDeleted: boolean }> {
   const dbPath = getDatabasePath();
   initializeDatabase(dbPath);
-  const result = await clearBookDownloadState(dbPath, id, true);
+  // byUser: an automatic folder scan must not link the remaining chapter files back.
+  const result = await clearBookDownloadState(dbPath, id, true, { byUser: true });
 
   const client = await getServerClient();
   if (client) {

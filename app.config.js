@@ -100,7 +100,15 @@ export default {
       "./plugins/withFFmpegKit",
       "./plugins/withReleaseSigning",
       "./plugins/withAbiSplits",
-      "./plugins/withOptionalPortraitScreen",
+      ["./plugins/withOptionalFeatures", {
+        features: [
+          "android.hardware.screen.portrait",
+          // The CAMERA permission (QR pairing) makes Play require a camera otherwise.
+          ...(serverModeRequested
+            ? ["android.hardware.camera", "android.hardware.camera.autofocus", "android.hardware.camera.any"]
+            : [])
+        ]
+      }],
       "./plugins/withNdkVersion",
       ["./plugins/withServerModeCleartext", { enabled: serverModeRequested }]
     ],

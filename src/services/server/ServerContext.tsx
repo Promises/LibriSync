@@ -137,8 +137,11 @@ export function ServerProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Poll while connected and in the foreground; run the wants worker on each return.
+  // Not once the server has refused this device's token: nothing will succeed until the
+  // phone is paired again, and a revoked phone shouldn't keep knocking every 30 s.
+  // Settings' Refresh still checks on demand.
   useEffect(() => {
-    if (!client) return;
+    if (!client || revoked) return;
     let timer: ReturnType<typeof setInterval> | null = null;
 
     const start = () => {
@@ -174,7 +177,7 @@ export function ServerProvider({ children }: { children: React.ReactNode }) {
       stop();
       subscription.remove();
     };
-  }, [client, refreshStatus]);
+  }, [client, revoked, refreshStatus]);
 
   const value = useMemo<ServerContextValue>(
     () => ({

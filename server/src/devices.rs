@@ -129,6 +129,31 @@ pub async fn create_device(pool: &SqlitePool, name: &str, platform: &str) -> sql
     Ok((device, token))
 }
 
+/// What a bearer token is: a live device's, a revoked device's, or never issued here.
+pub enum TokenState {
+    Live(DeviceView),
+    /// A device that was paired and later revoked. Not a guess: a phone still holding
+    /// its old token is expected to keep trying until its app notices.
+    Revoked,
+    Unknown,
+}
+
+/// Classify a bearer token (see [`TokenState`]).
+pub async fn token_state(pool: &SqlitePool, token: &str) -> sqlx::Result<TokenState> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT revoked FROM devices WHERE token_hash = ?")
+        .bind(sha256_hex(token))
+        .fetch_optional(pool)
+        .await?;
+    Ok(match row {
+        None => TokenState::Unknown,
+        Some((0,)) => match by_token(pool, token).await? {
+            Some(device) => TokenState::Live(device),
+            None => TokenState::Revoked,
+        },
+        Some(_) => TokenState::Revoked,
+    })
+}
+
 /// The live (not revoked) device a bearer token belongs to.
 pub async fn by_token(pool: &SqlitePool, token: &str) -> sqlx::Result<Option<DeviceView>> {
     sqlx::query_as("SELECT id, name, platform, created_at, last_seen FROM devices WHERE token_hash = ? AND revoked = 0")

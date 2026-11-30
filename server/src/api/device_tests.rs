@@ -241,6 +241,25 @@ async fn wrong_device_tokens_are_limited_per_address() {
 }
 
 #[tokio::test]
+async fn a_revoked_phone_polling_cannot_lock_out_the_others_behind_one_router() {
+    use crate::authlimit::FREE_FAILURES;
+    let (app, _dir) = test_app().await;
+    let (old_id, old) = pair(&app, "Old phone").await;
+    let (_, current) = pair(&app, "Pixel 10").await;
+    assert_eq!(admin(&app, "DELETE", &format!("/api/v1/devices/{old_id}"), None).await.status, StatusCode::NO_CONTENT);
+
+    // Both phones reach the server through the same home router address.
+    let router = [192, 168, 2, 1];
+    let with = |t: &str| from_ip(req("GET", "/api/v1/system/status", &[("authorization", &format!("Bearer {t}"))], None), router);
+    for _ in 0..(FREE_FAILURES * 10) {
+        let r = call(&app, with(&old)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.json()["error"], "device_revoked");
+    }
+    assert_eq!(call(&app, with(&current)).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_device_token_can_use_the_api_but_not_take_over_the_server() {
     let (app, _dir) = test_app().await;
     let (id, token) = pair(&app, "Pixel 6").await;

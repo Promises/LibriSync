@@ -95,7 +95,7 @@ type Sheet = 'sort' | 'provider' | 'account' | 'status' | null;
 export default function ServerLibraryScreen() {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
-  const { connection, client } = useServer();
+  const { connection, client, revoked } = useServer();
   const api = useServerClient();
   const name = serverLabel(connection);
 
@@ -266,7 +266,8 @@ export default function ServerLibraryScreen() {
   const inFlightKey = inFlightIds.join(',');
 
   useEffect(() => {
-    if (!focused || !inFlightKey) return;
+    // A revoked device gets nothing but refusals until it is paired again.
+    if (!focused || !inFlightKey || revoked) return;
     const timer = setInterval(async () => {
       try {
         const active = await api().listBooks({ status: IN_FLIGHT_STATUSES, pageSize: 500, page: 1 });
@@ -284,7 +285,7 @@ export default function ServerLibraryScreen() {
       refreshPhoneStates(inFlightKey.split(','));
     }, POLL_MS);
     return () => clearInterval(timer);
-  }, [focused, inFlightKey, refreshPhoneStates]);
+  }, [focused, inFlightKey, revoked, refreshPhoneStates]);
 
   // ---- actions ------------------------------------------------------------------------
 

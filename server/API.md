@@ -36,7 +36,7 @@ right-most `X-Forwarded-For` entry that isn't a trusted proxy (else `X-Real-IP`)
 **Errors.** Any non-2xx carries `{"error": "<machine_code>", "message": "<human text>"}`,
 plus `"field": "<dotted.path>"` on `400 invalid_input` when one field is at fault
 (e.g. `"audible.dailyLicenceCap"`, `"currentPassword"`).
-Machine codes include `unauthorized`, `forbidden`, `not_found`, `invalid_input`, `conflict`,
+Machine codes include `unauthorized`, `device_revoked` (401: a bearer token of a device that was revoked — not counted towards the failure limit, unlike an unknown token), `forbidden`, `not_found`, `invalid_input`, `conflict`,
 `setup_required`, `license_throttled`, `account_cooldown`, `provider_error`, `rate_limited`
 (429, with `Retry-After`), `not_on_server`, `internal`.
 

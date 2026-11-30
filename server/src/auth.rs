@@ -291,6 +291,10 @@ pub enum Auth {
     Anonymous,
     /// A wrong API key or device token (counted and logged).
     Denied,
+    /// The token of a device that was revoked. Answered `device_revoked` and **not**
+    /// counted: an old phone polling with it is not guessing, and counting it would let
+    /// one revoked phone lock out every device behind the same address (a home router).
+    Revoked,
     /// Too many wrong ones from this address; the credential was not looked at.
     Limited(Limited),
 }
@@ -331,12 +335,16 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri, client
         if let Err(l) = app.auth_limiter.check(Kind::DeviceToken, client.ip) {
             return Auth::Limited(l);
         }
-        return match devices::by_token(&app.db, &token).await {
-            Ok(Some(mut device)) => {
+        return match devices::token_state(&app.db, &token).await {
+            Ok(devices::TokenState::Live(mut device)) => {
                 devices::touch(&app.db, &mut device).await;
                 Auth::Ok(Principal { user: None, device: Some(device) })
             }
-            Ok(None) => {
+            Ok(devices::TokenState::Revoked) => {
+                tracing::debug!("Revoked device token from {}", client.ip_str());
+                Auth::Revoked
+            }
+            Ok(devices::TokenState::Unknown) => {
                 tracing::warn!("Invalid device token from {}", client.ip_str());
                 app.auth_limiter.fail(Kind::DeviceToken, client.ip);
                 Auth::Denied
@@ -433,6 +441,12 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
         }
         Auth::Limited(l) => ApiError::rate_limited(&l).into_response(),
         Auth::Anonymous | Auth::Denied => ApiError::unauthorized().into_response(),
+        Auth::Revoked => ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "device_revoked",
+            "This device was disconnected from the server. Pair it again to reconnect.",
+        )
+        .into_response(),
     }
 }
 

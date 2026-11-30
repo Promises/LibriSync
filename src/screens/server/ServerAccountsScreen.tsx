@@ -34,7 +34,7 @@ export default function ServerAccountsScreen({ navigation }: any) {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
   const { providers: enabledProviders } = useProviders();
-  const { connection } = useServer();
+  const { connection, revoked } = useServer();
   const api = useServerClient();
   const now = useNow(1000);
 
@@ -75,10 +75,11 @@ export default function ServerAccountsScreen({ navigation }: any) {
 
   const anySyncing = !!accounts?.some((a) => a.syncing);
   useEffect(() => {
-    if (!focused || signIn) return;
+    // A revoked device gets nothing but refusals until it is paired again.
+    if (!focused || signIn || revoked) return;
     const timer = setInterval(load, anySyncing ? POLL_SYNCING_MS : POLL_IDLE_MS);
     return () => clearInterval(timer);
-  }, [focused, signIn, anySyncing, load]);
+  }, [focused, signIn, revoked, anySyncing, load]);
 
   const onRefresh = async () => {
     setRefreshing(true);

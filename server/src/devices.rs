@@ -108,8 +108,18 @@ pub async fn consume_code(pool: &SqlitePool, code: &str) -> sqlx::Result<bool> {
     Ok(done.rows_affected() == 1)
 }
 
-/// Register a device; returns it and its token (shown once).
-pub async fn create_device(pool: &SqlitePool, name: &str, platform: &str) -> sqlx::Result<(DeviceView, String)> {
+/// Pairing with the API key is refused once this many devices are paired (not revoked).
+pub const MAX_API_KEY_DEVICES: i64 = 50;
+
+/// Register a device; returns it and its token (shown once). With `cap`, nothing is
+/// registered (`None`) when that many live devices exist already; the count and the
+/// insert are one statement, so concurrent pairings can't overshoot it.
+pub async fn create_device(
+    pool: &SqlitePool,
+    name: &str,
+    platform: &str,
+    cap: Option<i64>,
+) -> sqlx::Result<Option<(DeviceView, String)>> {
     let token = new_token();
     let device = DeviceView {
         id: uuid::Uuid::new_v4().to_string(),
@@ -118,15 +128,20 @@ pub async fn create_device(pool: &SqlitePool, name: &str, platform: &str) -> sql
         created_at: time::now_str(),
         last_seen: None,
     };
-    sqlx::query("INSERT INTO devices (id, name, platform, token_hash, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&device.id)
-        .bind(&device.name)
-        .bind(&device.platform)
-        .bind(sha256_hex(&token))
-        .bind(&device.created_at)
-        .execute(pool)
-        .await?;
-    Ok((device, token))
+    let done = sqlx::query(
+        "INSERT INTO devices (id, name, platform, token_hash, created_at)
+         SELECT ?, ?, ?, ?, ? WHERE ? IS NULL OR (SELECT COUNT(*) FROM devices WHERE revoked = 0) < ?",
+    )
+    .bind(&device.id)
+    .bind(&device.name)
+    .bind(&device.platform)
+    .bind(sha256_hex(&token))
+    .bind(&device.created_at)
+    .bind(cap)
+    .bind(cap)
+    .execute(pool)
+    .await?;
+    Ok((done.rows_affected() == 1).then_some((device, token)))
 }
 
 /// What a bearer token is: a live device's, a revoked device's, or never issued here.

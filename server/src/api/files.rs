@@ -12,8 +12,8 @@ use axum::{Extension, Json};
 use rust_core::providers::{DownloadPart, DownloadPlan};
 use serde::Serialize;
 
-use super::books::view_or_404;
-use crate::auth::{self, Principal};
+use super::books::{hide_other_devices, view_or_404};
+use crate::auth::Principal;
 use crate::books::BookView;
 use crate::error::{ApiError, ApiResult};
 use crate::files::{self, BookFolder, Decision, FileInfo, Validators};
@@ -145,6 +145,7 @@ pub struct DevicePlanView {
 /// The address the caller reached us on, URL base included: the external URL when set
 /// (`LIBRISYNC_APPLICATION_URL`, else Settings → General), else a trusted proxy's
 /// `X-Forwarded-Proto` / `X-Forwarded-Host`, else the request's own `Host` over http.
+/// For the pairing QR only; device plans are server-relative ([`device_plan`]).
 pub(super) fn public_base(app: &AppState, client: &Client, headers: &HeaderMap, uri: &Uri) -> ApiResult<String> {
     if let Some(url) = app.external_url() {
         return Ok(url);
@@ -169,37 +170,38 @@ pub(super) fn public_base(app: &AppState, client: &Client, headers: &HeaderMap, 
     Ok(format!("{proto}://{host}{}", app.cfg.url_base))
 }
 
-/// `GET /books/{id}/device-plan`: a plan the phone's download engine runs as-is, with
-/// the caller's own token in its headers.
+/// `GET /books/{id}/device-plan`: a plan the phone's download engine runs as-is.
+///
+/// Part URLs are server-relative (`/api/v1/books/…`, without the URL base) and carry no
+/// headers: the phone resolves them under the server URL it paired with (base path
+/// included) and adds its own token only there. An absolute URL built from the external
+/// URL or proxy headers could, misconfigured, send the token to another address or over
+/// cleartext, and would take a LAN-paired phone off the LAN.
 pub async fn device_plan(
     State(app): State<AppState>,
     Path(id): Path<String>,
     Extension(principal): Extension<Principal>,
-    client: Client,
-    headers: HeaderMap,
-    uri: Uri,
 ) -> ApiResult<Json<DevicePlanView>> {
     if principal.device.is_none() {
         return Err(ApiError::forbidden("Only a paired device can ask for a device plan"));
     }
-    let token = auth::bearer_token(&headers).ok_or_else(ApiError::unauthorized)?;
-    let book = view_or_404(&app, &id).await?;
+    let mut book = view_or_404(&app, &id).await?;
+    hide_other_devices(&app, &principal, [&mut book]);
     if book.status != "downloaded" {
         return Err(ApiError::not_on_server("The server hasn't downloaded this book yet"));
     }
     let not_there = || ApiError::not_on_server("The book's files are no longer on the server");
     let folder = files::book_folder(&app, &id).await?.ok_or_else(not_there)?;
     let audio = audio_files(&folder).await?;
-    let base = format!("{}/api/v1/books/{}", public_base(&app, &client, &headers, &uri)?, urlencoding::encode(&id));
-    let auth_headers: BTreeMap<String, String> = [("Authorization".to_string(), format!("Bearer {token}"))].into();
+    let base = format!("/api/v1/books/{}", urlencoding::encode(&id));
     let part = match audio.as_slice() {
         [] => return Err(not_there()),
         [one] => DownloadPart::Plain {
             url: format!("{base}/files/{}", urlencoding::encode(&one.name)),
-            headers: auth_headers,
+            headers: BTreeMap::new(),
             filename: one.name.clone(),
         },
-        _ => DownloadPart::Zip { url: format!("{base}/archive.zip"), headers: auth_headers },
+        _ => DownloadPart::Zip { url: format!("{base}/archive.zip"), headers: BTreeMap::new() },
     };
     let plan = DownloadPlan {
         parts: vec![part],

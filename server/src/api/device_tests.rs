@@ -260,37 +260,48 @@ async fn a_revoked_phone_polling_cannot_lock_out_the_others_behind_one_router() 
 }
 
 #[tokio::test]
-async fn a_device_token_can_use_the_api_but_not_take_over_the_server() {
+async fn a_device_token_can_use_what_the_app_uses_and_nothing_else() {
     let (app, _dir) = test_app().await;
     let (id, token) = pair(&app, "Pixel 6").await;
 
-    assert_eq!(device(&app, &token, "GET", "/api/v1/books", None).await.status, StatusCode::OK);
-    assert_eq!(device(&app, &token, "GET", "/api/v1/accounts", None).await.status, StatusCode::OK);
-    // No CSRF check for bearer requests (no cookies involved).
-    let r = device(&app, &token, "POST", "/api/v1/system/tasks/clientProfiles/run", None).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for uri in ["/api/v1/books", "/api/v1/accounts", "/api/v1/providers", "/api/v1/queue", "/api/v1/history", "/api/v1/wanted", "/api/v1/system/status", "/api/v1/health"] {
+        assert_eq!(device(&app, &token, "GET", uri, None).await.status, StatusCode::OK, "{uri}");
+    }
+    // Store sign-in from the phone reaches the handler (here: refused for the input, not 403).
+    let r = device(&app, &token, "POST", "/api/v1/login/credentials", Some(json!({ "provider": "nope" }))).await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN);
+    // The CSRF check is for cookies only; the allow-list still applies.
+    let r = device(&app, &token, "POST", "/api/v1/accounts/missing/sync", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 
-    // Settings are readable, but not the API key in them.
-    let r = device(&app, &token, "GET", "/api/v1/settings", None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let mut settings = r.json();
-    assert_eq!(settings["general"]["apiKey"], "********");
-    assert_ne!(app.api_key(), "********");
-
-    settings["downloads"]["concurrency"] = json!(2);
     let denied = [
-        ("PUT", "/api/v1/settings".to_string(), Some(settings)),
+        ("GET", "/api/v1/settings".to_string(), None),
+        ("PUT", "/api/v1/settings".into(), Some(json!({}))),
         ("POST", "/api/v1/settings/api-key/regenerate".into(), None),
         ("POST", "/api/v1/auth/password".into(), Some(json!({ "currentPassword": "x", "newPassword": "yyyyyyyy" }))),
+        ("POST", "/api/v1/auth/logout".into(), None),
         ("GET", "/api/v1/devices".into(), None),
         ("POST", "/api/v1/devices/pairing".into(), None),
+        ("GET", "/api/v1/devices/pairing/qr".into(), None),
         ("DELETE", format!("/api/v1/devices/{id}"), None),
+        ("GET", "/api/v1/notifications".into(), None),
+        ("POST", "/api/v1/notifications/test".into(), Some(json!({}))),
+        ("GET", "/api/v1/log".into(), None),
+        ("GET", "/api/v1/system/tasks".into(), None),
+        ("POST", "/api/v1/system/tasks/clientProfiles/run".into(), None),
+        ("POST", "/api/v1/librivox/books".into(), Some(json!({ "refs": ["817"] }))),
+        ("POST", "/api/v1/login/librivox".into(), None),
+        ("DELETE", "/api/v1/queue/1".into(), None),
+        ("POST", "/api/v1/queue/1/retry".into(), None),
+        ("POST", "/api/v1/books/B1/skip".into(), None),
+        ("POST", "/api/v1/books/B1/forget".into(), None),
     ];
     for (m, uri, body) in denied {
         let r = device(&app, &token, m, &uri, body).await;
         assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{m} {uri}");
     }
-    assert_eq!(admin(&app, "GET", "/api/v1/settings", None).await.json()["downloads"]["concurrency"], 1);
+    let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE revoked = 0").fetch_one(&app.db).await.unwrap();
+    assert_eq!(live, 1, "the device was not revoked");
 
     // Unknown tokens, and device-only endpoints for the admin.
     assert_eq!(device(&app, "nope", "GET", "/api/v1/books", None).await.status, StatusCode::UNAUTHORIZED);
@@ -484,9 +495,10 @@ fn plan_of(r: &Resp) -> DownloadPlan {
 }
 
 #[tokio::test]
-async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
+async fn the_device_plan_points_the_phone_at_server_relative_files_without_a_token() {
     let (app, _dir) = test_app_configured(Default::default(), |cfg| {
         cfg.trusted_proxies = crate::net::TrustedProxies::parse("172.18.0.0/16").unwrap();
+        cfg.application_url = Some("http://misconfigured.example.org".into());
     })
     .await;
     downloaded_book(&app, "B1", &[("Book.m4b", b"audio"), ("cover.jpg", b"jpg")]).await;
@@ -500,37 +512,31 @@ async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
     assert_eq!(raw["plan"]["parts"][0]["kind"], "plain");
     assert_eq!(raw["book"]["id"], "B1");
     assert_eq!(raw["book"]["status"], "downloaded");
+    assert!(!r.body.windows(token.len()).any(|w| w == token.as_bytes()), "the token is not echoed");
     let plan = plan_of(&r);
     assert!(!plan.join_parts && !plan.embed_metadata && plan.parts.len() == 1);
     let DownloadPart::Plain { url, headers, filename } = &plan.parts[0] else { panic!("{:?}", plan.parts) };
-    assert_eq!(url, "http://librisync.local:8383/api/v1/books/B1/files/Book.m4b");
+    // Relative to the server URL the phone paired with — not the external URL.
+    assert_eq!(url, "/api/v1/books/B1/files/Book.m4b");
     assert_eq!(filename, "Book.m4b");
-    assert_eq!(headers.get("Authorization"), Some(&format!("Bearer {token}")));
+    assert!(headers.is_empty(), "the phone adds its own token: {headers:?}");
 
-    // The URL works with exactly the plan's headers.
-    let path = url.strip_prefix("http://librisync.local:8383").unwrap();
-    let r = call(&app, req("GET", path, &[("authorization", headers["Authorization"].as_str())], None)).await;
-    assert_eq!(r.body, b"audio");
+    // The URL works with the phone's token.
+    assert_eq!(device(&app, &token, "GET", url, None).await.body, b"audio");
 
-    // Through a TLS reverse proxy (a trusted one).
+    // Through a TLS reverse proxy (a trusted one): forwarded headers don't change it.
     let bearer = format!("Bearer {token}");
-    let proxied = || {
-        req(
-            "GET",
-            "/api/v1/books/B2/device-plan",
-            &[("authorization", &bearer), ("x-forwarded-proto", "https"), ("x-forwarded-host", "books.example.com")],
-            None,
-        )
-    };
-    // From a peer that isn't a trusted proxy, the forwarded headers mean nothing.
-    let r = call(&app, from_ip(proxied(), [203, 0, 113, 9])).await;
-    let DownloadPart::Zip { url, .. } = &plan_of(&r).parts[0] else { panic!() };
-    assert_eq!(url, "http://librisync.local:8383/api/v1/books/B2/archive.zip");
-    let r = call(&app, from_ip(proxied(), [172, 18, 0, 2])).await;
+    let proxied = req(
+        "GET",
+        "/api/v1/books/B2/device-plan",
+        &[("authorization", &bearer), ("x-forwarded-proto", "https"), ("x-forwarded-host", "books.example.com")],
+        None,
+    );
+    let r = call(&app, from_ip(proxied, [172, 18, 0, 2])).await;
     let plan = plan_of(&r);
     let DownloadPart::Zip { url, headers } = &plan.parts[0] else { panic!("{:?}", plan.parts) };
-    assert_eq!(url, "https://books.example.com/api/v1/books/B2/archive.zip");
-    assert_eq!(headers.get("Authorization"), Some(&bearer));
+    assert_eq!(url, "/api/v1/books/B2/archive.zip");
+    assert!(headers.is_empty());
     assert_eq!(r.json()["plan"]["parts"][0]["kind"], "zip");
 
     let r = device(&app, &token, "GET", "/api/v1/books/B3/device-plan", None).await;
@@ -544,17 +550,69 @@ async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
 }
 
 #[tokio::test]
-async fn the_application_url_wins_over_request_headers() {
+async fn under_a_url_base_plan_urls_are_relative_to_it() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.url_base = "/librisync".into()).await;
+    downloaded_book(&app, "B 1", &[("Book One.m4b", b"audio")]).await;
+    let code = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await.json()["code"].as_str().unwrap().to_string();
+    let r = call(&app, req("POST", "/librisync/api/v1/devices/pair", &[], Some(json!({ "code": code, "name": "P" })))).await;
+    let token = r.json()["token"].as_str().unwrap().to_string();
+
+    let r = device(&app, &token, "GET", "/librisync/api/v1/books/B%201/device-plan", None).await;
+    let DownloadPart::Plain { url, headers, .. } = &plan_of(&r).parts[0] else { panic!() };
+    // The phone resolves `/api/v1/…` under its server URL (`https://host/librisync`).
+    assert_eq!(url, "/api/v1/books/B%201/files/Book%20One.m4b");
+    assert!(headers.is_empty());
+    let r = device(&app, &token, "GET", &format!("/librisync{url}"), None).await;
+    assert_eq!((r.status, r.body.as_slice()), (StatusCode::OK, b"audio".as_slice()), "the plan's URL works under the base");
+}
+
+/// The address for the pairing QR (and nothing the phone's downloads depend on).
+#[tokio::test]
+async fn the_public_address_prefers_the_external_url_then_a_trusted_proxy_then_host() {
+    use crate::net::Client;
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.url_base = "/librisync".into()).await;
+    let uri: axum::http::Uri = "/api/v1/devices/pairing/qr".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "LibriSync.local:8383".parse().unwrap());
+
+    let direct = Client::default();
+    assert_eq!(super::files::public_base(&app, &direct, &headers, &uri).unwrap(), "http://librisync.local:8383/librisync");
+
+    let proxied = Client {
+        forwarded_proto: Some("https".into()),
+        forwarded_host: Some("books.example.com".into()),
+        https: true,
+        ..Default::default()
+    };
+    assert_eq!(super::files::public_base(&app, &proxied, &headers, &uri).unwrap(), "https://books.example.com/librisync");
+
+    let mut bad = HeaderMap::new();
+    bad.insert("host", "evil.example/<x>".parse().unwrap());
+    assert!(super::files::public_base(&app, &direct, &bad, &uri).is_err());
+
+    // Set in the UI: used everywhere, trailing slash trimmed; a bad scheme is refused.
+    let mut settings = admin(&app, "GET", "/librisync/api/v1/settings", None).await.json();
+    assert_eq!(settings["general"]["externalUrl"], Value::Null);
+    assert_eq!(settings["general"]["externalUrlFromEnv"], false);
+    assert_eq!(admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await.json()["url"], Value::Null);
+    settings["general"]["externalUrl"] = json!("ftp://nope");
+    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings.clone())).await;
+    assert_eq!((r.status, r.json()["field"].as_str()), (StatusCode::BAD_REQUEST, Some("general.externalUrl")));
+    settings["general"]["externalUrl"] = json!("https://bergen.example.net/librisync/");
+    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings)).await;
+    assert_eq!(r.json()["general"]["externalUrl"], "https://bergen.example.net/librisync");
+    assert_eq!(super::files::public_base(&app, &proxied, &headers, &uri).unwrap(), "https://bergen.example.net/librisync");
+    let r = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await;
+    assert_eq!(r.json()["url"], "https://bergen.example.net/librisync");
+    assert_eq!(app.external_url().as_deref(), Some("https://bergen.example.net/librisync"), "and notifications");
+}
+
+#[tokio::test]
+async fn the_application_url_overrides_the_setting() {
     let (app, _dir) = test_app_configured(Default::default(), |cfg| {
         cfg.application_url = Some("https://librisync.example.org".into());
     })
     .await;
-    downloaded_book(&app, "B1", &[("Book.m4b", b"audio")]).await;
-    let (_, token) = pair(&app, "Pixel 6").await;
-    let r = device(&app, &token, "GET", "/api/v1/books/B1/device-plan", None).await;
-    let DownloadPart::Plain { url, .. } = &plan_of(&r).parts[0] else { panic!() };
-    assert_eq!(url, "https://librisync.example.org/api/v1/books/B1/files/Book.m4b");
-
     // The environment overrides the setting, which shows it read-only.
     let mut settings = admin(&app, "GET", "/api/v1/settings", None).await.json();
     assert_eq!(settings["general"]["externalUrl"], "https://librisync.example.org");
@@ -564,44 +622,6 @@ async fn the_application_url_wins_over_request_headers() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["general"]["externalUrl"], "https://librisync.example.org");
     assert_eq!(admin(&app, "POST", "/api/v1/devices/pairing", None).await.json()["url"], "https://librisync.example.org");
-}
-
-#[tokio::test]
-async fn the_external_url_setting_is_used_for_plans_and_pairing() {
-    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.url_base = "/librisync".into()).await;
-    downloaded_book(&app, "B1", &[("Book.m4b", b"audio")]).await;
-    let code = {
-        let r = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await;
-        assert_eq!(r.json()["url"], Value::Null, "no external URL: the UI uses its own address");
-        r.json()["code"].as_str().unwrap().to_string()
-    };
-    let r = call(&app, req("POST", "/librisync/api/v1/devices/pair", &[], Some(json!({ "code": code, "name": "P" })))).await;
-    let token = r.json()["token"].as_str().unwrap().to_string();
-
-    // Unset: the request's own host, with the URL base.
-    let r = device(&app, &token, "GET", "/librisync/api/v1/books/B1/device-plan", None).await;
-    let DownloadPart::Plain { url, headers, .. } = &plan_of(&r).parts[0] else { panic!() };
-    assert_eq!(url, "http://librisync.local:8383/librisync/api/v1/books/B1/files/Book.m4b");
-    let path = url.strip_prefix("http://librisync.local:8383").unwrap();
-    let r = call(&app, req("GET", path, &[("authorization", headers["Authorization"].as_str())], None)).await;
-    assert_eq!((r.status, r.body.as_slice()), (StatusCode::OK, b"audio".as_slice()), "the plan's URL works");
-
-    // Set in the UI: used everywhere, trailing slash trimmed.
-    let mut settings = admin(&app, "GET", "/librisync/api/v1/settings", None).await.json();
-    assert_eq!(settings["general"]["externalUrl"], Value::Null);
-    assert_eq!(settings["general"]["externalUrlFromEnv"], false);
-    settings["general"]["externalUrl"] = json!("ftp://nope");
-    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings.clone())).await;
-    assert_eq!((r.status, r.json()["field"].as_str()), (StatusCode::BAD_REQUEST, Some("general.externalUrl")));
-    settings["general"]["externalUrl"] = json!("https://bergen.example.net/librisync/");
-    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings)).await;
-    assert_eq!(r.json()["general"]["externalUrl"], "https://bergen.example.net/librisync");
-    let r = device(&app, &token, "GET", "/librisync/api/v1/books/B1/device-plan", None).await;
-    let DownloadPart::Plain { url, .. } = &plan_of(&r).parts[0] else { panic!() };
-    assert_eq!(url, "https://bergen.example.net/librisync/api/v1/books/B1/files/Book.m4b");
-    let r = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await;
-    assert_eq!(r.json()["url"], "https://bergen.example.net/librisync");
-    assert_eq!(app.external_url().as_deref(), Some("https://bergen.example.net/librisync"), "and notifications");
 }
 
 async fn settle(app: &AppState) {
@@ -749,8 +769,9 @@ async fn lockdown_leaves_browsing_and_downloads_but_refuses_every_change_except_
             let r = call(&app, call_as(method, uri, body)).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {method} {uri}");
         }
+        // The device allow-list answers first for a phone; lockdown for the API key.
         let r = call(&app, call_as("GET", "/api/v1/log", None)).await;
-        assert_eq!(r.json()["error"], "locked_down");
+        assert_eq!(r.json()["error"], if who == "key" { "locked_down" } else { "forbidden" });
     }
 
     // The signed-in admin (web UI session) keeps full control.
@@ -760,6 +781,205 @@ async fn lockdown_leaves_browsing_and_downloads_but_refuses_every_change_except_
     let as_admin = |method: &str, uri: &str| req(method, uri, &[("cookie", &cookie), ("sec-fetch-site", "same-origin")], None);
     assert_eq!(call(&app, as_admin("GET", "/api/v1/log")).await.status, StatusCode::OK);
     assert_eq!(call(&app, as_admin("POST", "/api/v1/devices/pairing")).await.status, StatusCode::OK);
+}
+
+/// A signed-in admin session cookie (`librisync_session=…`), creating the admin if needed.
+async fn admin_cookie(app: &AppState) -> String {
+    let user = match crate::auth::first_user(&app.db).await.unwrap() {
+        Some((id, _, _)) => id,
+        None => crate::auth::create_first_user(&app.db, "admin", "long enough").await.unwrap().unwrap(),
+    };
+    format!("librisync_session={}", crate::auth::create_session(&app.db, user).await.unwrap())
+}
+
+/// Pair a device with the API key (the way a reviewer does under lockdown).
+async fn pair_by_key(app: &AppState, name: &str) -> (String, String) {
+    let key = app.api_key();
+    let r = call(app, req("POST", "/api/v1/devices/pair", &[("x-api-key", &key)], Some(json!({ "name": name, "platform": "android" })))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let j = r.json();
+    (j["deviceId"].as_str().unwrap().to_string(), j["token"].as_str().unwrap().to_string())
+}
+
+async fn as_session(app: &AppState, cookie: &str, method: &str, uri: &str, body: Option<Value>) -> Resp {
+    call(app, req(method, uri, &[("cookie", cookie), ("sec-fetch-site", "same-origin")], body)).await
+}
+
+#[tokio::test]
+async fn lockdown_refuses_force_and_big_batches_to_the_key_and_devices_but_not_the_admin() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.lockdown = true).await;
+    add_account(&app, "acct", "librofm").await;
+    let ids: Vec<String> = (0..21).map(|i| format!("B{i}")).collect();
+    for id in &ids {
+        add_book(&app, "acct", "librofm", id, id).await;
+    }
+    let (_, token) = pair_by_key(&app, "Pixel 6").await;
+    let cookie = admin_cookie(&app).await;
+    let forced = json!({ "force": true });
+
+    for (who, r) in [
+        ("key", admin(&app, "POST", "/api/v1/books/B0/download", Some(forced.clone())).await),
+        ("device", device(&app, &token, "POST", "/api/v1/books/B0/download", Some(forced.clone())).await),
+        (
+            "device want",
+            device(&app, &token, "POST", "/api/v1/devices/me/wants", Some(json!({ "bookId": "B0", "queueOnServer": true, "force": true }))).await,
+        ),
+    ] {
+        assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::FORBIDDEN, Some("locked_down")), "{who}");
+        assert_eq!(r.json()["message"], "Forcing past a cooldown is disabled on this demo server");
+    }
+    let wants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_wants").fetch_one(&app.db).await.unwrap();
+    assert_eq!(wants, 0, "a refused want records nothing");
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue").fetch_one(&app.db).await.unwrap();
+    assert_eq!(queued, 0);
+
+    // Without force it works, and the admin may force.
+    assert_eq!(device(&app, &token, "POST", "/api/v1/books/B0/download", Some(json!({}))).await.status, StatusCode::OK);
+    let r = as_session(&app, &cookie, "POST", "/api/v1/books/B1/download", Some(forced.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+
+    // Batches: 20 ids are fine, 21 are not — except for the admin.
+    let r = admin(&app, "POST", "/api/v1/books/download", Some(json!({ "ids": ids }))).await;
+    assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::FORBIDDEN, Some("locked_down")));
+    let r = device(&app, &token, "POST", "/api/v1/books/download", Some(json!({ "ids": ids }))).await;
+    assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::FORBIDDEN, Some("locked_down")));
+    let r = admin(&app, "POST", "/api/v1/books/download", Some(json!({ "ids": ids[..20] }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json());
+    let r = as_session(&app, &cookie, "POST", "/api/v1/books/download", Some(json!({ "ids": ids }))).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_lockdown_the_key_may_force_and_send_big_batches() {
+    let (app, _dir) = test_app().await;
+    add_account(&app, "acct", "librofm").await;
+    let ids: Vec<String> = (0..21).map(|i| format!("B{i}")).collect();
+    for id in &ids {
+        add_book(&app, "acct", "librofm", id, id).await;
+    }
+    assert_eq!(admin(&app, "POST", "/api/v1/books/B0/download", Some(json!({ "force": true }))).await.status, StatusCode::OK);
+    assert_eq!(admin(&app, "POST", "/api/v1/books/download", Some(json!({ "ids": ids }))).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn under_lockdown_the_key_and_devices_see_only_their_own_device() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.lockdown = true).await;
+    add_account(&app, "acct", "librofm").await;
+    add_book(&app, "acct", "librofm", "B1", "One").await;
+    let (mine, token) = pair_by_key(&app, "Reviewer phone").await;
+    let (_, other) = pair_by_key(&app, "Owner's Pixel").await;
+    for t in [&token, &other] {
+        let r = device(&app, t, "POST", "/api/v1/devices/me/wants", Some(json!({ "bookId": "B1" }))).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let only_mine = json!([{ "deviceId": mine, "name": "Reviewer phone" }]);
+    assert_eq!(device(&app, &token, "GET", "/api/v1/books/B1", None).await.json()["wantedBy"], only_mine);
+    assert_eq!(device(&app, &token, "GET", "/api/v1/books", None).await.json()["items"][0]["wantedBy"], only_mine);
+    assert_eq!(device(&app, &token, "GET", "/api/v1/wanted", None).await.json()["items"][0]["wantedBy"], only_mine);
+    assert_eq!(admin(&app, "GET", "/api/v1/books/B1", None).await.json()["wantedBy"], json!([]));
+    assert_eq!(admin(&app, "GET", "/api/v1/books", None).await.json()["items"][0]["wantedBy"], json!([]));
+
+    // The signed-in admin sees both.
+    let cookie = admin_cookie(&app).await;
+    let book = as_session(&app, &cookie, "GET", "/api/v1/books/B1", None).await.json();
+    assert_eq!(book["wantedBy"].as_array().unwrap().len(), 2);
+
+    // The user name only goes to the session.
+    let state = |auth: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            call(&app, req("GET", "/api/v1/auth/state", &auth, None)).await.json()
+        }
+    };
+    let s = state(vec![("x-api-key", app.api_key())]).await;
+    assert_eq!((s["authenticated"].as_bool(), s["username"].clone()), (Some(true), Value::Null));
+    let s = state(vec![("authorization", format!("Bearer {token}"))]).await;
+    assert_eq!((s["authenticated"].as_bool(), s["username"].clone()), (Some(true), Value::Null));
+    let s = state(vec![("cookie", cookie.clone())]).await;
+    assert_eq!(s["username"], "admin");
+}
+
+#[tokio::test]
+async fn without_lockdown_a_device_sees_every_device_wanting_a_book() {
+    let (app, _dir) = test_app().await;
+    add_account(&app, "acct", "librofm").await;
+    add_book(&app, "acct", "librofm", "B1", "One").await;
+    let (_, token) = pair(&app, "Pixel 6").await;
+    let (_, other) = pair(&app, "Pixel 10").await;
+    for t in [&token, &other] {
+        device(&app, t, "POST", "/api/v1/devices/me/wants", Some(json!({ "bookId": "B1" }))).await;
+    }
+    assert_eq!(device(&app, &token, "GET", "/api/v1/books/B1", None).await.json()["wantedBy"].as_array().unwrap().len(), 2);
+}
+
+/// Read an SSE response until an event's data contains `until`; returns the text.
+async fn sse_until(resp: axum::response::Response, until: &str) -> String {
+    let mut body = resp.into_body();
+    let mut text = String::new();
+    while !text.contains(until) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("an event in time");
+        let Some(Ok(frame)) = frame else { panic!("stream ended: {text}") };
+        if let Ok(data) = frame.into_data() {
+            text.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn under_lockdown_the_event_stream_leaves_out_other_devices() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.lockdown = true).await;
+    let (mine, token) = pair_by_key(&app, "Reviewer phone").await;
+    let cookie = admin_cookie(&app).await;
+    let bearer = format!("Bearer {token}");
+    let key = app.api_key();
+    let open = |auth: Vec<(&str, &str)>| router(app.clone()).oneshot(req("GET", "/api/v1/events", &auth, None));
+    let as_device = open(vec![("authorization", &bearer)]).await.unwrap();
+    let as_key = open(vec![("x-api-key", &key)]).await.unwrap();
+    let as_admin = open(vec![("cookie", &cookie)]).await.unwrap();
+
+    app.hub.publish("wantChanged", &json!({ "deviceId": "other-device", "bookId": "B1" }));
+    app.hub.publish("deviceWant", &json!({ "deviceId": mine, "bookId": "B2" }));
+    app.hub.publish("device", &json!({ "id": "other-device", "name": "Owner's Pixel" }));
+    app.hub.publish("deviceRemoved", &json!({ "id": "other-device" }));
+    app.hub.publish("queueRemoved", &json!({ "id": "end-marker" }));
+
+    let seen = sse_until(as_device, "end-marker").await;
+    assert!(seen.contains("event: deviceWant") && seen.contains(&mine), "{seen}");
+    assert!(!seen.contains("other-device") && !seen.contains("Owner's Pixel"), "{seen}");
+    let seen = sse_until(as_key, "end-marker").await;
+    assert!(!seen.contains("deviceWant") && !seen.contains("other-device"), "{seen}");
+    let seen = sse_until(as_admin, "end-marker").await;
+    for name in ["wantChanged", "deviceWant", "event: device\n", "deviceRemoved"] {
+        assert!(seen.contains(name), "admin sees {name}: {seen}");
+    }
+}
+
+#[tokio::test]
+async fn api_key_pairing_stops_at_the_device_cap_but_codes_do_not() {
+    let (app, _dir) = test_app().await;
+    let max = crate::devices::MAX_API_KEY_DEVICES;
+    for i in 0..max - 1 {
+        crate::devices::create_device(&app.db, &format!("Phone {i}"), "android", None).await.unwrap().unwrap();
+    }
+    let key = app.api_key();
+    let pair_with_key = || call(&app, req("POST", "/api/v1/devices/pair", &[("x-api-key", &key)], Some(json!({ "name": "Reviewer", "platform": "android" }))));
+    let r = pair_with_key().await;
+    assert_eq!(r.status, StatusCode::OK, "the {max}th device");
+    let r = pair_with_key().await;
+    assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::CONFLICT, Some("too_many_devices")));
+    let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices").fetch_one(&app.db).await.unwrap();
+    assert_eq!(live, max);
+
+    // A code from the admin still pairs; a revoked device makes room for the key again.
+    pair(&app, "Owner's new phone").await;
+    let first: String = sqlx::query_scalar("SELECT id FROM devices ORDER BY created_at LIMIT 1").fetch_one(&app.db).await.unwrap();
+    assert_eq!(admin(&app, "DELETE", &format!("/api/v1/devices/{first}"), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(pair_with_key().await.status, StatusCode::CONFLICT, "still {max} live devices");
+    let second: String = sqlx::query_scalar("SELECT id FROM devices WHERE revoked = 0 ORDER BY created_at LIMIT 1").fetch_one(&app.db).await.unwrap();
+    admin(&app, "DELETE", &format!("/api/v1/devices/{second}"), None).await;
+    assert_eq!(pair_with_key().await.status, StatusCode::OK);
 }
 
 #[test]

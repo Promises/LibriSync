@@ -151,11 +151,13 @@ isn't marked `Secure`, and links are built from `Host`. The server logs a warnin
 the address to trust) the first time a proxy's headers are ignored.
 
 **External URL** (Settings → General) — the address phones and links use to reach this
-server, e.g. `https://example.com/librisync`. It goes into the pairing QR code, the file
-URLs handed to phones, and the `applicationUrl` of webhooks. Left empty, the server works
+server, e.g. `https://example.com/librisync`. It goes into the pairing QR code and the
+`applicationUrl` of webhooks. (Phones download from the address they paired with: their
+file URLs are relative to it.) Left empty, the server works
 it out from each request (trusted forwarded headers, else `Host`, plus the URL base) and
 the pairing panel uses the browser's address. `LIBRISYNC_APPLICATION_URL`, when set,
-overrides the setting (the field then shows it read-only).
+overrides the setting (the field then shows it read-only); an invalid one is ignored with a
+warning in the log, not a failed start.
 
 **Failed sign-ins** are limited per client address: after 5 failures within an hour each
 further attempt has to wait (1 s, doubling to 60 s), and 20 lock the address out for 15
@@ -251,7 +253,10 @@ Then:
 2. Copy the **API key** from **Settings → General**. With `LIBRISYNC_LOCKDOWN=true` that
    key can pair phones, browse the library, download books and get books onto the server —
    but not sign in stores, change settings, add notifications, read the logs or touch the
-   LibriVox shelf. Those stay with you, signed in to the web UI. Without lockdown the API
+   LibriVox shelf. Those stay with you, signed in to the web UI. It also can't force a
+   download past an account's cooldown, queue more than 20 books per request, see other
+   paired devices, or learn the admin user name. Pairing with the key stops at 50 paired
+   devices (`409 too_many_devices`); revoke old ones to make room. Without lockdown the API
    key is a full admin key: don't give it out.
 3. Give the reviewer the server address and the API key. In the app they choose
    **Settings → Connect to LibriSync Server → Use the API key**; the phone pairs and gets

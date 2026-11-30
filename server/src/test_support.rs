@@ -113,6 +113,7 @@ async fn test_app_full(
         trusted_proxies: Default::default(),
         librivox_seed: None,
         lockdown: false,
+        startup_warnings: Vec::new(),
     };
     adjust(&mut cfg);
     let app = App::build(Deps {

@@ -57,14 +57,17 @@ type DeviceView = { id: string; name: string; platform: string; createdAt: strin
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | POST | `/devices/pairing` | admin (session or API key) | → `{ code, expiresAt }`. One-time code, 10 min, 8 chars from an unambiguous alphabet. The **web UI** renders the QR from its own address: `librisync://pair?url=<origin + URL base>&code=<code>` (the UI knows the URL the user actually reaches the server on, e.g. through the reverse proxy); the external URL (Settings → General, or `LIBRISYNC_APPLICATION_URL`) is used if set. The panel shows the encoded address and warns when it is plain http on a public host or differs from the browser's. The server URL may carry a path (`https://host/librisync`); the app keeps it for every call, resolves relative part URLs under it, and sends the token only to URLs under it. |
-| POST | `/devices/pair` | **anon** with a code, **or** the admin API key | `{ code, name, platform }` → `{ deviceId, token }`; or with header `X-Api-Key` and body `{ name, platform }` (no code). Code is single-use; rate-limited (failed API keys count too); token (256-bit) is returned once and stored only as a SHA-256 hash. A session cookie does not count as the API-key path. |
+| POST | `/devices/pair` | **anon** with a code, **or** the admin API key | `{ code, name, platform }` → `{ deviceId, token }`; or with header `X-Api-Key` and body `{ name, platform }` (no code). Code is single-use; rate-limited (failed API keys count too); token (256-bit) is returned once and stored only as a SHA-256 hash. A session cookie does not count as the API-key path. API-key pairing stops at 50 paired devices (`409 too_many_devices`). |
 | GET | `/devices` | admin | `DeviceView[]` |
 | DELETE | `/devices/{id}` | admin | revoke |
 | GET | `/devices/me` | device | `DeviceView` (lets the app verify its token) |
 
-Device auth: `Authorization: Bearer <token>`. Device tokens may use the whole API **except**
-user/password, API-key regeneration, device administration and `PUT /settings`
-(they may read settings). CSRF rules don't apply (no cookies). `lastSeen` updates at most
+Device auth: `Authorization: Bearer <token>`. Device tokens may use only what the app
+uses (an allow-list, API.md "What a device token may do"): the library, covers, files and
+device plans; getting books onto the server; their own wants; the store accounts and
+their sign-in flows; providers, status, health, queue, history, wanted and events.
+Settings, notifications, logs, tasks, device administration, the LibriVox shelf, queue
+edits and skip/forget are `403`. CSRF rules don't apply (no cookies). `lastSeen` updates at most
 once a minute.
 
 ### Files for the phone
@@ -74,7 +77,7 @@ once a minute.
 | GET | `/books/{id}/files` | `{ format, files: { name, size }[] }` for a downloaded book (audio files only, in playback order), `404` if the server doesn't have it |
 | GET | `/books/{id}/files/{name}` | streams one file; **Range** support (resumable phone downloads); only names in the book's recorded output folder; no path traversal |
 | GET | `/books/{id}/archive.zip` | streams a stored (uncompressed) zip of the audio files + `cover.jpg`, for multi-file books (MP3 per chapter) |
-| GET | `/books/{id}/device-plan` | a `rust_core::providers::DownloadPlan` the phone executes: one `Plain` part (single file) with `Authorization: Bearer <same token>` in its headers, or one `Zip` part (multi-file). Plus `book` (`BookView`) so the phone can record metadata. `409 not_on_server` if the server doesn't have it yet. |
+| GET | `/books/{id}/device-plan` | a `rust_core::providers::DownloadPlan` the phone executes: one `Plain` part (single file) or one `Zip` part (multi-file), with **server-relative** URLs (`/api/v1/books/{id}/files/{name}`, `/api/v1/books/{id}/archive.zip`) and **no headers**. The phone resolves them under the server URL it paired with (URL base included) and adds its own `Authorization: Bearer` only to URLs under it, so a misconfigured external URL or proxy can't send the token elsewhere, and a LAN-paired phone fetches over the LAN. Plus `book` (`BookView`) so the phone can record metadata. `409 not_on_server` if the server doesn't have it yet. |
 
 ### Device wants ("server + phone")
 

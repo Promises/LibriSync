@@ -3,7 +3,8 @@
 //! Every credential check — password sign-in, API key, device token, pairing code,
 //! first-run setup code — asks [`AuthLimiter::check`] before looking at the credential
 //! and reports the outcome afterwards. Refusals are `429 rate_limited` with
-//! `Retry-After`. State is in memory only (a restart forgets it) and bounded.
+//! `Retry-After`. State is in memory only (a restart forgets it) and bounded: a table at
+//! [`MAX_RECORDS`] drops its least recently updated tenth, unlocked records first.
 //!
 //! **Per client address, per kind of credential** (an IPv6 client counts as its /64):
 //! the first [`FREE_FAILURES`] failures within [`WINDOW`] cost nothing; after that each
@@ -39,7 +40,8 @@ pub const USER_FAILURES: usize = 10;
 pub const USER_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 pub const PAIR_GLOBAL_FAILURES: usize = 100;
 pub const PAIR_GLOBAL_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Records kept per table before old ones are dropped (memory bound under a flood).
+/// Records kept per table (addresses; user-name × address pairs) before the least
+/// recently updated tenth is dropped: the memory bound under a flood.
 const MAX_RECORDS: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,6 +116,12 @@ impl Record {
         self.failures.is_empty() && self.locked_until.is_none()
     }
 
+    /// Eviction order under memory pressure: unlocked before locked, then least recently
+    /// failed first.
+    fn eviction_rank(&self) -> (bool, Option<Instant>) {
+        (self.locked_until.is_some(), self.failures.back().copied())
+    }
+
     /// When the next attempt is allowed, if not now.
     fn wait(&self, now: Instant) -> Option<Duration> {
         if let Some(until) = self.locked_until.filter(|t| *t > now) {
@@ -143,19 +151,52 @@ impl Record {
     }
 }
 
-#[derive(Default)]
 struct Tables {
     ips: HashMap<(Kind, IpKey), Record>,
     /// user name → address → failure times for that name from that address.
     users: HashMap<String, HashMap<IpKey, VecDeque<Instant>>>,
     pairing: VecDeque<Instant>,
     ops: u64,
+    /// [`MAX_RECORDS`]; smaller in tests.
+    max_records: usize,
+}
+
+impl Default for Tables {
+    fn default() -> Self {
+        Self { ips: HashMap::new(), users: HashMap::new(), pairing: VecDeque::new(), ops: 0, max_records: MAX_RECORDS }
+    }
+}
+
+/// The keys of the `excess` lowest-ranked entries.
+fn lowest<K, R: Ord + Copy>(entries: impl Iterator<Item = (K, R)>, excess: usize) -> Vec<K> {
+    let mut v: Vec<(K, R)> = entries.collect();
+    if excess == 0 || v.is_empty() {
+        return Vec::new();
+    }
+    let excess = excess.min(v.len());
+    v.select_nth_unstable_by_key(excess - 1, |(_, r)| *r);
+    v.truncate(excess);
+    v.into_iter().map(|(k, _)| k).collect()
 }
 
 impl Tables {
+    /// How many entries to drop from a table holding `len`: none below the cap, else
+    /// down to 90 % of it, so a flood pays for one eviction pass per tenth of the cap.
+    fn excess(&self, len: usize) -> usize {
+        if len < self.max_records {
+            0
+        } else {
+            len - (self.max_records - self.max_records / 10)
+        }
+    }
+
+    fn user_entries(&self) -> usize {
+        self.users.values().map(HashMap::len).sum()
+    }
+
     fn housekeeping(&mut self, now: Instant) {
         self.ops = self.ops.wrapping_add(1);
-        if !self.ops.is_multiple_of(512) && self.ips.len() < MAX_RECORDS && self.users.len() < MAX_RECORDS {
+        if !self.ops.is_multiple_of(512) && self.ips.len() < self.max_records && self.users.len() < self.max_records {
             return;
         }
         self.ips.retain(|_, r| {
@@ -169,16 +210,28 @@ impl Tables {
             });
             !by_ip.is_empty()
         });
-        // Still too many (a flood from countless addresses): forget the unlocked ones
-        // rather than grow without bound.
-        if self.ips.len() >= MAX_RECORDS {
-            self.ips.retain(|_, r| r.locked_until.is_some());
+        // Still too many (a flood from countless addresses): drop the least recently
+        // updated, unlocked ones first. Locked addresses go only if a whole tenth of the
+        // table is locked, and then the stalest of them — never all at once, which would
+        // hand every locked-out guesser a fresh start.
+        let excess = self.excess(self.ips.len());
+        for key in lowest(self.ips.iter().map(|(k, r)| (*k, r.eviction_rank())), excess) {
+            self.ips.remove(&key);
         }
-        if self.ips.len() >= MAX_RECORDS {
-            self.ips.clear();
-        }
-        if self.users.len() >= MAX_RECORDS {
-            self.users.clear();
+        let excess = self.excess(self.user_entries());
+        let stale = lowest(
+            self.users
+                .iter()
+                .flat_map(|(name, by_ip)| by_ip.iter().map(move |(ip, q)| ((name.clone(), *ip), q.back().copied()))),
+            excess,
+        );
+        for (name, ip) in stale {
+            if let Some(by_ip) = self.users.get_mut(&name) {
+                by_ip.remove(&ip);
+                if by_ip.is_empty() {
+                    self.users.remove(&name);
+                }
+            }
         }
     }
 }
@@ -264,6 +317,7 @@ impl AuthLimiter {
     pub fn fail(&self, kind: Kind, ip: Option<IpAddr>) -> bool {
         let now = (self.clock)();
         let mut t = self.lock();
+        t.housekeeping(now);
         if kind == Kind::PairingCode {
             t.pairing.push_back(now);
             while t.pairing.len() > PAIR_GLOBAL_FAILURES {
@@ -445,6 +499,79 @@ mod tests {
         assert!(l.check(Kind::ApiKey, fresh).is_ok(), "API-key pairing is not affected");
         clock.advance(PAIR_GLOBAL_WINDOW);
         assert!(l.check(Kind::PairingCode, fresh).is_ok());
+    }
+
+    #[test]
+    fn a_flood_evicts_the_stalest_unlocked_addresses_and_keeps_the_locked_ones() {
+        let (clock, l) = TestClock::new();
+        let cap = 1000;
+        l.lock().max_records = cap;
+        // Two addresses locked out at the start.
+        let locked = [ip("198.51.100.1"), ip("198.51.100.2")];
+        for a in locked {
+            for _ in 0..LOCKOUT_AFTER {
+                l.fail(Kind::ApiKey, a);
+            }
+            assert!(l.check(Kind::ApiKey, a).is_err());
+        }
+        // An address that is merely slowed, then a flood of one failure each from
+        // countless others, newer than it.
+        let slowed = ip("198.51.100.3");
+        for _ in 0..FREE_FAILURES {
+            l.fail(Kind::ApiKey, slowed);
+        }
+        clock.advance(Duration::from_millis(1));
+        for i in 0..3 * cap as u32 {
+            l.fail(Kind::ApiKey, Some(IpAddr::from((0x0A00_0000 + i).to_be_bytes())));
+            clock.advance(Duration::from_micros(1));
+            assert!(l.lock().ips.len() <= cap, "bounded after {i}");
+        }
+        // The locked addresses are still locked; the stalest unlocked one was forgotten.
+        for a in locked {
+            assert!(l.check(Kind::ApiKey, a).is_err(), "{a:?} still locked out");
+        }
+        assert!(l.check(Kind::ApiKey, slowed).is_ok(), "the stalest unlocked record went first");
+        // The newest flood addresses are still remembered.
+        let t = l.lock();
+        let newest = Some(IpAddr::from((0x0A00_0000 + 3 * cap as u32 - 1).to_be_bytes()));
+        assert!(t.ips.contains_key(&(Kind::ApiKey, newest)));
+        assert!(t.ips.len() >= cap - cap / 10 - 1);
+    }
+
+    #[test]
+    fn a_table_of_only_locked_addresses_still_stays_bounded() {
+        let (clock, l) = TestClock::new();
+        let cap = 100;
+        l.lock().max_records = cap;
+        for i in 0..3 * cap as u32 {
+            let a = Some(IpAddr::from((0x0A00_0000 + i).to_be_bytes()));
+            for _ in 0..LOCKOUT_AFTER {
+                l.fail(Kind::Login, a);
+            }
+            clock.advance(Duration::from_micros(1));
+            assert!(l.lock().ips.len() <= cap);
+        }
+        // Only the stalest went: the most recent lockouts hold.
+        let newest = Some(IpAddr::from((0x0A00_0000 + 3 * cap as u32 - 1).to_be_bytes()));
+        assert!(l.check(Kind::Login, newest).is_err());
+        assert!(l.lock().ips.len() >= cap - cap / 10 - 1);
+    }
+
+    #[test]
+    fn user_name_records_are_bounded_too() {
+        let (clock, l) = TestClock::new();
+        let cap = 200;
+        l.lock().max_records = cap;
+        // A botnet against one name: one record per address under that name.
+        for i in 0..3 * cap as u32 {
+            l.fail_login(Some(IpAddr::from((0x0A00_0000 + i).to_be_bytes())), "admin");
+            clock.advance(Duration::from_micros(1));
+            l.check(Kind::Login, None).ok();
+            assert!(l.lock().user_entries() <= cap + 1, "bounded after {i}");
+        }
+        // The newest address is still held to the per-name rule.
+        let newest = Some(IpAddr::from((0x0A00_0000 + 3 * cap as u32 - 1).to_be_bytes()));
+        assert!(l.check_login(newest, "admin").is_err());
     }
 
     #[test]

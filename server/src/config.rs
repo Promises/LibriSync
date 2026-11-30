@@ -28,6 +28,11 @@ pub struct Config {
     /// `LIBRISYNC_LIBRIVOX_SEED`: LibriVox books to put on the shelf at start-up (ids or
     /// links, comma or newline separated, or `@/path/to/file`). See `librivox::parse_seed`.
     pub librivox_seed: Option<String>,
+    /// `LIBRISYNC_LOCKDOWN=true`: only a signed-in admin (web UI session) may change
+    /// anything; the API key and paired devices are limited to browsing, downloading and
+    /// getting books onto the server. For a demo / review instance. See
+    /// [`crate::auth::lockdown_may`].
+    pub lockdown: bool,
 }
 
 impl Config {
@@ -58,6 +63,11 @@ impl Config {
             url_base: net::normalize_url_base(&var("LIBRISYNC_URL_BASE").unwrap_or_default())?,
             trusted_proxies: TrustedProxies::parse(&var("LIBRISYNC_TRUSTED_PROXIES").unwrap_or_default())?,
             librivox_seed: var("LIBRISYNC_LIBRIVOX_SEED"),
+            lockdown: match var("LIBRISYNC_LOCKDOWN").as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("false" | "0" | "no" | "off") => false,
+                Some("true" | "1" | "yes" | "on") => true,
+                Some(other) => anyhow::bail!("LIBRISYNC_LOCKDOWN must be true or false, not {other:?}"),
+            },
         })
     }
 

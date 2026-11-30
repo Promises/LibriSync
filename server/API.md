@@ -36,7 +36,7 @@ right-most `X-Forwarded-For` entry that isn't a trusted proxy (else `X-Real-IP`)
 **Errors.** Any non-2xx carries `{"error": "<machine_code>", "message": "<human text>"}`,
 plus `"field": "<dotted.path>"` on `400 invalid_input` when one field is at fault
 (e.g. `"audible.dailyLicenceCap"`, `"currentPassword"`).
-Machine codes include `unauthorized`, `device_revoked` (401: a bearer token of a device that was revoked — not counted towards the failure limit, unlike an unknown token), `forbidden`, `not_found`, `invalid_input`, `conflict`,
+Machine codes include `unauthorized`, `locked_down` (403, see Lockdown), `device_revoked` (401: a bearer token of a device that was revoked — not counted towards the failure limit, unlike an unknown token), `forbidden`, `not_found`, `invalid_input`, `conflict`,
 `setup_required`, `license_throttled`, `account_cooldown`, `provider_error`, `rate_limited`
 (429, with `Retry-After`), `not_on_server`, `internal`.
 
@@ -62,6 +62,7 @@ type SystemStatus = {
   version: string; startTime: string; configDir: string; libraryDir: string;
   ffmpegVersion: string | null; isDocker: boolean; os: string;
   accounts: number; books: number; downloaded: number; queued: number;
+  lockdown: boolean;   // LIBRISYNC_LOCKDOWN — see "Lockdown" below
 };
 type HealthItem = { source: string; type: 'ok' | 'notice' | 'warning' | 'error'; message: string };
 // source: 'ffmpeg' | 'libraryDir' | 'disk' | 'downloads' (the queue is paused: "Downloads paused: …")
@@ -92,6 +93,18 @@ sync failed), `notifications` (last delivery failed).
 - `deviceWant` — `{ "deviceId": string, "bookId": string }`: a book a device wants has just
   been downloaded (the want is now `ready`)
 - `wantChanged` — `{ "deviceId": string, "bookId": string }`: a want was added or removed
+
+## Lockdown (demo / review instances)
+
+With `LIBRISYNC_LOCKDOWN=true`, only a signed-in admin (web UI session) may change
+anything. The API key and paired devices may still: read the library, books, covers,
+accounts, queue, history, status and events; fetch book files and device plans; get a
+book onto the server (`POST /books/{id}/download`, `POST /books/download`); manage the
+device's own wants; and pair (`POST /devices/pair` with the API key). Everything else —
+sign-ins and account changes, sync, the LibriVox shelf, settings, API-key regeneration,
+notifications, tasks, queue edits, skip/forget, device administration, pairing codes, and
+reading the logs or device list — is refused with
+`403 {"error":"locked_down","message":"This server is in read-only demo mode: …"}`.
 
 ## Auth
 

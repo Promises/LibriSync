@@ -415,6 +415,33 @@ pub fn device_may(method: &Method, path: &str) -> bool {
     true
 }
 
+/// Under `LIBRISYNC_LOCKDOWN`, what the API key and paired devices may still do (`path`
+/// relative to the URL base). Everything else needs a signed-in admin in the web UI.
+///
+/// Allowed: reading the library, books, covers, accounts, queue, history, status and the
+/// event stream; fetching book files and device plans; getting a book onto the server;
+/// the device's own wants; pairing (handled before this check). Refused: every account,
+/// sign-in, sync, LibriVox-shelf, settings, API-key, notification, task, queue-edit,
+/// skip/forget and device-administration change — and reading the logs or the device list.
+pub fn lockdown_may(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1") else { return true };
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["system", "status"] | ["health"] | ["events"] | ["system", "tasks"] | ["providers"]
+        | ["accounts"] | ["accounts", _] | ["books"] | ["wanted"] | ["queue"] | ["history"]
+        | ["devices", "me"] => read,
+        // Specific before the `["books", _]` wildcard: arms match in order.
+        ["books", "download"] => *method == Method::POST,
+        ["books", _, "download"] => *method == Method::POST,
+        ["books", _] | ["books", _, "cover" | "files" | "archive.zip" | "device-plan"]
+        | ["books", _, "files", _] => read,
+        ["devices", "me", "wants"] => read || *method == Method::POST,
+        ["devices", "me", "wants", _] => *method == Method::DELETE,
+        _ => false,
+    }
+}
+
 /// Middleware guarding `/api/*`.
 ///
 /// A cookie-authenticated request that changes something must also pass
@@ -435,6 +462,15 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
             }
             if principal.device.is_some() && !device_may(req.method(), &path) {
                 return ApiError::forbidden("A paired device can't do this; use the web interface").into_response();
+            }
+            if app.cfg.lockdown && principal.user.is_none() && !lockdown_may(req.method(), &path) {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "locked_down",
+                    "This server is in read-only demo mode: changes are disabled. Browsing, \
+                     downloading and getting books onto the server still work.",
+                )
+                .into_response();
             }
             req.extensions_mut().insert(principal);
             next.run(req).await

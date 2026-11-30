@@ -112,6 +112,7 @@ async fn test_app_full(
         url_base: String::new(),
         trusted_proxies: Default::default(),
         librivox_seed: None,
+        lockdown: false,
     };
     adjust(&mut cfg);
     let app = App::build(Deps {

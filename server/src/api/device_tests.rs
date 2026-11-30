@@ -692,3 +692,85 @@ async fn a_want_queued_into_a_cooldown_is_refused_unless_forced() {
     let r = device(&app, &token, "POST", "/api/v1/devices/me/wants", body(true)).await;
     assert_eq!((r.status, r.json()["serverStatus"].as_str()), (StatusCode::OK, Some("queued")));
 }
+
+#[tokio::test]
+async fn lockdown_leaves_browsing_and_downloads_but_refuses_every_change_except_to_the_admin_session() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.lockdown = true).await;
+    downloaded_book(&app, "B1", &[("Book.m4b", b"audio")]).await;
+    let key = app.api_key();
+    // Under lockdown a reviewer pairs with the API key (creating pairing codes is admin-only).
+    let r = call(&app, req("POST", "/api/v1/devices/pair", &[("x-api-key", &key)], Some(json!({ "name": "Reviewer phone", "platform": "android" })))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.json()["token"].as_str().unwrap().to_string();
+
+    // The API key and a paired phone may still browse, download and get books queued.
+    for who in ["key", "device"] {
+        let call_as = |method: &str, uri: &str, body: Option<Value>| {
+            let auth: Vec<(&str, String)> = if who == "key" {
+                vec![("x-api-key", key.clone())]
+            } else {
+                vec![("authorization", format!("Bearer {token}"))]
+            };
+            let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            req(method, uri, &auth, body)
+        };
+        for (method, uri) in [
+            ("GET", "/api/v1/books"),
+            ("GET", "/api/v1/books/B1"),
+            ("GET", "/api/v1/books/B1/files"),
+            ("GET", "/api/v1/queue"),
+            ("GET", "/api/v1/accounts"),
+            ("GET", "/api/v1/system/status"),
+        ] {
+            let r = call(&app, call_as(method, uri, None)).await;
+            assert_eq!(r.status, StatusCode::OK, "{who} {method} {uri}");
+        }
+        // Getting a book onto the server is allowed (it is already there: not 403).
+        let r = call(&app, call_as("POST", "/api/v1/books/B1/download", Some(json!({})))).await;
+        assert_ne!(r.status, StatusCode::FORBIDDEN, "{who} single download");
+        let r = call(&app, call_as("POST", "/api/v1/books/download", Some(json!({ "ids": ["B1"] })))).await;
+        assert_ne!(r.status, StatusCode::FORBIDDEN, "{who} bulk download");
+
+        // Every change is refused, and so are the logs and the device list.
+        for (method, uri, body) in [
+            ("PUT", "/api/v1/settings", Some(json!({}))),
+            ("POST", "/api/v1/settings/api-key/regenerate", None),
+            ("POST", "/api/v1/login/credentials", Some(json!({ "provider": "chirp", "email": "a@b.c", "password": "x" }))),
+            ("POST", "/api/v1/login/librivox", None),
+            ("POST", "/api/v1/librivox/books", Some(json!({ "refs": ["817"] }))),
+            ("POST", "/api/v1/notifications", Some(json!({}))),
+            ("POST", "/api/v1/notifications/test", Some(json!({}))),
+            ("POST", "/api/v1/system/tasks/sync/run", None),
+            ("POST", "/api/v1/books/B1/skip", None),
+            ("POST", "/api/v1/devices/pairing", None),
+            ("GET", "/api/v1/log", None),
+            ("GET", "/api/v1/devices", None),
+        ] {
+            let r = call(&app, call_as(method, uri, body)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {method} {uri}");
+        }
+        let r = call(&app, call_as("GET", "/api/v1/log", None)).await;
+        assert_eq!(r.json()["error"], "locked_down");
+    }
+
+    // The signed-in admin (web UI session) keeps full control.
+    let user = crate::auth::create_first_user(&app.db, "admin", "long enough").await.unwrap().unwrap();
+    let session = crate::auth::create_session(&app.db, user).await.unwrap();
+    let cookie = format!("librisync_session={session}");
+    let as_admin = |method: &str, uri: &str| req(method, uri, &[("cookie", &cookie), ("sec-fetch-site", "same-origin")], None);
+    assert_eq!(call(&app, as_admin("GET", "/api/v1/log")).await.status, StatusCode::OK);
+    assert_eq!(call(&app, as_admin("POST", "/api/v1/devices/pairing")).await.status, StatusCode::OK);
+}
+
+#[test]
+fn lockdown_whitelist_matches_specific_routes_before_wildcards() {
+    use axum::http::Method;
+    use crate::auth::lockdown_may;
+    assert!(lockdown_may(&Method::POST, "/api/v1/books/download"));
+    assert!(lockdown_may(&Method::POST, "/api/v1/books/B1/download"));
+    assert!(!lockdown_may(&Method::POST, "/api/v1/books/B1"));
+    assert!(lockdown_may(&Method::GET, "/api/v1/books/B1/files/Book.m4b"));
+    assert!(!lockdown_may(&Method::DELETE, "/api/v1/devices/abc"));
+    assert!(lockdown_may(&Method::DELETE, "/api/v1/devices/me/wants/B1"));
+    assert!(!lockdown_may(&Method::PATCH, "/api/v1/accounts/x"));
+}

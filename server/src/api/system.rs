@@ -30,6 +30,8 @@ pub struct SystemStatus {
     books: i64,
     downloaded: i64,
     queued: i64,
+    /// `LIBRISYNC_LOCKDOWN`: changes need a signed-in admin; keys and devices are limited.
+    lockdown: bool,
 }
 
 fn is_docker() -> bool {
@@ -60,6 +62,7 @@ pub async fn status(State(app): State<AppState>) -> ApiResult<Json<SystemStatus>
         books,
         downloaded,
         queued,
+        lockdown: app.cfg.lockdown,
     }))
 }
 

@@ -96,6 +96,7 @@ they run **one at a time** whatever the concurrency setting says.
 | `LIBRISYNC_URL_BASE` | — | serve everything under a sub-path, e.g. `/librisync` (see [Behind nginx](#behind-nginx)) |
 | `LIBRISYNC_TRUSTED_PROXIES` | — | comma-separated IPs/CIDRs of your reverse proxy; only these may set `X-Forwarded-*` |
 | `LIBRISYNC_APPLICATION_URL` | — | the public URL; overrides **Settings → General → External URL** |
+| `LIBRISYNC_LOCKDOWN` | `false` | `true`: only a signed-in admin in the web UI may change anything; the API key and paired phones can browse, download and get books onto the server, nothing else. For a demo / review instance — see below |
 | `LIBRISYNC_LIBRIVOX_SEED` | — | LibriVox books to put on the shelf at start-up: ids or links separated by commas or newlines, or `@/path/to/file` with one per line (`#` starts a comment). See [A separate demo / review instance](#a-separate-demo--review-instance) |
 
 Everything else (folder template, output format, schedules, pacing, the external URL)
@@ -222,6 +223,8 @@ services:
       - TZ=Etc/UTC
       - LIBRISYNC_URL_BASE=/librisync-review
       - LIBRISYNC_LIBRIVOX_SEED=@/config/seed.txt
+      # The API key you hand out can then only pair phones and browse/download:
+      - LIBRISYNC_LOCKDOWN=true
       # Behind your reverse proxy, as for the main instance:
       # - LIBRISYNC_TRUSTED_PROXIES=172.16.0.0/12
     volumes:
@@ -245,7 +248,11 @@ Then:
 
 1. Open `http://<host>:8384/librisync-review/` (or the address behind your proxy), read the
    setup code from `docker logs librisync-review` and create the admin user.
-2. Copy the **API key** from **Settings → General**.
+2. Copy the **API key** from **Settings → General**. With `LIBRISYNC_LOCKDOWN=true` that
+   key can pair phones, browse the library, download books and get books onto the server —
+   but not sign in stores, change settings, add notifications, read the logs or touch the
+   LibriVox shelf. Those stay with you, signed in to the web UI. Without lockdown the API
+   key is a full admin key: don't give it out.
 3. Give the reviewer the server address and the API key. In the app they choose
    **Settings → Connect to LibriSync Server → Use the API key**; the phone pairs and gets
    its own device token (the app doesn't keep the key).

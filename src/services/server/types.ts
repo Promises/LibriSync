@@ -85,6 +85,8 @@ export interface SystemStatus {
   books: number;
   downloaded: number;
   queued: number;
+  /** LIBRISYNC_LOCKDOWN: changes need the web UI admin; this key/device is limited. */
+  lockdown?: boolean;
 }
 
 export type HealthLevel = 'ok' | 'notice' | 'warning' | 'error';

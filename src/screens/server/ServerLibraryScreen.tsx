@@ -47,7 +47,7 @@ import {
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
-import { providerEntry } from '../../services/providers/registry';
+import { sourceDisplay } from '../../services/providers/registry';
 import { useServer } from '../../services/server/ServerContext';
 import {
   cancelWant,
@@ -442,12 +442,12 @@ export default function ServerLibraryScreen() {
     { value: ALL, label: 'All stores' },
     ...[...new Set(accounts.map((a) => a.provider))].map((id) => ({
       value: id,
-      label: providerEntry(id).name,
+      label: sourceDisplay(id).name,
     })),
   ];
   const accountOptions: Option<string>[] = [
     { value: ALL, label: 'All accounts' },
-    ...accounts.map((a) => ({ value: a.id, label: a.name, description: providerEntry(a.provider).name })),
+    ...accounts.map((a) => ({ value: a.id, label: a.name, description: sourceDisplay(a.provider).name })),
   ];
   const statusOptions: Option<Filters['status']>[] = [
     { value: ALL, label: 'Any server state' },
@@ -463,7 +463,7 @@ export default function ServerLibraryScreen() {
     { key: 'sort', label: SORTS[filters.sort].label, active: filters.sort !== 'added' },
     {
       key: 'provider',
-      label: filters.provider === ALL ? 'Store' : providerEntry(filters.provider).name,
+      label: filters.provider === ALL ? 'Store' : sourceDisplay(filters.provider).name,
       active: filters.provider !== ALL,
     },
     {

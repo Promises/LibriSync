@@ -75,9 +75,10 @@ export type SetupRequest = Credentials & { setupCode: string };
 
 // ---- Providers ---------------------------------------------------------------------
 
-export type ProviderId = 'audible' | 'librofm' | 'chirp';
+export type ProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
 
-export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials';
+/** `none`: no sign-in (LibriVox: `POST /login/librivox` adds the shelf). */
+export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials' | 'none';
 
 export type OutputFormat = 'm4b' | 'mp3';
 
@@ -183,6 +184,45 @@ export type WantedBy = { deviceId: string; name: string };
 export type BookDetail = BookView & {
   description: string;
   history: HistoryItem[];
+};
+
+// ---- LibriVox shelf ----------------------------------------------------------------
+
+/** A LibriVox catalogue entry (`GET /librivox/search`). */
+export type LibrivoxBook = {
+  /** The LibriVox id ("817"). */
+  id: string;
+  /** Its library book id, `librivox_<id>`. */
+  bookId: string;
+  title: string;
+  authors: string[];
+  readers: string[];
+  description: string;
+  language: string;
+  lengthMinutes: number;
+  sections: number;
+  coverUrl: string | null;
+  librivoxUrl: string | null;
+  inLibrary: boolean;
+};
+
+export type LibrivoxRefResult = {
+  ref: string;
+  status: 'added' | 'alreadyInLibrary' | 'failed';
+  bookId: string | null;
+  title: string | null;
+  message: string | null;
+  /** Queued for download by this request. */
+  queued: boolean;
+};
+
+/** `POST /librivox/books`. */
+export type LibrivoxAddResult = {
+  added: BookView[];
+  alreadyInLibrary: string[];
+  failed: { ref: string; message: string }[];
+  /** One per reference, in the order sent. */
+  results: LibrivoxRefResult[];
 };
 
 export type BookSort = 'title' | 'author' | 'added' | 'purchased' | 'released';

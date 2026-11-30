@@ -314,7 +314,7 @@ export class ServerClient {
 
   /** Email + password stores (Libro.fm, Chirp). */
   credentialsLogin(
-    provider: Exclude<ServerProviderId, 'audible'>,
+    provider: Extract<ServerProviderId, 'librofm' | 'chirp'>,
     email: string,
     password: string,
   ): Promise<AccountView> {

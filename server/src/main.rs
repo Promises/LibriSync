@@ -1,6 +1,7 @@
 //! LibriSync Server: a self-hosted daemon that syncs purchased audiobook libraries
-//! (Audible, Libro.fm, Chirp), downloads new purchases, back-fills the rest at a pace
-//! Audible tolerates, and hands books to Audiobookshelf. See DESIGN.md and API.md.
+//! (Audible, Libro.fm, Chirp) plus a shelf of public-domain LibriVox books, downloads
+//! new purchases, back-fills the rest at a pace Audible tolerates, and hands books to
+//! Audiobookshelf. See DESIGN.md and API.md.
 
 mod accounts;
 mod api;
@@ -18,6 +19,7 @@ mod executor;
 mod files;
 mod health;
 mod history;
+mod librivox;
 mod logging;
 mod login;
 mod net;
@@ -123,6 +125,7 @@ async fn serve() -> Result<()> {
     let app = App::build(Deps {
         cfg: cfg.clone(),
         executor,
+        catalog: Arc::new(librivox::LiveCatalog),
         logs: logging.buffer.clone(),
         set_log_level: logging.set_level.clone(),
     })
@@ -138,6 +141,10 @@ async fn serve() -> Result<()> {
     }
 
     start_background(&app).await;
+    if let Some(spec) = cfg.librivox_seed.clone() {
+        let app = app.clone();
+        tokio::spawn(async move { librivox::seed(&app, &spec).await });
+    }
 
     if !cfg.url_base.is_empty() {
         tracing::info!("Serving under the URL base {}/", cfg.url_base);

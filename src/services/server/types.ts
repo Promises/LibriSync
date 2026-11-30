@@ -6,8 +6,8 @@
  * RFC 3339 UTC strings, ids are strings.
  */
 
-/** The stores a server can hold accounts for. LibriVox stays phone-side. */
-export type ServerProviderId = 'audible' | 'librofm' | 'chirp';
+/** The stores a server can hold accounts for (`librivox` is the server's shelf of free books). */
+export type ServerProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
 
 /** `{ total, page, pageSize, items }` — every paged list endpoint. `page` is 1-based. */
 export interface Page<T> {
@@ -103,7 +103,8 @@ export interface HealthItem {
 // Providers and accounts
 // ---------------------------------------------------------------------------
 
-export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials';
+/** `none`: no sign-in (LibriVox). */
+export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials' | 'none';
 
 export interface ProviderInfo {
   id: ServerProviderId;
@@ -193,7 +194,7 @@ export type BookStatus =
   | 'skipped';
 
 export interface BookView {
-  /** `Books.audible_product_id` (asin / `chirp_<id>` / isbn) — the phone's product id too. */
+  /** `Books.audible_product_id` (asin / `chirp_<id>` / `librivox_<id>` / isbn) — the phone's product id too. */
   id: string;
   provider: ServerProviderId;
   /** Owning (server) account ids. */

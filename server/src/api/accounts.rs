@@ -59,7 +59,19 @@ pub async fn providers() -> Json<Vec<ProviderInfo>> {
             locales: Vec::new(),
             formats: vec!["m4b", "mp3"],
         },
+        ProviderInfo {
+            id: "librivox",
+            name: "LibriVox",
+            login_methods: vec!["none"],
+            locales: Vec::new(),
+            formats: vec!["m4b", "mp3"],
+        },
     ])
+}
+
+/// `POST /login/librivox`: add the LibriVox shelf. No sign-in; idempotent.
+pub async fn librivox(State(app): State<AppState>) -> ApiResult<Json<AccountView>> {
+    Ok(Json(crate::librivox::ensure_account(&app).await?))
 }
 
 pub async fn list(State(app): State<AppState>) -> ApiResult<Json<Vec<AccountView>>> {

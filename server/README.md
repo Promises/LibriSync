@@ -1,7 +1,8 @@
 # LibriSync Server
 
 A self-hosted, Sonarr/Radarr-style service that keeps a local, DRM-free copy of every
-audiobook you have bought on **Audible**, **Libro.fm** and **Chirp**.
+audiobook you have bought on **Audible**, **Libro.fm** and **Chirp**, plus any
+public-domain **LibriVox** books you put on its shelf.
 
 - Syncs each account's library daily and downloads new purchases automatically.
 - Back-fills the books you already own **slowly**, so it doesn't trip Audible's licence throttle.
@@ -59,6 +60,7 @@ Audiobookshelf's library at the same folder you mount as `/audiobooks`.
 | Audible (Amazon account) | **Sign in with a code.** The server shows a 5-letter code; enter it at `amazon.<tld>/code` on any device. Password, 2-step verification and CAPTCHAs all happen on Amazon's own page, so the server never sees your password. It registers its own device, separate from your phone. |
 | Audible (older Audible-only account) | **Sign in through the browser.** Open the link, sign in, then paste the final "page not found" URL back. |
 | Libro.fm, Chirp | Email and password. Chirp accounts that use Google or Apple sign-in have no password and can't be added. |
+| LibriVox | Nothing to sign in to: LibriVox books are public domain and free. **Add account → LibriVox** adds a LibriVox shelf and opens **Library → Add LibriVox books**, where you search the catalogue or paste a list of ids or links (`817`, `https://librivox.org/the-time-machine-by-hg-wells/`, `https://archive.org/details/…`). Books on the shelf download in the background, or right away if you tick "Download right away". |
 
 ## How downloads are paced
 
@@ -76,7 +78,8 @@ defaults are deliberately conservative and every number can be changed under
   window
 
 Libro.fm and Chirp have no such limit; their downloads are limited only by the download
-concurrency setting.
+concurrency setting. LibriVox downloads come from archive.org, a volunteer-run service, so
+they run **one at a time** whatever the concurrency setting says.
 
 ## Configuration
 
@@ -93,6 +96,7 @@ concurrency setting.
 | `LIBRISYNC_URL_BASE` | — | serve everything under a sub-path, e.g. `/librisync` (see [Behind nginx](#behind-nginx)) |
 | `LIBRISYNC_TRUSTED_PROXIES` | — | comma-separated IPs/CIDRs of your reverse proxy; only these may set `X-Forwarded-*` |
 | `LIBRISYNC_APPLICATION_URL` | — | the public URL; overrides **Settings → General → External URL** |
+| `LIBRISYNC_LIBRIVOX_SEED` | — | LibriVox books to put on the shelf at start-up: ids or links separated by commas or newlines, or `@/path/to/file` with one per line (`#` starts a comment). See [A separate demo / review instance](#a-separate-demo--review-instance) |
 
 Everything else (folder template, output format, schedules, pacing, the external URL)
 lives in the UI.
@@ -196,6 +200,62 @@ the jail daily (`fail2ban-client reload librisync`, e.g. from cron), or ship the
 container's stdout to journald and use `backend = systemd` instead. The address in the log
 is the real client only when `LIBRISYNC_TRUSTED_PROXIES` is set.
 
+## A separate demo / review instance
+
+A second instance with only public-domain LibriVox books is handy for showing LibriSync to
+someone (a Google Play reviewer, for instance) without handing over your own library or
+any store credentials. Run it as its own service with **its own config and library
+volumes** (never share `/config` between instances: it holds the databases and your store
+credentials), its own port and its own URL base:
+
+```yaml
+services:
+  librisync:
+    # … your normal instance, unchanged …
+
+  librisync-review:
+    image: librisync-server
+    container_name: librisync-review
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - LIBRISYNC_URL_BASE=/librisync-review
+      - LIBRISYNC_LIBRIVOX_SEED=@/config/seed.txt
+      # Behind your reverse proxy, as for the main instance:
+      # - LIBRISYNC_TRUSTED_PROXIES=172.16.0.0/12
+    volumes:
+      - ./review/config:/config
+      - ./review/audiobooks:/audiobooks
+    ports:
+      - "8384:8383"
+    restart: unless-stopped
+```
+
+Put the book list in `./review/config/seed.txt`;
+[`docs/librivox-seed-example.txt`](docs/librivox-seed-example.txt) has twelve well-known
+titles, short ones first. On every start the server creates the LibriVox shelf if it is
+missing and adds any seed book that isn't on it yet (books already there aren't fetched
+again; a book that can't be found is logged and skipped, it never stops the server). With
+back-fill on (the default) the books then download one at a time, so the instance shows
+finished books within minutes. Removing a seed book from the shelf lasts only until the
+next restart, unless you also take it out of `seed.txt`.
+
+Then:
+
+1. Open `http://<host>:8384/librisync-review/` (or the address behind your proxy), read the
+   setup code from `docker logs librisync-review` and create the admin user.
+2. Copy the **API key** from **Settings → General**.
+3. Give the reviewer the server address and the API key. In the app they choose
+   **Settings → Connect to LibriSync Server → Use the API key**; the phone pairs and gets
+   its own device token (the app doesn't keep the key).
+4. After the review, **regenerate the API key** (Settings → General) and remove the
+   reviewer's phone under **Settings → Devices**: a paired phone has its own token, which
+   a new API key doesn't revoke.
+
+The store integrations are all still there: Accounts → Add account lists Audible, Libro.fm
+and Chirp next to LibriVox. The demo simply has none signed in.
+
 ## API
 
 Send the API key (shown under **Settings → General**) as `X-Api-Key` or `?apikey=`.
@@ -218,4 +278,4 @@ cd server && cargo run                     # needs ffmpeg ≥ 4.4 with libmp3lam
 
 ## Not supported (yet)
 
-LibriVox; Audible's Widevine/xHE-AAC and Dolby Atmos editions; multiple users; Postgres.
+Audible's Widevine/xHE-AAC and Dolby Atmos editions; multiple users; Postgres.

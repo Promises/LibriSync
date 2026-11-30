@@ -3,7 +3,8 @@
 A self-hosted, *arr-style daemon that keeps a local copy of every audiobook a user has
 bought on Audible, Libro.fm and Chirp. It syncs each account's library on a schedule,
 downloads new purchases promptly, back-fills the existing library slowly enough not to
-trip Audible's licence throttle, and hands finished books to Audiobookshelf.
+trip Audible's licence throttle, and hands finished books to Audiobookshelf. It also keeps
+a shelf of public-domain LibriVox books the user picks (see "LibriVox").
 
 It is a **separate product built on the same Rust core** as the LibriSync app, not a fork:
 `server/` is its own crate that depends on `native/rust-core` by path, so every Audible
@@ -46,7 +47,8 @@ Env: `LIBRISYNC_CONFIG_DIR` (default `/config`), `LIBRISYNC_LIBRARY_DIR` (defaul
 `LIBRISYNC_LOG` (default `info`), `FFMPEG_PATH` / `FFPROBE_PATH` (default from `PATH`),
 `LIBRISYNC_URL_BASE` (default empty: served at the root), `LIBRISYNC_TRUSTED_PROXIES`
 (default empty: trust nobody's `X-Forwarded-*`), `LIBRISYNC_APPLICATION_URL` (overrides the
-External URL setting),
+External URL setting), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
+start-up),
 `PUID`/`PGID`/`UMASK`/`TZ` (entrypoint only).
 
 The core DB keeps the core's own schema untouched. Server state lives in `server.db` with
@@ -66,6 +68,8 @@ its own migrations, so the server can never break the app's schema or vice versa
   sign-in URL, the user signs in and pastes the final `/ap/maplanding?...` URL back. The
   PKCE verifier and serial live in memory for the 15-minute session.
 - **Libro.fm / Chirp:** email + password through `Provider::login`.
+- **LibriVox:** no sign-in. `POST /login/librivox` creates the `librivox` account (the
+  shelf); see "LibriVox".
 - **No import from the app.** The app has no account export, and sharing one device
   registration between the phone and the server would make two clients present as one
   device. The server registers its own device through the code sign-in instead.
@@ -110,6 +114,10 @@ Two books whose folder template renders the same folder never share it: when the
 is already recorded for another book (`downloads`) or in use by another book's queue
 item, ` [<book id>]` is appended to the last component, and the chosen folder is recorded
 on the queue row.
+
+At most one LibriVox item is planning or running at a time, whatever
+`downloads.concurrency` says: its files come from archive.org, a volunteer-run service.
+The others wait with a `waitingReason` saying so; other stores keep using the free slots.
 
 ### Audible licence pacing (the point of the whole thing)
 
@@ -165,6 +173,30 @@ added), they are left out of `/wanted` and its estimate, and automatically queue
 that haven't started are removed from the queue (when the switch is turned off, and on
 every back-fill pass). A manual download is still allowed; if Audible refuses it, the
 normal title backoff applies.
+
+## LibriVox
+
+LibriVox books are public domain and free: no sign-in, no purchase library. rust-core's
+`providers::librivox` holds the catalogue client (LibriVox's JSON feed API; links resolved
+through the book page's feed link or archive.org's item metadata) and the plan: one plain
+MP3 part per section with `join_parts`, a chapter per section. The pipeline joins them
+into one AAC M4B (chapter times taken from the files, titles from the sections) or, for
+MP3 output, cuts the joined MP3 back into one file per section without re-encoding.
+
+On the server the `librivox` account is a **shelf**. It is created by `POST
+/login/librivox` (or implicitly by adding a book), with its baseline set at once, since
+there is nothing to sync; a sync of it changes nothing and records no history. Books are
+put on it by `POST /librivox/books` (ids or links; the web UI's search and paste list) or
+by `LIBRISYNC_LIBRIVOX_SEED` at start-up, and are then ordinary library books: wanted by
+back-fill (three queued at a time, as for other DRM-free stores, run one at a time),
+downloadable by hand, skippable. Removing one from the shelf unlinks it
+(`BookAccounts.is_deleted`), drops its queue item and download record, and leaves its files
+alone. The catalogue sits behind a `Catalog` trait so the shelf is tested against
+fixtures, without the network.
+
+Seeding is idempotent and cheap to repeat: a bare id already on the shelf is skipped
+before any request; links are resolved (one request) and then checked. Failures are
+logged per entry and never stop the server.
 
 ## Output layout
 
@@ -254,5 +286,5 @@ secret entered again, so a stored secret can never be redirected to another serv
 
 ## Non-goals (for now)
 
-LibriVox (not behind the Rust provider abstraction yet), Widevine/xHE-AAC, multi-user,
+Widevine/xHE-AAC, multi-user,
 uploading to Audiobookshelf over its API, Postgres.

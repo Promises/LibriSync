@@ -114,10 +114,11 @@ trusted proxy).
 `GET /api/v1/providers` → `ProviderInfo[]`
 
 ```ts
-type ProviderId = 'audible' | 'librofm' | 'chirp';
+type ProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
 type ProviderInfo = {
   id: ProviderId; name: string;
-  loginMethods: ('deviceCode' | 'externalBrowser' | 'credentials')[];
+  // 'none': no sign-in (LibriVox; add it with POST /login/librivox)
+  loginMethods: ('deviceCode' | 'externalBrowser' | 'credentials' | 'none')[];
   locales: { code: string; name: string }[];   // Audible only; empty otherwise
   formats: ('m4b' | 'mp3')[];
 };
@@ -168,6 +169,7 @@ All login sessions live in memory for 15 minutes.
 | POST | `/api/v1/login/audible/external` | `{locale}` → `{ sessionId, url }` |
 | POST | `/api/v1/login/audible/external/{sessionId}` | `{ responseUrl }` → `AccountView` |
 | POST | `/api/v1/login/credentials` | `{provider: 'librofm'\|'chirp', email, password}` → `AccountView` |
+| POST | `/api/v1/login/librivox` | no body → `AccountView` of the LibriVox shelf (id `librivox`, name "LibriVox"); creates it if missing, idempotent |
 
 ```ts
 type DeviceCodeSession = {
@@ -181,7 +183,9 @@ type DeviceCodeSession = {
 };
 ```
 
-A new account triggers an immediate first sync (its baseline).
+A new account triggers an immediate first sync (its baseline). The LibriVox shelf is the
+exception: it has no purchase library, so it starts with its baseline set and never syncs
+anything (a sync of it succeeds with no changes and records no history).
 
 **Re-authentication.** Signing in again to an account that already exists (same
 `account_id`) replaces its credentials in place and keeps its settings, history and
@@ -195,7 +199,7 @@ type BookStatus = 'downloaded' | 'queued' | 'downloading' | 'wanted' | 'excluded
 // 'excluded': an Audible Plus catalogue title that would otherwise be 'wanted', while
 // audible.includePlusCatalog is off. Never picked by back-fill or new-purchase downloads.
 type BookView = {
-  id: string;                 // Books.audible_product_id (asin / chirp_<id> / isbn)
+  id: string;                 // Books.audible_product_id (asin / chirp_<id> / librivox_<id> / isbn)
   provider: ProviderId;
   accounts: string[];         // owning account ids
   title: string; subtitle: string | null;
@@ -238,6 +242,58 @@ the Audible back-fill. While `audible.includePlusCatalog` is off, Audible Plus t
 
 A manual download (`POST /books/{id}/download`, `/books/download`) of an `excluded` Plus
 title is allowed; automatic downloads never queue one.
+
+## LibriVox shelf
+
+LibriVox books are public domain and free, so there is no sign-in and no purchase library.
+The `librivox` account is a shelf: books are put on it here (or seeded at start-up with
+`LIBRISYNC_LIBRIVOX_SEED`, see the README) and are then ordinary library books
+(`provider: 'librivox'`, id `librivox_<LibriVox id>`). Books on the shelf are `wanted`: they
+download in the background while the account's `backfill` switch and the global back-fill
+are on, unless skipped (`POST /books/{id}/skip`). At most **one** LibriVox download runs at
+a time, whatever `downloads.concurrency` says (archive.org is volunteer-run); the others wait
+with `waitingReason` "Waiting for the LibriVox download in progress (one at a time)". There
+is no licence pacing; the ordinary retry policy applies.
+
+```ts
+type LibrivoxBookView = {
+  id: string;               // the LibriVox id, "817"
+  bookId: string;           // its library id, "librivox_817"
+  title: string; authors: string[];
+  readers: string[];        // every reader of any section
+  description: string;      // plain text
+  language: string;         // "English"
+  lengthMinutes: number;
+  sections: number;         // audio files (chapters); 0 = not recorded yet, can't be added
+  coverUrl: string | null;  // archive.org item image
+  librivoxUrl: string | null;
+  inLibrary: boolean;       // already on the shelf
+};
+type LibrivoxRefResult = {
+  ref: string;                                        // as sent
+  status: 'added' | 'alreadyInLibrary' | 'failed';
+  bookId: string | null; title: string | null;
+  message: string | null;                             // why it failed
+  queued: boolean;                                    // queued by this request (download: true)
+};
+```
+
+| Method | Path | Body → Response |
+|---|---|---|
+| GET | `/api/v1/librivox/search?q=&limit=` | → `LibrivoxBookView[]`. `q` (required, ≤ 200 chars) matches the start of a title (a leading "The"/"A"/"An" is ignored, as LibriVox drops it), then an author's last name (the query's last word). `limit` 1–50, default 20. `502 provider_error` if LibriVox can't be reached. |
+| POST | `/api/v1/librivox/books` | `{ refs: string[], download?: boolean }` → `{ added: BookView[], alreadyInLibrary: string[], failed: { ref, message }[], results: LibrivoxRefResult[] }`. Creates the shelf account if missing. At most 200 refs; each is handled on its own (one bad line fails alone). `download: true` queues each added or already-shelved book that isn't downloaded yet at `manual` priority. |
+| POST | `/api/v1/librivox/books/{id}/remove` | `{id}` = `librivox_<id>`. Takes the book off the shelf: unlinks it from the account, cancels or drops its queue item and forgets its download record, so it leaves the library view. **Files on disk are untouched.** Adding it again restores it. → `204`, or `404` if it isn't a LibriVox book on the shelf. |
+
+A **ref** is any of: a LibriVox id (`817`) or library id (`librivox_817`); a feed or API
+link carrying the id (`https://librivox.org/rss/817`, `…/api/feed/audiobooks/?id=817`); a
+book page (`https://librivox.org/the-time-machine-by-hg-wells/`, `http`/`www.`/trailing
+slash optional), resolved by reading the feed link on the page, falling back to a title
+search built from the slug; or an archive.org item
+(`https://archive.org/details/time_machine_0805_librivox`), resolved through the item's
+metadata (`call_number`). A resolved page or item is confirmed against the book's own
+`url_librivox` / `url_iarchive` before it is used. A book LibriVox has no audio files for
+yet fails with a message saying so. `alreadyInLibrary` and `failed[].ref` hold the refs as
+sent; `results` has one entry per ref, in order.
 
 ## Devices (connected mode)
 

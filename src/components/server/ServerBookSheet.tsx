@@ -12,7 +12,7 @@ import StatusChip from './StatusChip';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
-import { providerEntry } from '../../services/providers/registry';
+import { sourceDisplay } from '../../services/providers/registry';
 import { useServer } from '../../services/server/ServerContext';
 import type { PhoneState } from '../../services/server/phoneState';
 import type { AccountView, BookView } from '../../services/server/types';
@@ -86,7 +86,7 @@ export default function ServerBookSheet({
     ['Length', formatLength(book.lengthMinutes) || null],
     ['Series', series],
     ['Narrated by', book.narrators.length ? book.narrators.join(', ') : null],
-    ['Store', providerEntry(book.provider).name + (book.plusCatalog ? ' · Plus catalogue' : '')],
+    ['Store', sourceDisplay(book.provider).name + (book.plusCatalog ? ' · Plus catalogue' : '')],
     ['Account', owners.length ? owners.join(', ') : null],
     ['Also wanted by', otherDevices.length ? otherDevices.join(', ') : null],
     ['Released', formatDate(book.releaseDate) || null],

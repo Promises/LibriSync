@@ -39,6 +39,8 @@ pub struct App {
     pub tasks: Tasks,
     pub notifier: Notifier,
     pub executor: SharedExecutor,
+    /// LibriVox catalogue (search, fetch, resolve links).
+    pub catalog: crate::librivox::SharedCatalog,
     pub shutdown: CancellationToken,
     /// Failed sign-ins, API keys, device tokens, pairing and setup codes.
     pub auth_limiter: crate::authlimit::AuthLimiter,
@@ -55,6 +57,7 @@ pub struct App {
 pub struct Deps {
     pub cfg: Config,
     pub executor: SharedExecutor,
+    pub catalog: crate::librivox::SharedCatalog,
     pub logs: LogBuffer,
     pub set_log_level: LevelSetter,
 }
@@ -94,6 +97,7 @@ impl App {
             queue: Runtime::default(),
             tasks: Tasks::new(),
             executor: deps.executor,
+            catalog: deps.catalog,
             shutdown: CancellationToken::new(),
             auth_limiter: Default::default(),
             forward_warning: Default::default(),

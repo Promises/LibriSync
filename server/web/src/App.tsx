@@ -15,6 +15,7 @@ import { ActivityPage } from './pages/activity/ActivityPage';
 import { AuthPage } from './pages/auth/AuthPage';
 import { ConnectPage } from './pages/connect/ConnectPage';
 import { LibraryPage } from './pages/library/LibraryPage';
+import { LibrivoxPage } from './pages/librivox/LibrivoxPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { SettingsPage } from './pages/settings/SettingsPage';
 import { SystemPage } from './pages/system/SystemPage';
@@ -95,6 +96,7 @@ function AuthGate() {
       <Route element={<Layout username={auth.data.username} />}>
         <Route index element={<Navigate to="/library" replace />} />
         <Route path="library" element={<LibraryPage />} />
+        <Route path="library/librivox" element={<LibrivoxPage />} />
         <Route path="activity" element={<Navigate to="/activity/queue" replace />} />
         <Route path="activity/:tab" element={<ActivityPage />} />
         <Route path="wanted" element={<WantedPage />} />

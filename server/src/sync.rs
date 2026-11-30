@@ -310,6 +310,9 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
         .await?;
     let ok = outcome.ok();
     let message = outcome.message();
+    // A shelf (LibriVox) has no purchase library: books are added to it by hand, never
+    // found by a sync, so a sync never treats any of them as a new purchase.
+    let shelf = provider == rust_core::providers::ProviderId::Librivox.as_str();
 
     sqlx::query(
         "UPDATE account_state SET last_sync = ?, next_sync = ?, last_sync_ok = ?, last_sync_added = ?,
@@ -390,7 +393,7 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
                 .execute(&app.db)
                 .await?;
         }
-    } else {
+    } else if !shelf {
         enqueue_new_books(app, id, started_core).await?;
     }
 
@@ -407,7 +410,10 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
         "baseline": establishes_baseline,
     });
     let event = if ok { "syncCompleted" } else { "syncFailed" };
-    history::record(app, NewEvent::new(event, summary).account(id).data(data)).await;
+    // The LibriVox shelf has nothing to sync; a daily "Synced 0 items" is noise.
+    if !(shelf && ok) {
+        history::record(app, NewEvent::new(event, summary).account(id).data(data)).await;
+    }
 
     // A first sync makes the whole library eligible for back-fill.
     let app2 = app.clone();

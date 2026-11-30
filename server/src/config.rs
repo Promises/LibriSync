@@ -25,6 +25,9 @@ pub struct Config {
     pub url_base: String,
     /// `LIBRISYNC_TRUSTED_PROXIES`: peers whose `X-Forwarded-*` headers are believed.
     pub trusted_proxies: TrustedProxies,
+    /// `LIBRISYNC_LIBRIVOX_SEED`: LibriVox books to put on the shelf at start-up (ids or
+    /// links, comma or newline separated, or `@/path/to/file`). See `librivox::parse_seed`.
+    pub librivox_seed: Option<String>,
 }
 
 impl Config {
@@ -54,6 +57,7 @@ impl Config {
             },
             url_base: net::normalize_url_base(&var("LIBRISYNC_URL_BASE").unwrap_or_default())?,
             trusted_proxies: TrustedProxies::parse(&var("LIBRISYNC_TRUSTED_PROXIES").unwrap_or_default())?,
+            librivox_seed: var("LIBRISYNC_LIBRIVOX_SEED"),
         })
     }
 

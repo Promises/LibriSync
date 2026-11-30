@@ -250,6 +250,15 @@ export function providerEntry(id: ProviderId): ProviderEntry {
 }
 
 /**
+ * Name, icon and tint for any book source, LibriVox included. A LibriSync Server has a
+ * LibriVox shelf account and LibriVox books, which {@link providerEntry} would show as
+ * Audible (LibriVox has no account entry on the phone).
+ */
+export function sourceDisplay(id: ProviderId): Pick<ProviderEntry, 'name' | 'Icon' | 'tint'> {
+  return id === LIBRIVOX_BROWSE.id ? LIBRIVOX_BROWSE : providerEntry(id);
+}
+
+/**
  * The line under an account's name in a mixed-provider list: which service it is,
  * then that provider's own detail when it has one ("Audible · United States (US)").
  * The name alone doesn't say — Libro.fm and Chirp accounts are both just an email.

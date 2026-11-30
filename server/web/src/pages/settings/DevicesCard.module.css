@@ -73,6 +73,11 @@
   min-width: 0;
 }
 
+.source {
+  font-size: var(--text-xs);
+  color: var(--color-text-subtle);
+}
+
 .url {
   overflow-wrap: anywhere;
   font-family: var(--font-mono);

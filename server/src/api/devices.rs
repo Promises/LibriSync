@@ -1,10 +1,7 @@
 //! Devices and pairing, and a device's wants (CONNECTED_MODE.md).
 
-use std::net::{IpAddr, SocketAddr};
-
-use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
-use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
@@ -13,22 +10,13 @@ use serde_json::json;
 use super::books::{enqueue_error, view_or_404};
 use super::no_content;
 use crate::auth::{self, Principal};
+use crate::authlimit::Kind;
 use crate::books::{self, BookQuery};
 use crate::devices::{self, DeviceView};
 use crate::error::{ApiError, ApiResult, JsonBody};
+use crate::net::Client;
 use crate::queue::{self, Priority};
 use crate::state::AppState;
-
-/// The client's socket address, when the server was started with connect info.
-pub struct ClientIp(pub Option<IpAddr>);
-
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())))
-    }
-}
 
 fn device_of(p: &Principal) -> ApiResult<&DeviceView> {
     p.device.as_ref().ok_or_else(|| ApiError::forbidden("Only a paired device can do this"))
@@ -47,8 +35,8 @@ fn require_admin(p: &Principal) -> ApiResult<()> {
 pub struct PairingCode {
     code: String,
     expires_at: String,
-    /// `LIBRISYNC_APPLICATION_URL` when set: the address to put in the QR code instead
-    /// of the one the browser is on.
+    /// The external URL (`LIBRISYNC_APPLICATION_URL` or Settings → General) when set:
+    /// the address to put in the QR code instead of the one the browser is on.
     url: Option<String>,
 }
 
@@ -59,8 +47,7 @@ pub async fn create_pairing(
     require_admin(&principal)?;
     let (code, expires_at) = devices::create_pairing_code(&app.db).await?;
     tracing::info!("Pairing code issued (valid until {expires_at})");
-    let url = Some(app.cfg.application_url.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
-    Ok(Json(PairingCode { code, expires_at, url }))
+    Ok(Json(PairingCode { code, expires_at, url: app.external_url() }))
 }
 
 #[derive(Deserialize)]
@@ -95,34 +82,34 @@ fn clean(value: Option<&str>, field: &str, max: usize, required: bool) -> ApiRes
 }
 
 /// `POST /devices/pair` (anonymous): a pairing code, or the API key (`X-Api-Key` /
-/// `?apikey=`, never the session cookie), buys a device token. Every attempt counts
-/// against the rate limit before its credential is looked at.
+/// `?apikey=`, never the session cookie), buys a device token. Wrong codes and keys
+/// count against the client's address ([`crate::authlimit`]); a limited address is
+/// refused before its credential is looked at.
 pub async fn pair(
     State(app): State<AppState>,
-    ClientIp(ip): ClientIp,
+    client: Client,
     headers: HeaderMap,
     uri: Uri,
     JsonBody(body): JsonBody<PairBody>,
 ) -> ApiResult<Response> {
-    if let Err(wait) = app.pair_limiter.check(ip) {
-        let secs = wait.as_secs().max(1).to_string();
-        let err = ApiError::rate_limited("Too many pairing attempts; try again in a minute");
-        return Ok(([(header::RETRY_AFTER, secs)], err).into_response());
-    }
+    let api_key = auth::api_key_from(&headers, &uri);
+    let kind = if api_key.is_some() { Kind::ApiKey } else { Kind::PairingCode };
+    app.auth_limiter.check(kind, client.ip).map_err(|l| ApiError::rate_limited(&l))?;
     let name = clean(body.name.as_deref(), "name", devices::NAME_MAX, true)?.unwrap_or_default();
     let platform = clean(body.platform.as_deref(), "platform", devices::PLATFORM_MAX, false)?
         .unwrap_or_else(|| "unknown".into());
 
-    let how = if let Some(key) = auth::api_key_from(&headers, &uri) {
-        if !auth::is_api_key(&app, &key) {
-            tracing::warn!("Pairing refused: wrong API key (from {})", ip.map_or("?".into(), |i| i.to_string()));
+    let how = if let Some(key) = api_key {
+        if !auth::check_api_key(&app, &key, &client).map_err(|l| ApiError::rate_limited(&l))? {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid API key"));
         }
         "the API key"
     } else {
         let code = clean(body.code.as_deref(), "code", 64, true)?.unwrap_or_default();
         if !devices::consume_code(&app.db, &code).await? {
-            tracing::warn!("Pairing refused: unknown or expired code (from {})", ip.map_or("?".into(), |i| i.to_string()));
+            // fail2ban matches this line (README).
+            tracing::warn!("Invalid pairing code from {}", client.ip_str());
+            app.auth_limiter.fail(Kind::PairingCode, client.ip);
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid or expired pairing code"));
         }
         "a pairing code"

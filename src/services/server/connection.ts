@@ -87,7 +87,8 @@ export function defaultDeviceName(): string {
 }
 
 /**
- * Parse a pairing link (the server's QR code): `librisync://pair?url=<origin>&code=<code>`.
+ * Parse a pairing link (the server's QR code): `librisync://pair?url=<server url>&code=<code>`.
+ * The URL may carry a path (a server behind a reverse proxy at `https://host/librisync`).
  * Returns null for anything else, or when the URL inside isn't usable.
  */
 export function parsePairingLink(link: string): PairingLink | null {

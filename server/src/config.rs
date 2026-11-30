@@ -3,7 +3,9 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+
+use crate::net::{self, TrustedProxies};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -15,8 +17,14 @@ pub struct Config {
     pub log_override: Option<String>,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    /// Public URL of this instance for notification payloads (`applicationUrl`).
-    pub application_url: String,
+    /// `LIBRISYNC_APPLICATION_URL`, normalised: the public URL of this instance. When set
+    /// it overrides the `general.externalUrl` setting (see [`crate::state::App::external_url`]).
+    pub application_url: Option<String>,
+    /// `LIBRISYNC_URL_BASE`, normalised: `""` (root) or `/librisync`. Every route is
+    /// served under it.
+    pub url_base: String,
+    /// `LIBRISYNC_TRUSTED_PROXIES`: peers whose `X-Forwarded-*` headers are believed.
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl Config {
@@ -40,7 +48,12 @@ impl Config {
             log_override: var("LIBRISYNC_LOG"),
             ffmpeg: PathBuf::from(var("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into())),
             ffprobe: PathBuf::from(var("FFPROBE_PATH").unwrap_or_else(|| "ffprobe".into())),
-            application_url: var("LIBRISYNC_APPLICATION_URL").unwrap_or_default(),
+            application_url: match var("LIBRISYNC_APPLICATION_URL") {
+                Some(u) => net::normalize_external_url(&u).map_err(|e| anyhow!("LIBRISYNC_APPLICATION_URL {e}: {u}"))?,
+                None => None,
+            },
+            url_base: net::normalize_url_base(&var("LIBRISYNC_URL_BASE").unwrap_or_default())?,
+            trusted_proxies: TrustedProxies::parse(&var("LIBRISYNC_TRUSTED_PROXIES").unwrap_or_default())?,
         })
     }
 
@@ -61,7 +74,7 @@ impl Config {
     }
 
     /// The address the healthcheck subcommand should reach: loopback when bound to all
-    /// interfaces, the bind address otherwise.
+    /// interfaces, the bind address otherwise; with the URL base.
     pub fn local_url(&self) -> String {
         let host = if self.bind.is_unspecified() {
             match self.bind {
@@ -74,6 +87,6 @@ impl Config {
                 IpAddr::V6(a) => format!("[{a}]"),
             }
         };
-        format!("http://{host}:{}", self.port)
+        format!("http://{host}:{}{}", self.port, self.url_base)
     }
 }

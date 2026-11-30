@@ -489,7 +489,7 @@ impl Notifier {
                 let mut body = json!({
                     "eventType": msg.event_type,
                     "instanceName": settings.general.instance_name,
-                    "applicationUrl": app.cfg.application_url,
+                    "applicationUrl": app.external_url().unwrap_or_default(),
                     "time": time::now_str(),
                     "message": msg.message,
                 });

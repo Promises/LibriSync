@@ -6,10 +6,7 @@
 //! SHA-256 hashes; looking one up by its hash is the comparison, so no secret is ever
 //! compared byte by byte in Rust.
 
-use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
-use std::sync::Mutex;
-use std::time::{Duration as StdDuration, Instant};
+use std::collections::HashMap;
 
 use chrono::Duration;
 use rand::{Rng, RngCore};
@@ -260,57 +257,6 @@ pub async fn announce_ready(app: &App, book_id: &str) {
     }
 }
 
-/// `POST /devices/pair` attempts allowed per client address and in total, per minute.
-pub const PAIR_PER_IP_PER_MINUTE: usize = 10;
-pub const PAIR_GLOBAL_PER_MINUTE: usize = 30;
-const WINDOW: StdDuration = StdDuration::from_secs(60);
-
-/// Sliding-window limiter for pairing attempts. Every attempt counts, successful or
-/// not: the code (or API key) is the credential, so this bounds how fast it can be
-/// guessed. Behind a reverse proxy every client shares the proxy's address; the
-/// forwarded address isn't used because any client can claim one.
-#[derive(Default)]
-pub struct PairLimiter {
-    inner: Mutex<LimiterState>,
-}
-
-#[derive(Default)]
-struct LimiterState {
-    per_ip: HashMap<Option<IpAddr>, VecDeque<Instant>>,
-    global: VecDeque<Instant>,
-}
-
-impl PairLimiter {
-    /// Count an attempt. `Err(retry after)` when over a limit (the attempt is not counted).
-    pub fn check(&self, ip: Option<IpAddr>) -> Result<(), StdDuration> {
-        self.check_at(ip, Instant::now())
-    }
-
-    fn check_at(&self, ip: Option<IpAddr>, now: Instant) -> Result<(), StdDuration> {
-        let Ok(mut s) = self.inner.lock() else { return Err(WINDOW) };
-        let prune = |q: &mut VecDeque<Instant>| {
-            while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
-                q.pop_front();
-            }
-        };
-        prune(&mut s.global);
-        s.per_ip.retain(|_, q| {
-            prune(q);
-            !q.is_empty()
-        });
-        let retry = |q: &VecDeque<Instant>| q.front().map_or(WINDOW, |t| WINDOW.saturating_sub(now.duration_since(*t)));
-        if s.global.len() >= PAIR_GLOBAL_PER_MINUTE {
-            return Err(retry(&s.global));
-        }
-        if let Some(q) = s.per_ip.get(&ip).filter(|q| q.len() >= PAIR_PER_IP_PER_MINUTE) {
-            return Err(retry(q));
-        }
-        s.global.push_back(now);
-        s.per_ip.entry(ip).or_default().push_back(now);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,27 +271,5 @@ mod tests {
         }
         assert_eq!(normalize_code(" abcd-efgh "), "ABCDEFGH");
         assert_eq!(new_token().len(), 64);
-    }
-
-    #[test]
-    fn the_pair_limiter_caps_each_address_and_the_total() {
-        let l = PairLimiter::default();
-        let t0 = Instant::now();
-        let a = Some(IpAddr::from([10, 0, 0, 1]));
-        for _ in 0..PAIR_PER_IP_PER_MINUTE {
-            assert!(l.check_at(a, t0).is_ok());
-        }
-        let wait = l.check_at(a, t0).unwrap_err();
-        assert!(wait <= WINDOW && wait > StdDuration::from_secs(50));
-        // Another address still gets in, until the global cap.
-        let mut admitted = PAIR_PER_IP_PER_MINUTE;
-        for i in 0..100u8 {
-            if l.check_at(Some(IpAddr::from([10, 0, 1, i])), t0).is_ok() {
-                admitted += 1;
-            }
-        }
-        assert_eq!(admitted, PAIR_GLOBAL_PER_MINUTE);
-        // The window slides.
-        assert!(l.check_at(a, t0 + WINDOW).is_ok());
     }
 }

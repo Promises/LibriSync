@@ -9,6 +9,7 @@ import type {
   BookView,
   BulkDownloadResult,
   Credentials,
+  SetupRequest,
   DeviceCodeSession,
   DeviceView,
   ExternalLoginSession,
@@ -46,7 +47,7 @@ export const systemApi = {
 
 export const authApi = {
   state: () => request<AuthState>('/auth/state'),
-  setup: (body: Credentials) => request<void>('/auth/setup', { method: 'POST', body }),
+  setup: (body: SetupRequest) => request<void>('/auth/setup', { method: 'POST', body }),
   login: (body: Credentials) => request<void>('/auth/login', { method: 'POST', body }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   changePassword: (body: { currentPassword: string; newPassword: string }) =>

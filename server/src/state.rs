@@ -40,8 +40,12 @@ pub struct App {
     pub notifier: Notifier,
     pub executor: SharedExecutor,
     pub shutdown: CancellationToken,
-    /// `POST /devices/pair` attempts.
-    pub pair_limiter: crate::devices::PairLimiter,
+    /// Failed sign-ins, API keys, device tokens, pairing and setup codes.
+    pub auth_limiter: crate::authlimit::AuthLimiter,
+    pub forward_warning: crate::net::ForwardWarning,
+    /// The one-time code `POST /auth/setup` requires while no user exists (in memory
+    /// only, new on every start, printed to the log).
+    setup_code: RwLock<Option<String>>,
     settings: RwLock<Settings>,
     api_key: RwLock<String>,
     tools: RwLock<Option<Result<String, String>>>,
@@ -67,6 +71,7 @@ impl App {
         let db = crate::db::open(&cfg.server_db_path(), &cfg.core_db_path()).await?;
         let mut settings = settings::load(&db).await?;
         let api_key = settings::load_or_create_api_key(&db).await?;
+        let setup_code = (crate::auth::user_count(&db).await? == 0).then(crate::auth::new_setup_code);
         settings.media.library_dir = cfg.library_dir.display().to_string();
         let http = reqwest::Client::builder()
             .user_agent(concat!("LibriSync-Server/", env!("CARGO_PKG_VERSION")))
@@ -90,7 +95,9 @@ impl App {
             tasks: Tasks::new(),
             executor: deps.executor,
             shutdown: CancellationToken::new(),
-            pair_limiter: Default::default(),
+            auth_limiter: Default::default(),
+            forward_warning: Default::default(),
+            setup_code: RwLock::new(setup_code),
             settings: RwLock::new(settings),
             api_key: RwLock::new(api_key),
             tools: RwLock::new(None),
@@ -104,11 +111,40 @@ impl App {
         self.me.upgrade()
     }
 
+    /// The settings as the API shows them: read-only fields filled in from their sources.
     pub fn settings(&self) -> Settings {
-        let mut s = self.settings.read().map(|s| s.clone()).unwrap_or_default();
+        let mut s = self.stored_settings();
         s.general.api_key = self.api_key();
         s.media.library_dir = self.cfg.library_dir.display().to_string();
+        if let Some(url) = &self.cfg.application_url {
+            s.general.external_url = Some(url.clone());
+            s.general.external_url_from_env = true;
+        }
         s
+    }
+
+    /// The settings as stored (`general.externalUrl` is the user's own, even while
+    /// `LIBRISYNC_APPLICATION_URL` overrides it).
+    pub fn stored_settings(&self) -> Settings {
+        self.settings.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// The address phones and links use to reach this server, when known:
+    /// `LIBRISYNC_APPLICATION_URL`, else Settings -> General -> External URL.
+    pub fn external_url(&self) -> Option<String> {
+        self.cfg.application_url.clone().or_else(|| self.stored_settings().general.external_url)
+    }
+
+    /// The first-run setup code, while setup is pending.
+    pub fn setup_code(&self) -> Option<String> {
+        self.setup_code.read().ok().and_then(|c| c.clone())
+    }
+
+    /// Setup is done; the code is spent.
+    pub fn clear_setup_code(&self) {
+        if let Ok(mut c) = self.setup_code.write() {
+            *c = None;
+        }
     }
 
     pub fn set_settings(&self, s: Settings) {

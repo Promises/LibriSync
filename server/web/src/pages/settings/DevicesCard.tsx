@@ -5,12 +5,13 @@ import { RefreshCw, Smartphone, Unplug } from 'lucide-react';
 import { devicesApi } from '../../api/endpoints';
 import { keys, useDevices } from '../../api/queries';
 import type { DeviceView, PairingCode } from '../../api/types';
+import { BASE } from '../../base';
 import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { useConfirm } from '../../components/Confirm';
 import { CopyButton } from '../../components/CopyButton';
-import { EmptyState, ErrorState, SkeletonRows } from '../../components/Feedback';
+import { Banner, EmptyState, ErrorState, SkeletonRows } from '../../components/Feedback';
 import { toast } from '../../components/Toast';
 import { useNow } from '../../hooks/useNow';
 import { formatDate, formatDuration, formatRelative } from '../../lib/format';
@@ -19,6 +20,44 @@ import styles from './DevicesCard.module.css';
 /** The link the LibriSync app opens (deep link or in-app QR scanner). */
 export function pairingLink(serverUrl: string, code: string): string {
   return `librisync://pair?url=${encodeURIComponent(serverUrl)}&code=${encodeURIComponent(code)}`;
+}
+
+/**
+ * Whether a host name is only reachable on a private network: localhost, mDNS and home
+ * names, RFC 1918 / CGNAT (Tailscale) / link-local IPv4, and loopback / ULA / link-local
+ * IPv6. Plain http to such a host doesn't cross the internet.
+ */
+export function isPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || /\.(local|lan|home\.arpa|internal|localhost)$/.test(host) || (!host.includes('.') && !host.includes(':'))) {
+    return true;
+  }
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return host === '::1' || /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
+}
+
+/** Problems with the address a phone will be given, for the pairing panel. */
+export function pairingUrlWarnings(serverUrl: string, browserUrl: string): string[] {
+  const warnings: string[] = [];
+  let url: URL | null = null;
+  try {
+    url = new URL(serverUrl);
+  } catch {
+    return ['This is not a valid address. Check the External URL under Settings → General.'];
+  }
+  if (url.protocol === 'http:' && !isPrivateHost(url.hostname)) {
+    warnings.push(
+      "This is a plain http:// address on the internet, so the phone's access token would travel unencrypted. Put the server behind HTTPS and set that address as the External URL under Settings → General.",
+    );
+  }
+  if (serverUrl.replace(/\/+$/, '') !== browserUrl.replace(/\/+$/, '')) {
+    warnings.push(`This is not the address this browser is using (${browserUrl}). Make sure the phone can reach it.`);
+  }
+  return warnings;
 }
 
 /** "ABCD-EFGH": easier to read out; the server ignores the dash. */
@@ -53,7 +92,9 @@ function PairingPanel({
   onClose: () => void;
 }) {
   const now = useNow();
-  const serverUrl = pairing.url ?? window.location.origin;
+  const browserUrl = `${window.location.origin}${BASE}`;
+  const serverUrl = pairing.url ?? browserUrl;
+  const warnings = pairingUrlWarnings(serverUrl, browserUrl);
   const link = pairingLink(serverUrl, pairing.code);
   const svg = useQrSvg(link);
   const left = Math.max(0, (new Date(pairing.expiresAt).getTime() - now) / 1000);
@@ -80,6 +121,11 @@ function PairingPanel({
               <code className={styles.url}>{serverUrl}</code>
               <CopyButton text={serverUrl} iconOnly label="Copy server address" />
             </dd>
+            <dd className={styles.source}>
+              {pairing.url
+                ? 'The External URL from Settings → General; the QR code carries this address.'
+                : "This browser's address; the QR code carries it. If phones reach the server at another address, set the External URL under Settings → General."}
+            </dd>
           </div>
           <div>
             <dt>Pairing code</dt>
@@ -89,6 +135,9 @@ function PairingPanel({
             </dd>
           </div>
         </dl>
+        {warnings.map((w) => (
+          <Banner key={w} tone="warning" title={w} />
+        ))}
         <p className={expired ? styles.expired : styles.expiry}>
           {expired ? 'This code has expired.' : `Valid for ${formatDuration(left)}, for one phone.`}
         </p>

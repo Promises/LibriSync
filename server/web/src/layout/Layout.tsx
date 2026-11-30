@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, Outlet, useLocation } from 'react-router';
 import { Menu } from 'lucide-react';
 import { useEvents } from '../api/events';
+import { asset } from '../base';
 import { useHealth } from '../api/queries';
 import { Banner } from '../components/Feedback';
 import { Button } from '../components/Button';
@@ -41,7 +42,7 @@ export function Layout({ username }: { username: string | null }) {
           aria-controls="sidebar"
         />
         <Link to="/library" className={styles.mobileBrand}>
-          <img src="/favicon.svg" alt="" width={24} height={24} />
+          <img src={asset('favicon.svg')} alt="" width={24} height={24} />
           LibriSync
         </Link>
       </header>

@@ -16,13 +16,15 @@ pub struct ApiError {
     pub message: String,
     /// The offending field for `invalid_input`, when known.
     pub field: Option<String>,
+    /// `Retry-After` seconds (`429 rate_limited`).
+    pub retry_after: Option<u64>,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), field: None }
+        Self { status, code, message: message.into(), field: None, retry_after: None }
     }
     pub fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "Authentication required")
@@ -33,8 +35,9 @@ impl ApiError {
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
-    pub fn rate_limited(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+    /// `429 rate_limited` with `Retry-After`, for a refusal by the auth limiter.
+    pub fn rate_limited(l: &crate::authlimit::Limited) -> Self {
+        Self { retry_after: Some(l.retry_secs()), ..Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", l.message()) }
     }
     pub fn not_on_server(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "not_on_server", message)
@@ -52,7 +55,12 @@ impl ApiError {
             code: "invalid_input",
             message: format!("{field}: {message}"),
             field: Some(field.to_string()),
+            retry_after: None,
         }
+    }
+    /// A request body over [`crate::api::MAX_BODY`].
+    pub fn too_large() -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_input", "The request body is too large")
     }
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "conflict", message)
@@ -84,7 +92,11 @@ impl IntoResponse for ApiError {
         if let Some(field) = self.field {
             body["field"] = json!(field);
         }
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        resp
     }
 }
 
@@ -121,6 +133,9 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
 }
 
 fn json_rejection(r: JsonRejection) -> ApiError {
+    if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::too_large();
+    }
     ApiError::invalid(r.body_text())
 }
 

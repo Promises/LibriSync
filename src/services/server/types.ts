@@ -36,6 +36,10 @@ export type ServerErrorCode =
   | 'account_cooldown'
   | 'provider_error'
   | 'not_on_server'
+  /** `409` on API-key pairing: the server's limit of key-paired devices is reached. */
+  | 'too_many_devices'
+  /** `403` on a locked-down (demo) server: forcing, big batches and changes are refused. */
+  | 'locked_down'
   | 'internal'
   | 'network'
   | 'timeout'

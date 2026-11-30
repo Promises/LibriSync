@@ -20,10 +20,18 @@ export function normaliseServerUrl(input: string): string | null {
  * Pairing goes through the Rust `librisync` provider, so only its message reaches JS:
  * `API authentication failed: …` for 401 (bad code / wrong API key), `Invalid input: …`
  * for 400 (e.g. a missing code), `API request failed: …` for the rest (429 included),
- * `Network error` / `HTTP client error` when nothing answered.
+ * `Network error` / `HTTP client error` when nothing answered. The server's code ends the
+ * message in parentheses (`… (too_many_devices)`).
  */
 function pairingError(e: unknown, method: PairMethod, url: string): string {
   const message = errorText(e);
+  // Refusals the server explains itself (too many API-key devices, a locked-down demo
+  // server): show its words, not a generic guess — "too many" would read as rate limiting.
+  if (/\((?:too_many_devices|locked_down)\)\s*$/.test(message)) {
+    return message
+      .replace(/^[\s\S]*?(?:Invalid input|API request failed):\s*/, '')
+      .replace(/\s*\((?:too_many_devices|locked_down)\)\s*$/, '');
+  }
   if (/authentication failed|unauthori[sz]ed|\b401\b/i.test(message)) {
     return method === 'code'
       ? 'The pairing code was not accepted. A code works once and expires after 10 minutes — get a new one in the server\'s web UI (Settings → Devices).'

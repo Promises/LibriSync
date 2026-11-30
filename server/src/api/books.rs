@@ -45,8 +45,8 @@ fn book_query(app: &AppState, q: ListQuery) -> Result<BookQuery, ApiError> {
         Some(_) => return Err(ApiError::invalid_field("dir", "must be asc or desc")),
     };
     if let Some(p) = q.provider.as_deref() {
-        if !matches!(p, "audible" | "librofm" | "chirp") {
-            return Err(ApiError::invalid_field("provider", "must be audible, librofm or chirp"));
+        if !matches!(p, "audible" | "librofm" | "chirp" | "librivox") {
+            return Err(ApiError::invalid_field("provider", "must be audible, librofm, chirp or librivox"));
         }
     }
     Ok(BookQuery {

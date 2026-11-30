@@ -14,12 +14,14 @@ use std::time::Duration as StdDuration;
 use chrono::{Local, TimeZone};
 
 use crate::accounts;
+use crate::librivox;
 use crate::pacing::{self, AccountPacing, Gate, PacingConfig};
 use crate::queue::{self, Priority, QueueRow, QueueState};
 use crate::state::AppState;
 use crate::time;
 
 const TICK: StdDuration = StdDuration::from_secs(30);
+const LIBRIVOX: &str = "librivox";
 
 /// What the dispatcher decided for one item.
 #[derive(Debug, PartialEq)]
@@ -105,9 +107,24 @@ pub async fn dispatch_once(app: &AppState) -> anyhow::Result<()> {
     let local_now = Local::now().naive_local();
     let mut free = (settings.downloads.concurrency as usize).saturating_sub(app.queue.running_count());
     let mut pacing_cache: HashMap<String, AccountPacing> = HashMap::new();
+    // archive.org is volunteer-run: LibriVox downloads go one at a time, whatever the
+    // global concurrency.
+    let mut librivox_active: usize = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM queue WHERE provider = ? AND state IN ('planning','running')",
+    )
+    .bind(LIBRIVOX)
+    .fetch_one(&app.db)
+    .await?
+    .max(0) as usize;
 
     for row in pending {
-        let decision = decide(app, &row, &accounts, &cfg, window, local_now, now, free, &mut pacing_cache).await?;
+        let librivox = row.provider == LIBRIVOX;
+        let decision = match decide(app, &row, &accounts, &cfg, window, local_now, now, free, &mut pacing_cache).await? {
+            Decision::Start | Decision::Ready if librivox && librivox_active >= librivox::MAX_CONCURRENT_DOWNLOADS => {
+                Decision::Wait("Waiting for the LibriVox download in progress (one at a time)".into())
+            }
+            d => d,
+        };
         match decision {
             Decision::Start => {
                 let licence_key = (row.provider == "audible")
@@ -115,6 +132,9 @@ pub async fn dispatch_once(app: &AppState) -> anyhow::Result<()> {
                     .flatten();
                 if start(app, &row, licence_key.clone()).await? {
                     free -= 1;
+                    if librivox {
+                        librivox_active += 1;
+                    }
                     if let Some(p) = licence_key.and_then(|k| pacing_cache.get_mut(&k)) {
                         p.in_flight = true;
                     }

@@ -9,6 +9,9 @@ mod base_tests;
 mod device_tests;
 mod devices;
 mod files;
+mod librivox;
+#[cfg(test)]
+mod librivox_tests;
 mod notifications;
 mod queue;
 mod settings;
@@ -65,6 +68,11 @@ pub fn router(app: AppState) -> Router {
         .route("/login/audible/external", post(accounts::external_start))
         .route("/login/audible/external/{session}", post(accounts::external_complete))
         .route("/login/credentials", post(accounts::credentials))
+        .route("/login/librivox", post(accounts::librivox))
+        // LibriVox shelf
+        .route("/librivox/search", get(librivox::search))
+        .route("/librivox/books", post(librivox::add))
+        .route("/librivox/books/{id}/remove", post(librivox::remove))
         // Books
         .route("/books", get(books::list))
         .route("/books/download", post(books::download_many))

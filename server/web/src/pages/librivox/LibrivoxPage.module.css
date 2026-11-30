@@ -1,0 +1,154 @@
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-4);
+}
+
+.hint {
+  font-size: var(--text-xs);
+  color: var(--color-text-subtle);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- Search ---- */
+
+.searchForm {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.searchForm input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.results {
+  display: flex;
+  flex-direction: column;
+}
+
+.result {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  align-items: center;
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.result:first-child {
+  border-top: none;
+}
+
+.cover {
+  display: block;
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sunken);
+}
+
+.coverPlaceholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-subtle);
+  background: linear-gradient(135deg, var(--color-surface-sunken), var(--color-neutral-bg));
+}
+
+.resultText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.resultTitle {
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.resultTitle a {
+  color: inherit;
+}
+
+.resultMeta {
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.resultAction {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ---- Paste a list ---- */
+
+.pasteForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pasteInput {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.pasteActions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.lineResults {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.lineResult {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+}
+
+.lineText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lineRef {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.lineTitle {
+  font-size: var(--text-sm);
+}
+
+.lineMessage {
+  font-size: var(--text-sm);
+  color: var(--color-danger-fg);
+}

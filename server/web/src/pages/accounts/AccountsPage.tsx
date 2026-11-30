@@ -33,7 +33,8 @@ export function AccountsPage() {
       ) : accounts.data.length === 0 ? (
         <EmptyState icon={<Users size={24} />} title="No accounts yet" action={addButton}>
           Add an Audible, Libro.fm or Chirp account to start syncing. LibriSync fetches your library straight away
-          and downloads new purchases automatically.
+          and downloads new purchases automatically. LibriVox needs no account: add it for a shelf of free
+          public-domain books.
         </EmptyState>
       ) : (
         <div className={styles.grid}>

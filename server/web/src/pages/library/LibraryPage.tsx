@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, Download, LayoutGrid, Library, Rows3, Search, X } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, Download, LayoutGrid, Library, Plus, Rows3, Search, X } from 'lucide-react';
 import { useAccounts, useBooks, useQueue } from '../../api/queries';
 import type { BookSort, BookStatus, BookView, ProviderId, QueueItem, SortDir } from '../../api/types';
 import { Button } from '../../components/Button';
@@ -73,6 +73,7 @@ export function LibraryPage() {
   const [searchInput, setSearchInput] = useState(p.search);
   const debouncedSearch = useDebouncedValue(searchInput, 300);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const navigate = useNavigate();
 
   useEffect(() => {
     if (debouncedSearch !== p.search) update({ q: debouncedSearch });
@@ -126,12 +127,20 @@ export function LibraryPage() {
 
   const filtersActive = Boolean(p.search || p.provider || p.account || p.status.length);
   const openBook = (b: BookView) => update({ book: b.id }, false);
+  const hasShelf = accounts.data?.some((a) => a.provider === 'librivox') ?? false;
 
   return (
     <>
       <PageHeader
         title="Library"
         subtitle={books.data ? `${formatNumber(books.data.total)} ${filtersActive ? 'matching books' : 'books'}` : undefined}
+        actions={
+          hasShelf ? (
+            <Button icon={<Plus size={16} />} onClick={() => void navigate('/library/librivox')}>
+              Add LibriVox books
+            </Button>
+          ) : undefined
+        }
       />
 
       <div className={styles.toolbar}>

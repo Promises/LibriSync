@@ -14,6 +14,8 @@ import type {
   DeviceView,
   ExternalLoginSession,
   HealthItem,
+  LibrivoxAddResult,
+  LibrivoxBook,
   HistoryItem,
   HistoryQuery,
   LogLevel,
@@ -89,6 +91,7 @@ export const loginApi = {
     }),
   credentials: (body: { provider: 'librofm' | 'chirp'; email: string; password: string }) =>
     request<AccountView>('/login/credentials', { method: 'POST', body }),
+  librivox: () => request<AccountView>('/login/librivox', { method: 'POST' }),
 };
 
 function bookQuery(q: BookQuery) {
@@ -119,6 +122,13 @@ export const booksApi = {
   forget: (id: string) => request<BookView>(`/books/${seg(id)}/forget`, { method: 'POST' }),
   coverUrl: (id: string) => `${API_BASE}/books/${seg(id)}/cover`,
   wanted: (q: PageParams) => request<WantedPage>('/wanted', { query: q }),
+};
+
+export const librivoxApi = {
+  search: (q: string, limit = 20) => request<LibrivoxBook[]>('/librivox/search', { query: { q, limit } }),
+  add: (refs: string[], download: boolean) =>
+    request<LibrivoxAddResult>('/librivox/books', { method: 'POST', body: { refs, download } }),
+  remove: (bookId: string) => request<void>(`/librivox/books/${seg(bookId)}/remove`, { method: 'POST' }),
 };
 
 export const queueApi = {

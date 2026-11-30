@@ -1,4 +1,4 @@
-import { BookOpen, Headphones } from 'lucide-react';
+import { Book, BookOpen, Headphones } from 'lucide-react';
 import type { ProviderId } from '../api/types';
 import styles from './ProviderIcon.module.css';
 
@@ -6,6 +6,7 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
   audible: 'Audible',
   librofm: 'Libro.fm',
   chirp: 'Chirp',
+  librivox: 'LibriVox',
 };
 
 export function providerName(id: string): string {
@@ -14,7 +15,7 @@ export function providerName(id: string): string {
 
 /**
  * The store's mark in a tinted square. Generic glyphs, not brand logos: headphones for
- * Audible, an open book for Libro.fm (as in the app), and an italic serif "C" for Chirp.
+ * Audible, an open book for Libro.fm (as in the app), and an italic serif "C" for Chirp, and a closed book for LibriVox (as in the app).
  */
 export function ProviderIcon({
   provider,
@@ -34,6 +35,8 @@ export function ProviderIcon({
       <Headphones size={px} aria-hidden />
     ) : provider === 'librofm' ? (
       <BookOpen size={px} aria-hidden />
+    ) : provider === 'librivox' ? (
+      <Book size={px} aria-hidden />
     ) : (
       <span className={styles.letter} aria-hidden>
         C

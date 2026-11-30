@@ -485,6 +485,43 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
     assert_eq!(titles, vec!["Part 1", "Part 2"]);
 }
 
+#[tokio::test]
+async fn joined_mp3_tracks_become_an_m4b_timed_by_the_files() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let parts = (1..=2)
+        .map(|i| {
+            let bytes = tone(root.path(), &format!("s{i}.mp3"), 300 * i, 2 * i, 44_100, "libmp3lame", &[]);
+            plain(server.add(&format!("s{i}.mp3"), bytes), &format!("{i:03}.mp3"))
+        })
+        .collect();
+    // LibriVox-style chapters: one per part, with stated lengths that are off.
+    let plan = DownloadPlan {
+        parts,
+        embed_metadata: true,
+        chapters: vec![
+            PlanChapter { title: "First".into(), start_ms: 0, end_ms: 3_000 },
+            PlanChapter { title: "Second".into(), start_ms: 3_000, end_ms: 9_000 },
+        ],
+        join_parts: true,
+        licence_throttled: false,
+    };
+    let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
+    let dest = job.dest_dir.clone();
+    let out = run(job, &tools).await.expect("pipeline");
+
+    assert_eq!(names_in(&dest), vec!["The Test Book.m4b"]);
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(probe["streams"][0]["codec_name"], "aac");
+    let chapters = probe["chapters"].as_array().unwrap();
+    let titles: Vec<&str> = chapters.iter().map(|c| c["tags"]["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, vec!["First", "Second"]);
+    // The second chapter starts where the first file ended (~2 s), not at the stated 3 s.
+    let start: f64 = chapters[1]["start_time"].as_str().unwrap().parse().unwrap();
+    assert!((1.9..2.2).contains(&start), "second chapter starts at {start}s");
+}
+
 fn store_zip() -> Vec<u8> {
     use std::io::Write;
     let mut cursor = std::io::Cursor::new(Vec::new());

@@ -25,6 +25,11 @@
 //!   MP3 output is chosen (Android silently kept the M4B).
 //! - Joined parts with differing codecs/parameters are re-encoded to AAC with the
 //!   `concat` filter (Android's stream-copy concat would fail on them).
+//! - Joined MP3 parts become an AAC M4B for M4B output (Android kept one chaptered
+//!   `.mp3`); MP3 output still stream-copies them and cuts by chapter.
+//! - A joined plan with one chapter per part takes its chapter times from the probed
+//!   part durations (titles from the plan), so a store's rounded track lengths can't
+//!   drift the markers over a long book.
 //! - Every downloaded part is sniffed before use: one that is text (an error page served
 //!   with 200) rather than media is deleted and fails the run as `InvalidPlan`, instead
 //!   of reaching decrypt/validation as "invalid data" and being retried as corrupt.
@@ -635,7 +640,15 @@ impl Executor<'_> {
         });
         let (audio, container) = match (uniform, first.codec.as_str()) {
             (true, "aac") => (AudioCodec::Copy, Container::M4b),
-            (true, "mp3") => (AudioCodec::Copy, Container::Mp3),
+            // MP3 output cuts the joined MP3 by chapter without re-encoding. M4B output
+            // means a chaptered M4B, so MP3 tracks (LibriVox, the odd Chirp book) are
+            // encoded to AAC rather than saved as one long chaptered .mp3.
+            (true, "mp3") if self.job.format == OutputFormat::Mp3 => (AudioCodec::Copy, Container::Mp3),
+            (true, "mp3") => {
+                log::info!("pipeline: joining MP3 tracks into an M4B; encoding to AAC");
+                let bps = infos.iter().filter_map(ProbeInfo::audio_bit_rate).max();
+                (AudioCodec::Aac { kbps: args::mp3_bitrate_kbps(bps) }, Container::M4b)
+            }
             _ => {
                 let max_bps = infos.iter().filter_map(ProbeInfo::audio_bit_rate).max();
                 log::info!(
@@ -645,8 +658,13 @@ impl Executor<'_> {
             }
         };
 
-        // Chapters: the plan's, else one per part from the probed durations.
-        let mut chapter_list = chapters::from_plan(&self.plan().chapters);
+        // Chapters: the plan's, else one per part from the probed durations. A plan with
+        // exactly one chapter per part is re-timed from the probed durations, keeping its
+        // titles: a store's stated track lengths (LibriVox gives whole seconds) drift
+        // over a long book, and the files are what the joined book is made of.
+        let durations: Vec<Option<u64>> = infos.iter().map(ProbeInfo::duration_ms).collect();
+        let mut chapter_list = chapters::retime_per_part(&self.plan().chapters, &durations)
+            .unwrap_or_else(|| chapters::from_plan(&self.plan().chapters));
         if chapter_list.is_empty() {
             let mut cursor = 0u64;
             for (i, info) in infos.iter().enumerate() {
@@ -668,7 +686,9 @@ impl Executor<'_> {
 
         let paths: Vec<&Path> = sources.iter().map(|s| s.path.as_path()).collect();
         let list_path;
-        let input = if audio == AudioCodec::Copy {
+        // Uniform parts go through the concat demuxer (also when encoding MP3 to AAC);
+        // only differing ones need the concat filter.
+        let input = if uniform && matches!(first.codec.as_str(), "aac" | "mp3") {
             list_path = self.work("join.txt");
             self.scratch.push(list_path.clone());
             tokio::fs::write(&list_path, chapters::concat_list(&paths))
@@ -721,9 +741,7 @@ impl Executor<'_> {
             return Err(ffmpeg_failure("Joining tracks", &outcome, false));
         }
         let joined = self.validate(&target).await?;
-        let plan_chapters = chapters::from_plan(&self.plan().chapters);
-        self.output_from_m4b(&target, &joined, if plan_chapters.is_empty() { &chapter_list } else { &plan_chapters })
-            .await
+        self.output_from_m4b(&target, &joined, &chapter_list).await
     }
 
     async fn write_chapter_file(&mut self, list: &[Chapter]) -> Result<PathBuf, PipelineError> {

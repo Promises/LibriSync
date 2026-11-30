@@ -9,7 +9,7 @@ import Banner from './Banner';
 import { useStyles } from '../../hooks/useStyles';
 import type { Theme } from '../../hooks/useStyles';
 import { useTheme } from '../../styles/theme';
-import { providerEntry } from '../../services/providers/registry';
+import { sourceDisplay } from '../../services/providers/registry';
 import type { AccountPatch, AccountView, ProviderInfo } from '../../services/server/types';
 import { errorText, formatCountdown, formatDateTime, formatRelative, useServerClient } from './serverUi';
 
@@ -35,7 +35,7 @@ export default function ServerAccountCard({
   const api = useServerClient();
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
-  const entry = providerEntry(account.provider);
+  const entry = sourceDisplay(account.provider);
   const [patching, setPatching] = useState<keyof AccountPatch | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [removing, setRemoving] = useState(false);

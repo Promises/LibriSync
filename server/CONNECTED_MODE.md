@@ -9,7 +9,7 @@ to fetch books, and pulls finished books onto the phone.
 
 | Question | Decision |
 |---|---|
-| On/off | **Build-time flag** `ENABLE_SERVER_MODE=true` → `extra.enableServerMode` in `app.config.js` (same pattern as `isGithubRelease`). GitHub release builds: on. Play builds: off until the owner decides. Debug/dev builds: on. Flag off ⇒ no connected-mode UI is reachable and the manifest is unchanged. |
+| On/off | Build-time flag `ENABLE_SERVER_MODE` → `extra.enableServerMode` in `app.config.js`. **On in every build (GitHub and Play) since 2026-11-30**; a build can leave it out with `ENABLE_SERVER_MODE=false`, which also drops the camera permission and cleartext HTTP from the manifest. |
 | Phone's own store accounts | When connecting, the app **offers to move** each one: the user signs that store in again **on the server** (tokens are never copied off the phone), then the phone copy is **paused**. Paused accounts are kept, not synced, not used for downloads, and resume on disconnect. |
 | Library source | **Live from the server** (`GET /api/v1/books`). Not mirrored into the phone DB. The phone only records what it has downloaded. |
 | Auth | **Per-device token** obtained by **QR pairing**; manual URL + code entry as fallback; **or URL + the server's API key** as an alternative. With the API key the app exchanges it once for a device token (`POST /devices/pair` authenticated with `X-Api-Key`, no code) and **does not store the key**. Every phone ends up with its own revocable device token either way. |
@@ -90,11 +90,11 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
 ## App side
 
 ### Build flag and transport
-- `app.config.js`: `extra.enableServerMode` from `ENABLE_SERVER_MODE` (true in development).
-  `.github/workflows/build-release.yml` sets it for GitHub builds; `docker-build.sh` Play
-  builds leave it unset.
+- `app.config.js`: `extra.enableServerMode` from `ENABLE_SERVER_MODE`, on unless it is
+  `false` (GitHub and Play builds alike).
 - A config plugin (`plugins/withServerModeCleartext.js`) adds
-  `android:usesCleartextTraffic="true"` **only when the flag is on**.
+  `android:usesCleartextTraffic="true"` **only when the flag is on**, and the camera
+  permission (QR pairing) follows the same flag.
 - Deep link `librisync://pair?url=…&code=…` (scheme already exists) opens the pairing
   screen pre-filled; plus an in-app QR scanner (`expo-camera`) and manual entry.
 

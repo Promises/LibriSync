@@ -43,15 +43,13 @@ jobs:
           VERSION=${VERSION%-play}   # Remove '-play' suffix if present
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-          # Play Store builds don't get the update checker, nor connected mode
-          # (server/CONNECTED_MODE.md: off on Play until the owner decides).
+          # Play Store builds don't get the update checker. Connected mode is in both.
+          echo "server_mode=true" >> $GITHUB_OUTPUT
           if [[ "$TAG" == *-play ]]; then
             echo "github_release=false" >> $GITHUB_OUTPUT
-            echo "server_mode=false" >> $GITHUB_OUTPUT
             echo "Building Play Store version: $VERSION"
           else
             echo "github_release=true" >> $GITHUB_OUTPUT
-            echo "server_mode=true" >> $GITHUB_OUTPUT
             echo "Building GitHub version: $VERSION"
           fi
 

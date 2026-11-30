@@ -102,7 +102,7 @@ RUN if [ -n "$GIT_REPO" ]; then \
 RUN npm ci
 
 # Set APP_VERSION, GITHUB_RELEASE and ENABLE_SERVER_MODE as environment variables
-# (read by app.config.js). Play builds leave ENABLE_SERVER_MODE empty: connected mode off.
+# (read by app.config.js). Connected mode is on unless ENABLE_SERVER_MODE=false.
 ARG APP_VERSION
 ARG GITHUB_RELEASE=""
 ARG ENABLE_SERVER_MODE=""

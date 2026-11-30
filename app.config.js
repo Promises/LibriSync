@@ -6,14 +6,11 @@ const versionCode = Math.floor(Date.now() / 10000);
 const version = process.env.APP_VERSION || "0.0.4";
 
 // Connected mode (the app as a client of a LibriSync Server; server/CONNECTED_MODE.md).
-// GitHub release builds set ENABLE_SERVER_MODE=true; Play builds leave it unset.
-const serverModeRequested = process.env.ENABLE_SERVER_MODE === 'true';
-// The JS flag is also on in development, like enableDebugScreen.
-const enableServerMode = serverModeRequested || process.env.NODE_ENV === 'development';
-// The cleartext plugin keys on the explicit request only: `expo prebuild` itself sets
-// NODE_ENV=development when it is unset, so keying on enableServerMode would put
-// usesCleartextTraffic into every Play build's manifest. Debug builds don't need it —
-// React Native's debug manifest already allows cleartext (for Metro).
+// On in every build — GitHub and Play — unless a build sets ENABLE_SERVER_MODE=false.
+// It decides the JS feature flag, the camera permission (QR pairing) and cleartext HTTP
+// (servers on a LAN address without TLS) together.
+const serverModeRequested = process.env.ENABLE_SERVER_MODE !== 'false';
+const enableServerMode = serverModeRequested;
 
 export default {
   expo: {

@@ -6,9 +6,9 @@ const { withAndroidManifest } = require('expo/config-plugins');
  * A LibriSync Server on the home network is often reached as `http://192.168.x.y:port`
  * rather than through an HTTPS reverse proxy. Android blocks cleartext by default
  * (API 28+), so connected mode needs `android:usesCleartextTraffic="true"` on
- * `<application>`. It is added **only** when the build enables server mode
- * (`ENABLE_SERVER_MODE=true`, see app.config.js); a build without the feature keeps
- * the manifest unchanged.
+ * `<application>`. It is added whenever the build includes connected mode — the
+ * default; a build with `ENABLE_SERVER_MODE=false` (see app.config.js) keeps the
+ * manifest unchanged.
  *
  * Options: `{ enabled: boolean }`.
  */

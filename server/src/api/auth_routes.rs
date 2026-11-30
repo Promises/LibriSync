@@ -42,10 +42,11 @@ pub async fn state(
 ) -> ApiResult<Json<serde_json::Value>> {
     let setup_required = auth::user_count(&app.db).await? == 0;
     let principal = auth::authenticate(&app, &headers, &uri, &client).await.principal();
+    // The user name only to the signed-in admin: not to the API key (on a demo server,
+    // handed to reviewers) nor to a phone.
     let username = match &principal {
         Some(Principal { user: Some((_, name)), .. }) => Some(name.clone()),
-        Some(Principal { user: None, .. }) => auth::first_user(&app.db).await?.map(|u| u.1),
-        None => None,
+        _ => None,
     };
     Ok(Json(json!({
         "setupRequired": setup_required,

@@ -113,6 +113,9 @@ async fn serve() -> Result<()> {
     let logging = logging::init(&cfg.logs_dir(), cfg.log_override.as_deref(), "info");
     logging::install_panic_hook();
     tracing::info!("LibriSync Server {} starting", env!("CARGO_PKG_VERSION"));
+    for warning in &cfg.startup_warnings {
+        tracing::warn!("{warning}");
+    }
     tracing::info!("Config: {}  Library: {}", cfg.config_dir.display(), cfg.library_dir.display());
 
     let tools = MediaTools { ffmpeg: cfg.ffmpeg.clone(), ffprobe: cfg.ffprobe.clone() };

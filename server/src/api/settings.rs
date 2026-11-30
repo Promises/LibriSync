@@ -7,7 +7,8 @@ use crate::error::{ApiError, ApiResult, JsonBody};
 use crate::settings::{self, Settings};
 use crate::state::AppState;
 
-/// A paired device may read settings but not the API key, which would make it admin.
+/// Paired devices can't read settings ([`crate::auth::device_may`]); should that ever
+/// change, they still must not see the API key, which would make them admin.
 pub const MASK: &str = "********";
 
 pub async fn get(State(app): State<AppState>, Extension(principal): Extension<Principal>) -> Json<Settings> {

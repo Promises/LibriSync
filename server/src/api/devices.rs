@@ -7,7 +7,7 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::books::{enqueue_error, view_or_404};
+use super::books::{check_force, enqueue_error, view_or_404};
 use super::no_content;
 use crate::auth::{self, Principal};
 use crate::authlimit::Kind;
@@ -143,11 +143,11 @@ pub async fn pair(
     let platform = clean(body.platform.as_deref(), "platform", devices::PLATFORM_MAX, false)?
         .unwrap_or_else(|| "unknown".into());
 
-    let how = if let Some(key) = api_key {
+    let (how, cap) = if let Some(key) = api_key {
         if !auth::check_api_key(&app, &key, &client).map_err(|l| ApiError::rate_limited(&l))? {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid API key"));
         }
-        "the API key"
+        ("the API key", Some(devices::MAX_API_KEY_DEVICES))
     } else {
         let code = clean(body.code.as_deref(), "code", 64, true)?.unwrap_or_default();
         if !devices::consume_code(&app.db, &code).await? {
@@ -156,10 +156,22 @@ pub async fn pair(
             app.auth_limiter.fail(Kind::PairingCode, client.ip);
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid or expired pairing code"));
         }
-        "a pairing code"
+        ("a pairing code", None)
     };
 
-    let (device, token) = devices::create_device(&app.db, &name, &platform).await?;
+    // Only the API-key path is capped: a code is one admin-issued device each, while a
+    // key (on a demo server, handed to reviewers) could otherwise mint devices forever.
+    let Some((device, token)) = devices::create_device(&app.db, &name, &platform, cap).await? else {
+        tracing::warn!("Refused API-key pairing from {}: {} devices already paired", client.ip_str(), devices::MAX_API_KEY_DEVICES);
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "too_many_devices",
+            format!(
+                "This server already has {} paired devices. Revoke some in Settings → Devices, or pair with a code.",
+                devices::MAX_API_KEY_DEVICES
+            ),
+        ));
+    };
     tracing::info!("Paired device '{}' ({}) with {how}", device.name, device.platform);
     app.hub.publish("device", &device);
     Ok(Json(Paired { device_id: device.id, token }).into_response())
@@ -247,6 +259,7 @@ pub async fn add_want(
     JsonBody(body): JsonBody<WantBody>,
 ) -> ApiResult<Json<WantView>> {
     let device = device_of(&principal)?;
+    check_force(&app, &principal, body.force)?;
     let book = view_or_404(&app, &body.book_id).await?;
     if body.queue_on_server && book.status != "downloaded" {
         queue::enqueue(&app, &book.id, Priority::Manual, body.force).await.map_err(enqueue_error)?;

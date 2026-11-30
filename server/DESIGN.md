@@ -47,7 +47,7 @@ Env: `LIBRISYNC_CONFIG_DIR` (default `/config`), `LIBRISYNC_LIBRARY_DIR` (defaul
 `LIBRISYNC_LOG` (default `info`), `FFMPEG_PATH` / `FFPROBE_PATH` (default from `PATH`),
 `LIBRISYNC_URL_BASE` (default empty: served at the root), `LIBRISYNC_TRUSTED_PROXIES`
 (default empty: trust nobody's `X-Forwarded-*`), `LIBRISYNC_APPLICATION_URL` (overrides the
-External URL setting), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
+External URL setting; an invalid value is logged and ignored), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
 start-up),
 `PUID`/`PGID`/`UMASK`/`TZ` (entrypoint only).
 
@@ -247,7 +247,8 @@ secret entered again, so a stored secret can never be redirected to another serv
 - **Trusted proxies** (`LIBRISYNC_TRUSTED_PROXIES`, IPs/CIDRs, default none): only when the
   TCP peer is one is `X-Forwarded-For` (right-most entry that isn't a trusted proxy) /
   `X-Real-IP` taken as the client address and `X-Forwarded-Proto` / `X-Forwarded-Host`
-  believed (cookie `Secure`, CSRF host check, device-plan URLs). Forwarding headers from
+  believed (cookie `Secure`, CSRF host check, the pairing QR's address; device-plan URLs
+  are server-relative and don't depend on them). Forwarding headers from
   an untrusted peer are ignored, with a one-time log warning naming the peer.
 - **Failed credentials** (`authlimit.rs`, in memory): per client address and kind of
   credential, 5 free failures an hour, then waits of 1 s doubling to 60 s between attempts,

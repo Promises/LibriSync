@@ -26,6 +26,18 @@ function refsFrom(text: string): string[] {
     .filter((l) => l && !seen.has(l) && seen.add(l));
 }
 
+/** `url` if it is an absolute http(s) URL, else null: links from LibriVox's data are
+ *  third-party, and a `javascript:` one would run in our origin when clicked. */
+function httpUrl(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const { protocol } = new URL(url);
+    return protocol === 'http:' || protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 function ExternalCover({ url, title }: { url: string | null; title: string }) {
   const [failed, setFailed] = useState(false);
   if (!url || failed) {
@@ -58,13 +70,14 @@ function SearchResult({
   adding: boolean;
   onAdd: (book: LibrivoxBook) => void;
 }) {
+  const link = httpUrl(book.librivoxUrl);
   return (
     <li className={styles.result}>
       <ExternalCover url={book.coverUrl} title={book.title} />
       <div className={styles.resultText}>
         <p className={styles.resultTitle}>
-          {book.librivoxUrl ? (
-            <a href={book.librivoxUrl} target="_blank" rel="noreferrer">
+          {link ? (
+            <a href={link} target="_blank" rel="noreferrer">
               {book.title}
             </a>
           ) : (

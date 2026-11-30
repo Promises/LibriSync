@@ -1,11 +1,12 @@
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{comma_list, OptionalJson, Page, Paging};
+use crate::auth::{self, Principal};
 use crate::backfill::{self, Estimate};
 use crate::books::{self, BookQuery, BookView, Sort, STATUSES};
 use crate::covers;
@@ -64,9 +65,30 @@ fn book_query(app: &AppState, q: ListQuery) -> Result<BookQuery, ApiError> {
     })
 }
 
-pub async fn list(State(app): State<AppState>, QueryParams(q): QueryParams<ListQuery>) -> ApiResult<Json<Page<BookView>>> {
+/// At most this many ids per `POST /books/download` from the API key or a device on a
+/// locked-down server.
+const LOCKDOWN_BULK_MAX: usize = 20;
+
+/// Under lockdown, the API key and devices don't see other devices: `wantedBy` keeps only
+/// the caller's own device (none for the API key). A signed-in admin sees every device.
+pub(super) fn hide_other_devices<'a>(app: &AppState, principal: &Principal, books: impl IntoIterator<Item = &'a mut BookView>) {
+    if !auth::restricted(app, principal) {
+        return;
+    }
+    let own = principal.device.as_ref().map(|d| d.id.as_str());
+    for book in books {
+        book.wanted_by.retain(|w| Some(w.device_id.as_str()) == own);
+    }
+}
+
+pub async fn list(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    QueryParams(q): QueryParams<ListQuery>,
+) -> ApiResult<Json<Page<BookView>>> {
     let q = book_query(&app, q)?;
-    let (total, items) = books::list(&app.db, &q).await?;
+    let (total, mut items) = books::list(&app.db, &q).await?;
+    hide_other_devices(&app, &principal, &mut items);
     Ok(Json(Page { total, page: q.page, page_size: q.page_size, items }))
 }
 
@@ -78,10 +100,15 @@ pub struct WantedPage {
     estimate: Estimate,
 }
 
-pub async fn wanted(State(app): State<AppState>, QueryParams(mut q): QueryParams<ListQuery>) -> ApiResult<Json<WantedPage>> {
+pub async fn wanted(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    QueryParams(mut q): QueryParams<ListQuery>,
+) -> ApiResult<Json<WantedPage>> {
     q.status = Some("wanted".into());
     let q = book_query(&app, q)?;
-    let (total, items) = books::list(&app.db, &q).await?;
+    let (total, mut items) = books::list(&app.db, &q).await?;
+    hide_other_devices(&app, &principal, &mut items);
     let estimate = backfill::estimate(&app).await?;
     Ok(Json(WantedPage { page: Page { total, page: q.page, page_size: q.page_size, items }, estimate }))
 }
@@ -100,8 +127,13 @@ pub(super) async fn view_or_404(app: &AppState, id: &str) -> ApiResult<BookView>
         .ok_or_else(|| ApiError::not_found("Book not found"))
 }
 
-pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<BookDetail>> {
-    let book = view_or_404(&app, &id).await?;
+pub async fn get(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<BookDetail>> {
+    let mut book = view_or_404(&app, &id).await?;
+    hide_other_devices(&app, &principal, [&mut book]);
     let description = books::description(&app.db, &id).await?;
     let (_, history) = history::list(&app.db, &[], None, Some(&id), 1, 50).await?;
     Ok(Json(BookDetail { book, description, history }))
@@ -129,11 +161,22 @@ pub(super) fn enqueue_error(e: EnqueueError) -> ApiError {
     }
 }
 
+/// Under lockdown only a signed-in admin may force past a cooldown or the licence cap:
+/// a demo key handed out to reviewers must not be able to walk an account into a ban.
+pub(super) fn check_force(app: &AppState, principal: &Principal, force: bool) -> ApiResult<()> {
+    if force && auth::restricted(app, principal) {
+        return Err(auth::locked_down("Forcing past a cooldown is disabled on this demo server"));
+    }
+    Ok(())
+}
+
 pub async fn download(
     State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     OptionalJson(body): OptionalJson<DownloadBody>,
 ) -> ApiResult<Json<QueueItem>> {
+    check_force(&app, &principal, body.force)?;
     let row = queue::enqueue(&app, &id, Priority::Manual, body.force).await.map_err(enqueue_error)?;
     Ok(Json(queue::to_item(&row, &app.queue)))
 }
@@ -155,9 +198,16 @@ pub struct BulkResult {
     skipped: Vec<Skipped>,
 }
 
-pub async fn download_many(State(app): State<AppState>, JsonBody(b): JsonBody<BulkBody>) -> ApiResult<Json<BulkResult>> {
+pub async fn download_many(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    JsonBody(b): JsonBody<BulkBody>,
+) -> ApiResult<Json<BulkResult>> {
     if b.ids.len() > 10_000 {
         return Err(ApiError::invalid_field("ids", "at most 10000 ids per request"));
+    }
+    if b.ids.len() > LOCKDOWN_BULK_MAX && auth::restricted(&app, &principal) {
+        return Err(auth::locked_down(&format!("At most {LOCKDOWN_BULK_MAX} books per request on this demo server")));
     }
     let mut queued = 0;
     let mut skipped = Vec::new();

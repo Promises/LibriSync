@@ -3,13 +3,15 @@ use std::convert::Infallible;
 use axum::extract::{Path, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::Response;
-use axum::Json;
+use axum::{Extension, Json};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 
 use super::no_content;
+use crate::auth::{self, Principal};
 use crate::error::{ApiError, ApiResult, QueryParams};
+use crate::events::Event;
 use crate::health::{self, HealthItem};
 use crate::logging::{self, LogLine};
 use crate::scheduler::{self, ScheduledTask, TaskName};
@@ -101,10 +103,60 @@ pub async fn log(State(app): State<AppState>, QueryParams(q): QueryParams<LogQue
     Ok(Json(LogResponse { lines: app.logs.tail(lines, level) }))
 }
 
-pub async fn events(State(app): State<AppState>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+pub async fn events(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    // Under lockdown the API key and devices hear only about their own device.
+    let own: Option<Option<String>> = auth::restricted(&app, &principal).then(|| principal.device.map(|d| d.id));
     let stream = BroadcastStream::new(app.hub.subscribe())
         // A client too slow to keep up skips what it missed rather than erroring out.
-        .filter_map(|msg| async move { msg.ok().map(|e| Ok(SseEvent::default().event(e.name).data(e.data))) })
+        .filter_map(move |msg| {
+            let e = msg.ok().filter(|e| own.as_ref().is_none_or(|own| about_own_device(e, own.as_deref())));
+            async move { e.map(|e| Ok(SseEvent::default().event(e.name).data(e.data))) }
+        })
         .take_until(app.shutdown.clone().cancelled_owned());
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// May a caller limited to device `own` (`None`: the API key, no device) see `e`? Events
+/// about a device — `device` / `deviceRemoved` (by `id`), `wantChanged` / `deviceWant` (by
+/// `deviceId`) — only when they are about `own`; every other event, yes.
+fn about_own_device(e: &Event, own: Option<&str>) -> bool {
+    let key = match e.name {
+        "device" | "deviceRemoved" => "id",
+        "wantChanged" | "deviceWant" => "deviceId",
+        _ => return true,
+    };
+    let Some(own) = own else { return false };
+    serde_json::from_str::<serde_json::Value>(&e.data)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|id| id.as_str()).map(|id| id == own))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_events_reach_only_their_own_device() {
+        let ev = |name: &'static str, data: &str| Event { name, data: data.into() };
+        let want = ev("wantChanged", r#"{"deviceId":"d1","bookId":"B1"}"#);
+        let ready = ev("deviceWant", r#"{"deviceId":"d2","bookId":"B1"}"#);
+        let paired = ev("device", r#"{"id":"d2","name":"Pixel"}"#);
+        let revoked = ev("deviceRemoved", r#"{"id":"d1"}"#);
+        let queue = ev("queue", r#"{"id":"1"}"#);
+        assert!(about_own_device(&want, Some("d1")));
+        assert!(!about_own_device(&ready, Some("d1")));
+        assert!(!about_own_device(&paired, Some("d1")));
+        assert!(about_own_device(&revoked, Some("d1")));
+        assert!(about_own_device(&queue, Some("d1")));
+        // The API key: no device of its own.
+        for e in [&want, &ready, &paired, &revoked] {
+            assert!(!about_own_device(e, None), "{}", e.name);
+        }
+        assert!(about_own_device(&queue, None));
+        assert!(!about_own_device(&ev("wantChanged", "not json"), Some("d1")));
+    }
 }

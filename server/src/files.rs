@@ -190,11 +190,15 @@ fn not_modified(headers: &HeaderMap, v: &Validators) -> bool {
     inm.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == ours)
 }
 
-/// `If-Range` absent or still matching: a range may be served.
+/// `If-Range` absent or naming our strong ETag: a range may be served.
+///
+/// A date in `If-Range` is not honoured: `Last-Modified` has one-second resolution, so a
+/// file rewritten within the same second would pass and the client would splice bytes of
+/// two different files. A date (or a weak or other ETag) gets the whole file.
 fn range_still_valid(headers: &HeaderMap, v: &Validators) -> bool {
     match header_str(headers, header::IF_RANGE).map(str::trim) {
         None => true,
-        Some(t) => t == v.etag || t == v.last_modified,
+        Some(t) => !v.etag.starts_with("W/") && t == v.etag,
     }
 }
 
@@ -354,8 +358,15 @@ mod tests {
         assert_eq!(decide(&h, 100, &v), Decision::Send { start: 10, len: 90, partial: true });
         h.insert(header::IF_RANGE, HeaderValue::from_static("\"other\""));
         assert_eq!(decide(&h, 100, &v), Decision::Send { start: 0, len: 100, partial: false });
-        h.insert(header::IF_RANGE, HeaderValue::from_static("Sun, 29 Nov 2026 10:00:00 GMT"));
+        h.insert(header::IF_RANGE, HeaderValue::from_static("\"a-1\""));
         assert_eq!(decide(&h, 100, &v), Decision::Send { start: 10, len: 90, partial: true });
+        // A date is not trusted (one-second resolution), even our own Last-Modified.
+        h.insert(header::IF_RANGE, HeaderValue::from_static("Sun, 29 Nov 2026 10:00:00 GMT"));
+        assert_eq!(decide(&h, 100, &v), Decision::Send { start: 0, len: 100, partial: false });
+        // A weak ETag never validates a range.
+        let weak = Validators { etag: "W/\"a-1\"".into(), last_modified: v.last_modified.clone() };
+        h.insert(header::IF_RANGE, HeaderValue::from_static("W/\"a-1\""));
+        assert_eq!(decide(&h, 100, &weak), Decision::Send { start: 0, len: 100, partial: false });
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"a-1\""));
         assert_eq!(decide(&h, 100, &v), Decision::NotModified);
     }

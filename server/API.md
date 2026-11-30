@@ -106,11 +106,22 @@ notifications, tasks, queue edits, skip/forget, device administration, pairing c
 reading the logs or device list — is refused with
 `403 {"error":"locked_down","message":"This server is in read-only demo mode: …"}`.
 
+Also for the API key and devices under lockdown:
+- `force: true` on `POST /books/{id}/download` or `POST /devices/me/wants` → `403 locked_down`
+  ("Forcing past a cooldown is disabled on this demo server"); without `force` they work.
+- `POST /books/download` takes at most 20 ids → `403 locked_down` above that.
+- Other devices are hidden: `BookView.wantedBy` lists only the caller's own device (nothing
+  for the API key), and the event stream leaves out `device`, `deviceRemoved`,
+  `wantChanged` and `deviceWant` events about any other device.
+
+(A paired device's own allow-list applies first, so it gets `403 forbidden` for what devices
+may never do and `403 locked_down` for what only lockdown refuses.)
+
 ## Auth
 
 | Method | Path | Body → Response |
 |---|---|---|
-| GET | `/api/v1/auth/state` | *anon* → `{ "setupRequired": bool, "authenticated": bool, "username": string\|null }` |
+| GET | `/api/v1/auth/state` | *anon* → `{ "setupRequired": bool, "authenticated": bool, "username": string\|null }`. `username` only for a signed-in session; `null` for the API key, a device token and anonymous callers |
 | POST | `/api/v1/auth/setup` | *anon, only while setupRequired* `{username, password, setupCode}` → `204` + session cookie. `setupCode` is the one-time code the server prints to its log at start-up while no user exists (16 characters from the pairing alphabet, shown as `ABCD-EFGH-JKMN-PQRS`; case, dashes and spaces ignored; a new one on every start). Missing or wrong → `400 invalid_input` with `field: "setupCode"`; already set up → `409 conflict` |
 | POST | `/api/v1/auth/login` | *anon* `{username, password}` → `204` + session cookie; `401` on bad credentials; `429 rate_limited` (see above) |
 | POST | `/api/v1/auth/logout` | → `204`, clears cookie |
@@ -325,7 +336,7 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is the external URL (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`) when set, else `null` (the UI then uses its own origin plus the URL base). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
-| GET | `/api/v1/devices/pairing/qr` | admin (session or API key — the API key also under lockdown; never a device) | An SVG QR code (`image/svg+xml`, `Cache-Control: no-store`) of `librisync://pair?url=<public address>&code=<fresh code>`. Each request issues a new single-use code (10 min). With `?apikey=` it works as a plain link: open it in a browser, scan it with the app |
+| GET | `/api/v1/devices/pairing/qr` | admin (session or API key — the API key also under lockdown; never a device) | An SVG QR code (`image/svg+xml`, `Cache-Control: no-store`) of `librisync://pair?url=<public address>&code=<fresh code>`. Each request issues a new single-use code (10 min). With `?apikey=` it works as a plain link: open it in a browser, scan it with the app. The public address is the external URL when set (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`); otherwise `X-Forwarded-Proto` (http/https) and `X-Forwarded-Host` (+ `X-Forwarded-Port`) from a trusted proxy, else `http://` and the request's `Host`; followed by the URL base |
 | POST | `/api/v1/devices/pair` | *anon* (the code is the credential) **or** the API key | `{ code, name, platform? }` → `{ deviceId, token }`; or with `X-Api-Key` / `?apikey=` and `{ name, platform? }` (no code). See below |
 | GET | `/api/v1/devices` | admin | → `DeviceView[]` (revoked devices are not listed) |
 | DELETE | `/api/v1/devices/{id}` | admin | revoke → `204`; its token stops working at once (`401`) and its wants are deleted. `404` if unknown or already revoked |
@@ -342,7 +353,9 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
   code.
 - **API-key pairing:** with `X-Api-Key` or `?apikey=` the code is not needed; a wrong key →
   `401 unauthorized`. A session cookie does **not** count: a cookie-only request needs a
-  code like an anonymous one. The app exchanges the key once and does not keep it.
+  code like an anonymous one. The app exchanges the key once and does not keep it. Refused
+  with `409 too_many_devices` once 50 devices are paired (revoked ones don't count): revoke
+  some, or pair with a code, which is not capped.
 - **Rate limit:** wrong codes and wrong API keys count against the client address as
   described under *Failed credentials are limited* above (codes and keys separately, plus
   the server-wide cap on wrong codes) → `429 rate_limited` with `Retry-After` (seconds).
@@ -350,11 +363,23 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
   stored. A paired device starts with `lastSeen: null`; it is updated at most once a
   minute while the token is used.
 
-**What a device token may do:** the whole API, **except** `POST /auth/password`,
-`POST /settings/api-key/regenerate`, `PUT /settings`, and device administration
-(`POST /devices/pairing`, `GET /devices`, `DELETE /devices/{id}`) → `403 forbidden`.
-`GET /settings` is allowed but returns `general.apiKey` masked as `"********"` (the key would
-make the phone admin). Bearer requests are not CSRF-checked (no cookies). Device-only
+**What a device token may do** — an allow-list of what the app uses; everything else →
+`403 forbidden`:
+- read: `GET /books`, `/books/{id}`, `/books/{id}/cover`, `/books/{id}/files`,
+  `/books/{id}/files/{name}`, `/books/{id}/archive.zip`, `/books/{id}/device-plan`, `/wanted`,
+  `/accounts`, `/accounts/{id}`, `/providers`, `/system/status`, `/health`, `/queue`,
+  `/history`, `/events`, `/devices/me`, `/devices/me/wants` (and `HEAD` of each);
+- `POST /books/{id}/download`, `POST /books/download`; `POST /devices/me/wants`,
+  `DELETE /devices/me/wants/{bookId}`;
+- store accounts: `PATCH`/`DELETE /accounts/{id}`, `POST /accounts/{id}/sync`,
+  `POST /accounts/{id}/clear-cooldown`, and the sign-in flows `POST /login/audible/device-code`
+  (+ `GET`/`DELETE …/{session}`), `POST /login/audible/external` (+ `…/{session}`),
+  `POST /login/credentials`.
+
+Not for devices: settings (also reading them), the API key, the password, logout,
+notifications, the log, tasks, device administration and pairing codes (`/devices`,
+`/devices/pairing…`, `/devices/{id}`), the LibriVox shelf and `/login/librivox`, queue edits,
+skip / unskip / forget. Bearer requests are not CSRF-checked (no cookies). Device-only
 endpoints (`/devices/me…`, `/books/{id}/device-plan`) answer `403 forbidden` to the admin.
 An unknown or revoked token → `401 unauthorized`, even if a valid session cookie comes with it.
 
@@ -380,8 +405,10 @@ Any authenticated caller may fetch files; the phone uses its device token.
 - **Ranges.** Both downloads answer `Accept-Ranges: bytes`, `Content-Length`, a strong
   `ETag` and `Last-Modified`. One `Range: bytes=…` (`a-b`, `a-`, `-n`) → `206` with
   `Content-Range`; a start past the end → `416` with `Content-Range: bytes */<size>`;
-  several ranges or another unit → the whole file (`200`). `If-Range` with a different
-  ETag/date → the whole file; `If-None-Match` → `304`. Never gzip-encoded.
+  several ranges or another unit → the whole file (`200`). `If-Range` honours only the
+  current strong ETag; any other value — a different ETag, or a date, even the current
+  `Last-Modified` (one-second resolution is too coarse to resume on) → the whole file.
+  `If-None-Match` → `304`. Never gzip-encoded.
 - **Only the book's folder.** `{name}` must be a single file name inside the folder
   recorded for the book (no `/`, `\`, `..`, NUL or leading `.`); symlinks are followed only
   if they stay in that folder; a recorded folder outside the library serves nothing.
@@ -390,21 +417,22 @@ Any authenticated caller may fetch files; the phone uses its device token.
   local header carries the CRC-32 and sizes (no data descriptors, so `java.util.zip.ZipInputStream`
   reads it); names are bare file names, UTF-8 flagged when not ASCII; ZIP64 records only when
   a size or offset passes 4 GiB. Its `ETag` changes when any file's name, size or time does.
-- **Device plan.** One `plain` part (`url` = absolute URL of `/files/{name}`, `filename` = the
-  name) for a single-file book, one `zip` part (`url` = absolute URL of `archive.zip`) for
-  several; both with `headers: { "Authorization": "Bearer <the caller's token>" }`.
-  `embed_metadata`, `join_parts` and `licence_throttled` are false and `chapters` empty: the
-  server's files are final. The JSON is serde's form of `rust_core::providers::DownloadPlan`:
+- **Device plan.** One `plain` part (`url` = `/api/v1/books/{id}/files/{name}`, `filename` =
+  the name) for a single-file book, one `zip` part (`url` = `/api/v1/books/{id}/archive.zip`)
+  for several. The URLs are **server-relative** — relative to the server URL the phone
+  paired with, URL base included (a phone paired with `https://host/librisync` fetches
+  `https://host/librisync/api/v1/…`) — and the parts carry **no headers**: the phone adds
+  its own `Authorization: Bearer` for URLs under its server URL and nowhere else. So the
+  token never follows a misconfigured external URL or proxy header to another address, and
+  a phone paired over the LAN fetches over the LAN. `embed_metadata`, `join_parts` and
+  `licence_throttled` are false and `chapters` empty: the server's files are final. The JSON
+  is serde's form of `rust_core::providers::DownloadPlan`:
   ```json
-  { "plan": { "parts": [{ "kind": "plain", "url": "https://books.example/api/v1/books/B0X/files/Title.m4b",
-                          "headers": { "Authorization": "Bearer 3f…" }, "filename": "Title.m4b" }],
+  { "plan": { "parts": [{ "kind": "plain", "url": "/api/v1/books/B0X/files/Title.m4b",
+                          "headers": {}, "filename": "Title.m4b" }],
               "embed_metadata": false, "chapters": [], "join_parts": false, "licence_throttled": false },
     "book": { "id": "B0X", "status": "downloaded", … } }
   ```
-  The base URL is the external URL when set (`LIBRISYNC_APPLICATION_URL`, else
-  `general.externalUrl`); otherwise `X-Forwarded-Proto` (http/https) and `X-Forwarded-Host`
-  (+ `X-Forwarded-Port`) from a trusted proxy, else `http://` and the request's `Host`, followed
-  by the URL base.
   `404` if the book isn't in the library; `409 not_on_server` if the server hasn't downloaded
   it, or its files are missing on disk.
 

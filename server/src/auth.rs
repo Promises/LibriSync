@@ -4,9 +4,9 @@
 //! key (`X-Api-Key` header or `?apikey=` query) or a paired device's token
 //! (`Authorization: Bearer`). `GET /ping` and the embedded web UI are anonymous.
 //!
-//! Device tokens may use the whole API except what would let a lost phone take over the
-//! server: the password, the API key, device administration and changing settings
-//! ([`device_may`]).
+//! Device tokens may use only what the app uses ([`device_may`], an allow-list): the
+//! library and its files, getting books onto the server, the device's own wants, the
+//! store accounts and their sign-in flows, and the status, queue, history and events.
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -395,24 +395,47 @@ pub fn same_origin(headers: &HeaderMap, forwarded_host: Option<&str>) -> bool {
         .any(|h| h.trim().eq_ignore_ascii_case(&authority))
 }
 
-/// May a device token make this request? Not: the password, the API key, device
-/// administration (pairing codes, the device list, revoking) and changing settings.
-/// Reading settings is allowed (the API key in them is masked for devices).
+/// May a device token make this request (`path` relative to the URL base)? An
+/// allow-list of what the app uses, so a new endpoint is admin-only until it is added
+/// here: the library, its covers and files and device plans; getting books onto the
+/// server; the device's own wants; the store accounts (list, change, remove, sync, clear a
+/// cooldown) and the store sign-in flows (the owner can add an account from the phone);
+/// providers, status, health, queue, history, wanted and the event stream.
+///
+/// Not: settings, the API key, the password, notifications, logs, tasks, device
+/// administration and pairing codes, the LibriVox shelf, queue edits, skip/forget.
 pub fn device_may(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1") else { return true };
-    if rest == "/auth/password" || rest == "/settings/api-key/regenerate" {
-        return false;
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    let post = *method == Method::POST;
+    let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["system", "status"] | ["health"] | ["events"] | ["providers"] | ["queue"] | ["history"] | ["wanted"]
+        | ["books"] | ["accounts"] | ["devices", "me"] => read,
+        // Specific before the `["books", _]` wildcard: arms match in order.
+        ["books", "download"] => post,
+        ["books", _, "download"] => post,
+        ["books", _] | ["books", _, "cover" | "files" | "archive.zip" | "device-plan"] | ["books", _, "files", _] => read,
+        ["devices", "me", "wants"] => read || post,
+        ["devices", "me", "wants", _] => *method == Method::DELETE,
+        ["accounts", _] => read || matches!(*method, Method::PATCH | Method::DELETE),
+        ["accounts", _, "sync" | "clear-cooldown"] => post,
+        ["login", "audible", "device-code"] | ["login", "audible", "external"] | ["login", "credentials"] => post,
+        ["login", "audible", "device-code", _] => read || *method == Method::DELETE,
+        ["login", "audible", "external", _] => post,
+        _ => false,
     }
-    if rest == "/settings" && method != Method::GET && method != Method::HEAD {
-        return false;
-    }
-    if rest == "/devices" {
-        return false;
-    }
-    if let Some(sub) = rest.strip_prefix("/devices/") {
-        return sub.split('/').next() == Some("me");
-    }
-    true
+}
+
+/// Is this caller held to [`lockdown_may`] and the demo limits in the handlers: the
+/// server is locked down and the caller is not a signed-in admin (the API key or a device).
+pub fn restricted(app: &AppState, principal: &Principal) -> bool {
+    app.cfg.lockdown && principal.user.is_none()
+}
+
+/// `403 locked_down` with `message`.
+pub fn locked_down(message: &str) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "locked_down", message)
 }
 
 /// Under `LIBRISYNC_LOCKDOWN`, what the API key and paired devices may still do (`path`
@@ -466,10 +489,8 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
             if principal.device.is_some() && !device_may(req.method(), &path) {
                 return ApiError::forbidden("A paired device can't do this; use the web interface").into_response();
             }
-            if app.cfg.lockdown && principal.user.is_none() && !lockdown_may(req.method(), &path) {
-                return ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "locked_down",
+            if restricted(&app, &principal) && !lockdown_may(req.method(), &path) {
+                return locked_down(
                     "This server is in read-only demo mode: changes are disabled. Browsing, \
                      downloading and getting books onto the server still work.",
                 )
@@ -554,25 +575,84 @@ mod tests {
     #[test]
     fn what_a_device_may_do() {
         let allowed = [
+            (Method::GET, "/api/v1/system/status"),
+            (Method::GET, "/api/v1/health"),
+            (Method::GET, "/api/v1/providers"),
+            (Method::GET, "/api/v1/events"),
+            (Method::GET, "/api/v1/queue"),
+            (Method::GET, "/api/v1/history"),
+            (Method::GET, "/api/v1/wanted"),
             (Method::GET, "/api/v1/books"),
+            (Method::GET, "/api/v1/books/B1"),
+            (Method::HEAD, "/api/v1/books/B1/cover"),
+            (Method::GET, "/api/v1/books/B1/files"),
+            (Method::GET, "/api/v1/books/B1/files/Book.m4b"),
+            (Method::HEAD, "/api/v1/books/B1/files/Book.m4b"),
+            (Method::GET, "/api/v1/books/B1/archive.zip"),
+            (Method::GET, "/api/v1/books/B1/device-plan"),
             (Method::POST, "/api/v1/books/B1/download"),
-            (Method::GET, "/api/v1/settings"),
+            (Method::POST, "/api/v1/books/download"),
             (Method::GET, "/api/v1/devices/me"),
+            (Method::GET, "/api/v1/devices/me/wants"),
             (Method::POST, "/api/v1/devices/me/wants"),
             (Method::DELETE, "/api/v1/devices/me/wants/B1"),
             (Method::GET, "/api/v1/accounts"),
+            (Method::GET, "/api/v1/accounts/a1"),
+            (Method::PATCH, "/api/v1/accounts/a1"),
+            (Method::DELETE, "/api/v1/accounts/a1"),
+            (Method::POST, "/api/v1/accounts/a1/sync"),
+            (Method::POST, "/api/v1/accounts/a1/clear-cooldown"),
+            (Method::POST, "/api/v1/login/audible/device-code"),
+            (Method::GET, "/api/v1/login/audible/device-code/s1"),
+            (Method::DELETE, "/api/v1/login/audible/device-code/s1"),
+            (Method::POST, "/api/v1/login/audible/external"),
+            (Method::POST, "/api/v1/login/audible/external/s1"),
+            (Method::POST, "/api/v1/login/credentials"),
+            // Not the API: the web UI and `/ping` are anonymous anyway.
+            (Method::GET, "/ping"),
+            (Method::GET, "/"),
         ];
         for (m, p) in allowed {
             assert!(device_may(&m, p), "{m} {p}");
         }
         let denied = [
             (Method::POST, "/api/v1/auth/password"),
-            (Method::POST, "/api/v1/settings/api-key/regenerate"),
+            (Method::POST, "/api/v1/auth/logout"),
+            (Method::GET, "/api/v1/settings"),
             (Method::PUT, "/api/v1/settings"),
+            (Method::POST, "/api/v1/settings/api-key/regenerate"),
+            (Method::GET, "/api/v1/notifications"),
+            (Method::POST, "/api/v1/notifications"),
+            (Method::POST, "/api/v1/notifications/test"),
+            (Method::PUT, "/api/v1/notifications/n1"),
+            (Method::GET, "/api/v1/log"),
+            (Method::GET, "/api/v1/system/tasks"),
+            (Method::POST, "/api/v1/system/tasks/sync/run"),
             (Method::GET, "/api/v1/devices"),
             (Method::POST, "/api/v1/devices/pairing"),
+            (Method::GET, "/api/v1/devices/pairing/qr"),
             (Method::DELETE, "/api/v1/devices/some-id"),
             (Method::DELETE, "/api/v1/devices/mean"),
+            (Method::DELETE, "/api/v1/devices/me"),
+            (Method::POST, "/api/v1/devices/me/wants/B1"),
+            (Method::GET, "/api/v1/librivox/search"),
+            (Method::POST, "/api/v1/librivox/books"),
+            (Method::POST, "/api/v1/librivox/books/1/remove"),
+            (Method::POST, "/api/v1/login/librivox"),
+            (Method::DELETE, "/api/v1/queue/1"),
+            (Method::POST, "/api/v1/queue/1/retry"),
+            (Method::POST, "/api/v1/queue/1/move"),
+            (Method::POST, "/api/v1/books/B1/skip"),
+            (Method::POST, "/api/v1/books/B1/unskip"),
+            (Method::POST, "/api/v1/books/B1/forget"),
+            (Method::DELETE, "/api/v1/books/B1"),
+            (Method::POST, "/api/v1/books"),
+            (Method::GET, "/api/v1/books/download"),
+            (Method::PUT, "/api/v1/accounts/a1"),
+            (Method::GET, "/api/v1/accounts/a1/sync"),
+            (Method::POST, "/api/v1/queue"),
+            (Method::GET, "/api/v1/nope"),
+            (Method::GET, "/api/v1"),
         ];
         for (m, p) in denied {
             assert!(!device_may(&m, p), "{m} {p}");

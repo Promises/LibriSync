@@ -255,7 +255,12 @@ Then:
    key is a full admin key: don't give it out.
 3. Give the reviewer the server address and the API key. In the app they choose
    **Settings → Connect to LibriSync Server → Use the API key**; the phone pairs and gets
-   its own device token (the app doesn't keep the key).
+   its own device token (the app doesn't keep the key). Or send one link that shows a
+   pairing QR code to scan with the app's **Scan QR code**:
+   `https://<host>/librisync-review/api/v1/devices/pairing/qr?apikey=<key>` — each time it
+   is opened it shows a fresh code, valid for 10 minutes. (A key in a URL ends up in
+   browser history and proxy logs; on a locked-down demo that only exposes pairing and
+   browsing, and you rotate the key after the review anyway.)
 4. After the review, **regenerate the API key** (Settings → General) and remove the
    reviewer's phone under **Settings → Devices**: a paired phone has its own token, which
    a new API key doesn't revoke.

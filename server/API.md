@@ -100,7 +100,7 @@ With `LIBRISYNC_LOCKDOWN=true`, only a signed-in admin (web UI session) may chan
 anything. The API key and paired devices may still: read the library, books, covers,
 accounts, queue, history, status and events; fetch book files and device plans; get a
 book onto the server (`POST /books/{id}/download`, `POST /books/download`); manage the
-device's own wants; and pair (`POST /devices/pair` with the API key). Everything else —
+device's own wants; pair (`POST /devices/pair` with the API key); and get a pairing QR image (`GET /devices/pairing/qr`, API key only). Everything else —
 sign-ins and account changes, sync, the LibriVox shelf, settings, API-key regeneration,
 notifications, tasks, queue edits, skip/forget, device administration, pairing codes, and
 reading the logs or device list — is refused with
@@ -325,6 +325,7 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is the external URL (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`) when set, else `null` (the UI then uses its own origin plus the URL base). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
+| GET | `/api/v1/devices/pairing/qr` | admin (session or API key — the API key also under lockdown; never a device) | An SVG QR code (`image/svg+xml`, `Cache-Control: no-store`) of `librisync://pair?url=<public address>&code=<fresh code>`. Each request issues a new single-use code (10 min). With `?apikey=` it works as a plain link: open it in a browser, scan it with the app |
 | POST | `/api/v1/devices/pair` | *anon* (the code is the credential) **or** the API key | `{ code, name, platform? }` → `{ deviceId, token }`; or with `X-Api-Key` / `?apikey=` and `{ name, platform? }` (no code). See below |
 | GET | `/api/v1/devices` | admin | → `DeviceView[]` (revoked devices are not listed) |
 | DELETE | `/api/v1/devices/{id}` | admin | revoke → `204`; its token stops working at once (`401`) and its wants are deleted. `404` if unknown or already revoked |

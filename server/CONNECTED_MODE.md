@@ -147,9 +147,13 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
 - **Verify.** Each recorded download's output path is looked up in one tree walk
   (SAF `DocumentsContract` child queries with a projection), else queried directly (it
   may predate a folder change). For a multi-file book (MP3 per chapter, a store zip) the
-  output path is its **first** file, and that is what is checked. Gone → its download
-  state is cleared, like "Mark as not downloaded", **without deleting anything**. A file
-  on storage that can't be checked (lost permission, card removed) is left alone.
+  output path is its **first** file, and that is what is checked. Gone → **reported**.
+  Only a **manual** scan (Settings → Storage → Scan Download Folder, or "Scan again")
+  clears its download state, like "Mark as not downloaded", **without deleting anything**.
+  Automatic runs never clear (`Options.clearMissing` is false for them): clearing a book
+  makes auto-download fetch it again, so a user deleting listened books would otherwise
+  set off a burst of Audible licence requests. A file on storage that can't be checked
+  (lost permission, card removed) is left alone.
 - **Discover.** Audio files no download points at are matched (title / author / series /
   product id in the path; indexed, fine for thousands of files and books) against
   **standalone:** the phone's library, or **connected:** the server's library (JS pages
@@ -160,6 +164,11 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
   books (the same title in two stores), or a book found in two folders, is **reported,
   never guessed**. Files beside a linked book's file (its other chapters) aren't given to
   another book unless they match it strongly. Books being downloaded are skipped.
+  **Books the user cleared** ("Mark as not downloaded", "Remove from phone") are recorded
+  (`reconcile/UserClearedBooks.kt`) and skipped by automatic discovery; a manual scan may
+  relink them (`Options.relinkUserCleared`), and a new download or a hand-picked file
+  removes the record. Before applying anything the run re-reads the download tasks and
+  skips books that started downloading or changed since its snapshot.
 - **Safety.** Never deletes or moves files. An inaccessible folder (no persisted
   permission, missing, partly unlistable) aborts with nothing changed. If more than 25 %
   of recorded downloads (and ≥ 5) would be marked missing in one run, it aborts with
@@ -171,8 +180,9 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
   library sync (JS and `LibrarySyncWorker`); a daily WorkManager job (battery not low;
   connected with the server unreachable → verify only); **Settings → Storage → Scan
   Download Folder**, which shows the summary and, on `mass_missing`, asks "N books no
-  longer found — mark them as not downloaded?" and reruns confirmed. Automatic runs never
-  confirm. Library screens reload after a run that changed something.
+  longer found — mark them as not downloaded?" and reruns confirmed. Automatic runs
+  (including choosing a folder) only report. The Library patches the affected rows in
+  place after a run that changed something; it doesn't reload or lose its scroll position.
 - **Details.** Every run except a refused `busy` one (app or daily worker) overwrites
   `files/last-download-scan.json` (`reconcile/DownloadScanReport.kt`): when, mode
   (`standalone` / `server` / `verifyOnly`), folder, abort reason, counts, and lists of

@@ -1,6 +1,6 @@
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { KeyRound, RefreshCw, Snowflake, Trash2 } from 'lucide-react';
+import { KeyRound, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react';
 import { accountsApi } from '../../api/endpoints';
 import { keys, useProviders } from '../../api/queries';
 import type { AccountPatch, AccountView } from '../../api/types';
@@ -45,6 +45,7 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
   const confirm = useConfirm();
   const providers = useProviders();
   const now = useNow();
+  const navigate = useNavigate();
 
   const locale = account.locale
     ? (providers.data?.find((p) => p.id === account.provider)?.locales.find((l) => l.code === account.locale)?.name ??
@@ -86,6 +87,8 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
   const cooldownMs = account.cooldownUntil ? new Date(account.cooldownUntil).getTime() - now : 0;
   const coolingDown = cooldownMs > 0;
   const isAudible = account.provider === 'audible';
+  /** LibriVox: a shelf of free books, with nothing to sign in to or sync. */
+  const isShelf = account.provider === 'librivox';
 
   const onClearCooldown = async () => {
     const ok = await confirm({
@@ -208,25 +211,33 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
               )}
             </dd>
           </div>
-          <div>
-            <dt>Last sync</dt>
-            <dd>
-              <SyncSummary account={account} now={now} />
-            </dd>
-          </div>
-          <div>
-            <dt>Next sync</dt>
-            <dd title={formatDateTime(account.nextSync)}>
-              {account.syncing
-                ? 'Syncing now'
-                : account.enabled
-                  ? account.nextSync
-                    ? formatRelative(account.nextSync, now)
-                    : '—'
-                  : 'Paused'}
-            </dd>
-          </div>
+          {!isShelf && (
+            <>
+              <div>
+                <dt>Last sync</dt>
+                <dd>
+                  <SyncSummary account={account} now={now} />
+                </dd>
+              </div>
+              <div>
+                <dt>Next sync</dt>
+                <dd title={formatDateTime(account.nextSync)}>
+                  {account.syncing
+                    ? 'Syncing now'
+                    : account.enabled
+                      ? account.nextSync
+                        ? formatRelative(account.nextSync, now)
+                        : '—'
+                      : 'Paused'}
+                </dd>
+              </div>
+            </>
+          )}
         </dl>
+
+        {isShelf && (
+          <p className={styles.muted}>Public-domain books you put on the shelf. There is nothing to sign in to or sync.</p>
+        )}
 
         {account.dailyLicenceCap !== null && (
           <div className={styles.licences}>
@@ -245,26 +256,32 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
         )}
 
         <div className={styles.toggles}>
+          {!isShelf && (
+            <>
+              <Switch
+                label="Scheduled sync"
+                description="Include this account in the regular library sync."
+                checked={account.enabled}
+                disabled={patch.isPending}
+                onChange={(enabled) => patch.mutate({ enabled })}
+              />
+              <Switch
+                label="Download new purchases"
+                description="Queue books bought after the first sync as soon as they appear."
+                checked={account.autoDownloadNew}
+                disabled={patch.isPending}
+                onChange={(autoDownloadNew) => patch.mutate({ autoDownloadNew })}
+              />
+            </>
+          )}
           <Switch
-            label="Scheduled sync"
-            description="Include this account in the regular library sync."
-            checked={account.enabled}
-            disabled={patch.isPending}
-            onChange={(enabled) => patch.mutate({ enabled })}
-          />
-          <Switch
-            label="Download new purchases"
-            description="Queue books bought after the first sync as soon as they appear."
-            checked={account.autoDownloadNew}
-            disabled={patch.isPending}
-            onChange={(autoDownloadNew) => patch.mutate({ autoDownloadNew })}
-          />
-          <Switch
-            label="Back-fill old library"
+            label={isShelf ? 'Download shelf books' : 'Back-fill old library'}
             description={
-              isAudible
-                ? 'Slowly download books owned before the first sync, within the licence budget.'
-                : 'Download books owned before the first sync in the background.'
+              isShelf
+                ? 'Download the books on the shelf in the background, one at a time.'
+                : isAudible
+                  ? 'Slowly download books owned before the first sync, within the licence budget.'
+                  : 'Download books owned before the first sync in the background.'
             }
             checked={account.backfill}
             disabled={patch.isPending}
@@ -283,13 +300,19 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
               Sign in again
             </Button>
           )}
-          <Button
-            icon={<RefreshCw size={16} />}
-            onClick={() => sync.mutate()}
-            loading={sync.isPending || account.syncing}
-          >
-            {account.syncing ? 'Syncing…' : 'Sync now'}
-          </Button>
+          {isShelf ? (
+            <Button icon={<Plus size={16} />} onClick={() => void navigate('/library/librivox')}>
+              Add books
+            </Button>
+          ) : (
+            <Button
+              icon={<RefreshCw size={16} />}
+              onClick={() => sync.mutate()}
+              loading={sync.isPending || account.syncing}
+            >
+              {account.syncing ? 'Syncing…' : 'Sync now'}
+            </Button>
+          )}
         </div>
       </footer>
     </article>

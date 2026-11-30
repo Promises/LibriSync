@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { MutationCache, QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { createBrowserRouter, Navigate, Route, RouterProvider, Routes } from 'react-router';
 import { ApiError, errorMessage, onUnauthorized } from './api/client';
+import { BASE } from './base';
 import { keys, useAuthState } from './api/queries';
 import type { AuthState } from './api/types';
 import { ConfirmProvider } from './components/Confirm';
@@ -14,6 +15,7 @@ import { ActivityPage } from './pages/activity/ActivityPage';
 import { AuthPage } from './pages/auth/AuthPage';
 import { ConnectPage } from './pages/connect/ConnectPage';
 import { LibraryPage } from './pages/library/LibraryPage';
+import { LibrivoxPage } from './pages/librivox/LibrivoxPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { SettingsPage } from './pages/settings/SettingsPage';
 import { SystemPage } from './pages/system/SystemPage';
@@ -94,6 +96,7 @@ function AuthGate() {
       <Route element={<Layout username={auth.data.username} />}>
         <Route index element={<Navigate to="/library" replace />} />
         <Route path="library" element={<LibraryPage />} />
+        <Route path="library/librivox" element={<LibrivoxPage />} />
         <Route path="activity" element={<Navigate to="/activity/queue" replace />} />
         <Route path="activity/:tab" element={<ActivityPage />} />
         <Route path="wanted" element={<WantedPage />} />
@@ -120,7 +123,7 @@ function Root() {
 
 // A data router only so `useBlocker` works (unsaved settings); the routes themselves stay
 // declarative inside AuthGate, which decides between setup, login and the app.
-const router = createBrowserRouter([{ path: '*', element: <Root /> }]);
+const router = createBrowserRouter([{ path: '*', element: <Root /> }], { basename: BASE || '/' });
 
 export function App() {
   const [client] = useState(makeQueryClient);

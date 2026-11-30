@@ -290,6 +290,30 @@ export function ExternalBrowserFlow({ provider, onAdded, defaultLocale }: FlowPr
   );
 }
 
+// ---- LibriVox: no sign-in ------------------------------------------------------------
+
+export function NoSignInFlow({ provider, onAdded }: FlowProps) {
+  const add = useMutation({
+    mutationFn: loginApi.librivox,
+    meta: { silent: true },
+    onSuccess: onAdded,
+  });
+  return (
+    <div className={styles.flow}>
+      <p className={styles.lead}>
+        {provider.name} books are public domain and free; no account needed. LibriSync adds a {provider.name} shelf, and
+        you choose which books go on it.
+      </p>
+      {add.isError && <Banner tone="danger" title={`Could not add ${provider.name}`}>{errorMessage(add.error)}</Banner>}
+      <div className={styles.actions}>
+        <Button variant="primary" loading={add.isPending} onClick={() => add.mutate()}>
+          Add {provider.name}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 // ---- Libro.fm / Chirp: email + password ---------------------------------------------
 
 export function CredentialsFlow({ provider, onAdded, defaultEmail }: FlowProps & { defaultEmail?: string }) {

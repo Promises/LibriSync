@@ -5,6 +5,13 @@ const versionCode = Math.floor(Date.now() / 10000);
 // Use APP_VERSION from environment (set by CI/CD from git tag), or fallback to default
 const version = process.env.APP_VERSION || "0.0.4";
 
+// Connected mode (the app as a client of a LibriSync Server; server/CONNECTED_MODE.md).
+// On in every build — GitHub and Play — unless a build sets ENABLE_SERVER_MODE=false.
+// It decides the JS feature flag, the camera permission (QR pairing) and cleartext HTTP
+// (servers on a LAN address without TLS) together.
+const serverModeRequested = process.env.ENABLE_SERVER_MODE !== 'false';
+const enableServerMode = serverModeRequested;
+
 export default {
   expo: {
     name: "LibriSync",
@@ -38,6 +45,14 @@ export default {
         "POST_NOTIFICATIONS",
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_DATA_SYNC"
+      ],
+      // expo-camera's library manifest always declares CAMERA and RECORD_AUDIO. The camera
+      // only scans the server's pairing QR code, so audio is never needed, and builds that
+      // didn't ask for server mode don't get the camera either. Keyed on the explicit
+      // request, like the cleartext plugin: prebuild sets NODE_ENV=development itself.
+      blockedPermissions: [
+        "android.permission.RECORD_AUDIO",
+        ...(serverModeRequested ? [] : ["android.permission.CAMERA"])
       ]
     },
     web: {
@@ -74,13 +89,28 @@ export default {
         }
       ],
       "expo-secure-store",
+      ...(serverModeRequested
+        ? [["expo-camera", {
+            cameraPermission: "LibriSync uses the camera to scan your LibriSync Server's pairing code.",
+            recordAudioAndroid: false
+          }]]
+        : []),
       "./plugins/withDebugApplicationId",
       "./plugins/withDownloadService",
       "./plugins/withFFmpegKit",
       "./plugins/withReleaseSigning",
       "./plugins/withAbiSplits",
-      "./plugins/withOptionalPortraitScreen",
-      "./plugins/withNdkVersion"
+      ["./plugins/withOptionalFeatures", {
+        features: [
+          "android.hardware.screen.portrait",
+          // The CAMERA permission (QR pairing) makes Play require a camera otherwise.
+          ...(serverModeRequested
+            ? ["android.hardware.camera", "android.hardware.camera.autofocus", "android.hardware.camera.any"]
+            : [])
+        ]
+      }],
+      "./plugins/withNdkVersion",
+      ["./plugins/withServerModeCleartext", { enabled: serverModeRequested }]
     ],
     extra: {
       eas: {
@@ -90,7 +120,9 @@ export default {
       // Override with: EXPO_PUBLIC_ENABLE_DEBUG_SCREEN=true/false
       enableDebugScreen: process.env.EXPO_PUBLIC_ENABLE_DEBUG_SCREEN === 'true' || process.env.NODE_ENV === 'development',
       // Set GITHUB_RELEASE=true during CI/APK builds to enable update checks
-      isGithubRelease: process.env.GITHUB_RELEASE === 'true'
+      isGithubRelease: process.env.GITHUB_RELEASE === 'true',
+      // Connected mode; see enableServerMode above.
+      enableServerMode
     }
   }
 };

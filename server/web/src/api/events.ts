@@ -157,6 +157,21 @@ export function useEvents(): EventStreamStatus {
         if (items) client.setQueryData(keys.health, items);
       });
 
+      // Devices pairing or being revoked, and what they want, show on the Settings
+      // page and as chips on books.
+      source.addEventListener('device', () => {
+        void client.invalidateQueries({ queryKey: keys.devices });
+      });
+
+      source.addEventListener('deviceRemoved', () => {
+        void client.invalidateQueries({ queryKey: keys.devices });
+        lists.invalidate(keys.books);
+      });
+
+      const onWant = () => lists.invalidate(keys.books);
+      source.addEventListener('wantChanged', onWant);
+      source.addEventListener('deviceWant', onWant);
+
       source.addEventListener('task', (e) => {
         const task = parse<ScheduledTask>(e);
         if (task) applyTask(client, task);

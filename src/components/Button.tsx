@@ -118,7 +118,10 @@ function getTextStyle(
   }
 
   // Filled variant - ensure good contrast
-  // Dark text on warning (yellow/orange), white text on others
+  if (state === 'primary' || state === 'info') {
+    return { color: colors.textOnAccent };
+  }
+  // Dark text on warning (yellow/orange), theme text on the remaining fills
   const darkText = state === 'warning';
   return {
     color: darkText ? colors.background : colors.textPrimary,
@@ -139,7 +142,8 @@ function getLoaderColor(variant: ButtonVariant, state: ButtonState, colors: Colo
     return stateColors[state];
   }
 
-  // Filled variant
+  // Filled variant: the spinner matches the text colour
+  if (state === 'primary' || state === 'info') return colors.textOnAccent;
   return state === 'warning' ? colors.background : colors.textPrimary;
 }
 

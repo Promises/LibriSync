@@ -1,6 +1,7 @@
+import { BASE } from '../base';
 import type { ApiErrorCode } from './types';
 
-export const API_BASE = '/api/v1';
+export const API_BASE = `${BASE}/api/v1`;
 
 /**
  * A non-2xx response. `error` is the server's machine code when it sent one;

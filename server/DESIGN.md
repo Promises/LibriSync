@@ -3,7 +3,8 @@
 A self-hosted, *arr-style daemon that keeps a local copy of every audiobook a user has
 bought on Audible, Libro.fm and Chirp. It syncs each account's library on a schedule,
 downloads new purchases promptly, back-fills the existing library slowly enough not to
-trip Audible's licence throttle, and hands finished books to Audiobookshelf.
+trip Audible's licence throttle, and hands finished books to Audiobookshelf. It also keeps
+a shelf of public-domain LibriVox books the user picks (see "LibriVox").
 
 It is a **separate product built on the same Rust core** as the LibriSync app, not a fork:
 `server/` is its own crate that depends on `native/rust-core` by path, so every Audible
@@ -36,7 +37,7 @@ app and the iOS port):
 | Path | What |
 |---|---|
 | `/config/librisync.db` | the rust-core database (Accounts, Books, …) — same schema as the app |
-| `/config/server.db` | server-only state: settings, users, sessions, queue, history, cooldowns, notifications |
+| `/config/server.db` | server-only state: settings, users, sessions, queue, history, cooldowns, notifications, paired devices and their wants |
 | `/config/logs/` | rolling log files |
 | `/config/work/` | per-book scratch dirs (`work/<queue id>/`); partial downloads resume from here |
 | `/audiobooks` | the library root (`LIBRISYNC_LIBRARY_DIR`) |
@@ -44,6 +45,10 @@ app and the iOS port):
 Env: `LIBRISYNC_CONFIG_DIR` (default `/config`), `LIBRISYNC_LIBRARY_DIR` (default
 `/audiobooks`), `LIBRISYNC_PORT` (default `8383`), `LIBRISYNC_BIND` (default `0.0.0.0`),
 `LIBRISYNC_LOG` (default `info`), `FFMPEG_PATH` / `FFPROBE_PATH` (default from `PATH`),
+`LIBRISYNC_URL_BASE` (default empty: served at the root), `LIBRISYNC_TRUSTED_PROXIES`
+(default empty: trust nobody's `X-Forwarded-*`), `LIBRISYNC_APPLICATION_URL` (overrides the
+External URL setting; an invalid value is logged and ignored), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
+start-up),
 `PUID`/`PGID`/`UMASK`/`TZ` (entrypoint only).
 
 The core DB keeps the core's own schema untouched. Server state lives in `server.db` with
@@ -63,6 +68,8 @@ its own migrations, so the server can never break the app's schema or vice versa
   sign-in URL, the user signs in and pastes the final `/ap/maplanding?...` URL back. The
   PKCE verifier and serial live in memory for the 15-minute session.
 - **Libro.fm / Chirp:** email + password through `Provider::login`.
+- **LibriVox:** no sign-in. `POST /login/librivox` creates the `librivox` account (the
+  shelf); see "LibriVox".
 - **No import from the app.** The app has no account export, and sharing one device
   registration between the phone and the server would make two clients present as one
   device. The server registers its own device through the code sign-in instead.
@@ -107,6 +114,10 @@ Two books whose folder template renders the same folder never share it: when the
 is already recorded for another book (`downloads`) or in use by another book's queue
 item, ` [<book id>]` is appended to the last component, and the chosen folder is recorded
 on the queue row.
+
+At most one LibriVox item is planning or running at a time, whatever
+`downloads.concurrency` says: its files come from archive.org, a volunteer-run service.
+The others wait with a `waitingReason` saying so; other stores keep using the free slots.
 
 ### Audible licence pacing (the point of the whole thing)
 
@@ -163,6 +174,30 @@ that haven't started are removed from the queue (when the switch is turned off, 
 every back-fill pass). A manual download is still allowed; if Audible refuses it, the
 normal title backoff applies.
 
+## LibriVox
+
+LibriVox books are public domain and free: no sign-in, no purchase library. rust-core's
+`providers::librivox` holds the catalogue client (LibriVox's JSON feed API; links resolved
+through the book page's feed link or archive.org's item metadata) and the plan: one plain
+MP3 part per section with `join_parts`, a chapter per section. The pipeline joins them
+into one AAC M4B (chapter times taken from the files, titles from the sections) or, for
+MP3 output, cuts the joined MP3 back into one file per section without re-encoding.
+
+On the server the `librivox` account is a **shelf**. It is created by `POST
+/login/librivox` (or implicitly by adding a book), with its baseline set at once, since
+there is nothing to sync; a sync of it changes nothing and records no history. Books are
+put on it by `POST /librivox/books` (ids or links; the web UI's search and paste list) or
+by `LIBRISYNC_LIBRIVOX_SEED` at start-up, and are then ordinary library books: wanted by
+back-fill (three queued at a time, as for other DRM-free stores, run one at a time),
+downloadable by hand, skippable. Removing one from the shelf unlinks it
+(`BookAccounts.is_deleted`), drops its queue item and download record, and leaves its files
+alone. The catalogue sits behind a `Catalog` trait so the shelf is tested against
+fixtures, without the network.
+
+Seeding is idempotent and cheap to repeat: a bare id already on the shelf is skipped
+before any request; links are resolved (one request) and then checked. Failures are
+logged per entry and never stop the server.
+
 ## Output layout
 
 Default folder template (Audiobookshelf-friendly, one folder per book, never a loose
@@ -195,18 +230,62 @@ secret entered again, so a stored secret can never be redirected to another serv
 
 - First start with no user: the UI shows a setup page that creates the admin
   user (argon2 hash; at most two hashes run at once, so a login flood queues rather than
-  exhausting CPU and memory). Sessions are an `HttpOnly`, `SameSite=Lax` cookie backed
-  by the `sessions` table.
+  exhausting CPU and memory). Setup needs the **one-time setup code** the server prints to
+  its log at start-up (16 characters, in memory only, new on every start, spent by setup),
+  so whoever reaches a fresh server first over the internet can't claim it. There is no
+  loopback exemption: behind a reverse proxy on the same host every request comes from
+  loopback, and a proxy that doesn't add `X-Forwarded-For` would make the internet look
+  local. Sessions are an `HttpOnly`, `SameSite=Lax` cookie backed by the `sessions` table,
+  scoped to the URL base and `Secure` when the request came over HTTPS through a trusted
+  proxy.
+- **URL base** (`LIBRISYNC_URL_BASE`, the *arr "URL Base"): the reverse proxy passes
+  `/librisync/…` through unchanged; the server strips the base before routing, so every
+  route is the same as at the root, and answers `404` outside it. The UI is built with
+  relative asset paths and `index.html` is rewritten when served (absolute asset paths
+  under the base, plus `<meta name="librisync-base">` for the router, API client, event
+  stream and covers) — no `<base href>`, which would break the in-page `#section` links.
+- **Trusted proxies** (`LIBRISYNC_TRUSTED_PROXIES`, IPs/CIDRs, default none): only when the
+  TCP peer is one is `X-Forwarded-For` (right-most entry that isn't a trusted proxy) /
+  `X-Real-IP` taken as the client address and `X-Forwarded-Proto` / `X-Forwarded-Host`
+  believed (cookie `Secure`, CSRF host check, the pairing QR's address; device-plan URLs
+  are server-relative and don't depend on them). Forwarding headers from
+  an untrusted peer are ignored, with a one-time log warning naming the peer.
+- **Failed credentials** (`authlimit.rs`, in memory): per client address and kind of
+  credential, 5 free failures an hour, then waits of 1 s doubling to 60 s between attempts,
+  and a 15-minute lockout at 20; a successful sign-in clears the address. Per user name,
+  against spread-out guessing: once a name has 10 failures in the hour, only addresses
+  that have failed for it are slowed (one try per 15 minutes) — a fresh address, i.e. the
+  real admin, is never held back, so the limiter can't be turned into a lockout of the
+  admin. Wrong pairing codes are also capped at 100 per 10 minutes server-wide (a large
+  botnet still has ~1e-9 chance per code). Each failure is logged at WARN in a fixed,
+  fail2ban-friendly form (`Failed login for user '<u>' from <ip>`, `Invalid API key from
+  <ip>`, `Invalid device token from <ip>`, `Invalid pairing code from <ip>`, `Invalid setup
+  code from <ip>`); user names are stripped of quotes and control characters first.
+- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. Request
+  bodies are capped at 1 MiB.
 - CSRF: a cookie-authenticated request other than GET/HEAD must carry `Sec-Fetch-Site:
   same-origin` (or `none`), or, from a browser that doesn't send it, an `Origin` matching
   `Host` / `X-Forwarded-Host`. API-key requests are exempt (browsers never add the key).
   Request bodies must be `application/json`.
 - The API key (generated on first start, shown under Settings → General) authenticates
   `X-Api-Key` or `?apikey=`. `GET /ping` is anonymous.
+- **Device tokens** (connected mode, `CONNECTED_MODE.md`): each paired phone has its own
+  256-bit bearer token, stored only as a SHA-256 hash and revocable on its own. A token is
+  obtained once, with a one-time pairing code (8 characters, 10 minutes, single use; also
+  only hashed) or by presenting the API key to `POST /devices/pair`. Wrong codes and keys
+  are limited per client address as above, plus the server-wide cap on wrong codes, so a
+  code can't be guessed in its lifetime (31^8 codes). A token can use the
+  API except what would let a lost phone take over the server: the password, the API key
+  (regenerating it, and reading it — `GET /settings` masks it for devices), device
+  administration and `PUT /settings`. Bearer requests skip the CSRF check (browsers never
+  attach them). The token travels in device plans' download headers, so the phone's
+  engine authenticates file downloads the same way; files are served only from the book's
+  recorded folder inside the library, after canonicalising (no `..`, no symlink escapes).
 - Account credentials live in `librisync.db` in `/config`. That volume is the secret;
   the README says so.
 
 ## Non-goals (for now)
 
-LibriVox (not behind the Rust provider abstraction yet), Widevine/xHE-AAC, multi-user,
+Widevine/xHE-AAC, multi-user,
 uploading to Audiobookshelf over its API, Postgres.

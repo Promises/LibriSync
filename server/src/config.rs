@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+use crate::net::{self, TrustedProxies};
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub config_dir: PathBuf,
@@ -15,8 +17,42 @@ pub struct Config {
     pub log_override: Option<String>,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    /// Public URL of this instance for notification payloads (`applicationUrl`).
-    pub application_url: String,
+    /// `LIBRISYNC_APPLICATION_URL`, normalised: the public URL of this instance. When set
+    /// it overrides the `general.externalUrl` setting (see [`crate::state::App::external_url`]).
+    pub application_url: Option<String>,
+    /// `LIBRISYNC_URL_BASE`, normalised: `""` (root) or `/librisync`. Every route is
+    /// served under it.
+    pub url_base: String,
+    /// `LIBRISYNC_TRUSTED_PROXIES`: peers whose `X-Forwarded-*` headers are believed.
+    pub trusted_proxies: TrustedProxies,
+    /// `LIBRISYNC_LIBRIVOX_SEED`: LibriVox books to put on the shelf at start-up (ids or
+    /// links, comma or newline separated, or `@/path/to/file`). See `librivox::parse_seed`.
+    pub librivox_seed: Option<String>,
+    /// `LIBRISYNC_LOCKDOWN=true`: only a signed-in admin (web UI session) may change
+    /// anything; the API key and paired devices are limited to browsing, downloading and
+    /// getting books onto the server. For a demo / review instance. See
+    /// [`crate::auth::lockdown_may`].
+    pub lockdown: bool,
+    /// Problems with the environment that didn't stop start-up, for the log once it is up.
+    pub startup_warnings: Vec<String>,
+}
+
+/// `LIBRISYNC_APPLICATION_URL`, normalised. An invalid one is ignored with a warning
+/// rather than refusing to start: it only shapes links (the pairing QR, notifications),
+/// for which the setting or the address a request came in on serve instead. The value
+/// itself is not repeated, as it may carry a password.
+fn application_url(raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(raw) = raw else { return (None, None) };
+    match net::normalize_external_url(raw) {
+        Ok(url) => (url, None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "Ignoring LIBRISYNC_APPLICATION_URL: it {e}. Links use Settings → General → External URL, \
+                 or the address each request came in on, instead."
+            )),
+        ),
+    }
 }
 
 impl Config {
@@ -30,6 +66,7 @@ impl Config {
             Some(b) => b.parse().with_context(|| format!("LIBRISYNC_BIND is not an IP address: {b}"))?,
             None => IpAddr::from([0, 0, 0, 0]),
         };
+        let (application_url, url_warning) = application_url(var("LIBRISYNC_APPLICATION_URL").as_deref());
         Ok(Self {
             config_dir: PathBuf::from(var("LIBRISYNC_CONFIG_DIR").unwrap_or_else(|| "/config".into())),
             library_dir: PathBuf::from(
@@ -40,7 +77,16 @@ impl Config {
             log_override: var("LIBRISYNC_LOG"),
             ffmpeg: PathBuf::from(var("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into())),
             ffprobe: PathBuf::from(var("FFPROBE_PATH").unwrap_or_else(|| "ffprobe".into())),
-            application_url: var("LIBRISYNC_APPLICATION_URL").unwrap_or_default(),
+            application_url,
+            url_base: net::normalize_url_base(&var("LIBRISYNC_URL_BASE").unwrap_or_default())?,
+            trusted_proxies: TrustedProxies::parse(&var("LIBRISYNC_TRUSTED_PROXIES").unwrap_or_default())?,
+            librivox_seed: var("LIBRISYNC_LIBRIVOX_SEED"),
+            lockdown: match var("LIBRISYNC_LOCKDOWN").as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("false" | "0" | "no" | "off") => false,
+                Some("true" | "1" | "yes" | "on") => true,
+                Some(other) => anyhow::bail!("LIBRISYNC_LOCKDOWN must be true or false, not {other:?}"),
+            },
+            startup_warnings: url_warning.into_iter().collect(),
         })
     }
 
@@ -61,7 +107,7 @@ impl Config {
     }
 
     /// The address the healthcheck subcommand should reach: loopback when bound to all
-    /// interfaces, the bind address otherwise.
+    /// interfaces, the bind address otherwise; with the URL base.
     pub fn local_url(&self) -> String {
         let host = if self.bind.is_unspecified() {
             match self.bind {
@@ -74,6 +120,25 @@ impl Config {
                 IpAddr::V6(a) => format!("[{a}]"),
             }
         };
-        format!("http://{host}:{}", self.port)
+        format!("http://{host}:{}{}", self.port, self.url_base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_application_url_is_ignored_with_a_warning() {
+        assert_eq!(application_url(None), (None, None));
+        assert_eq!(application_url(Some("https://books.example.com/librisync/")).0.as_deref(), Some("https://books.example.com/librisync"));
+        assert_eq!(application_url(Some("https://books.example.com")).1, None);
+        for bad in ["books.example.com", "ftp://books.example.com", "https://user:secret@books.example.com"] {
+            let (url, warning) = application_url(Some(bad));
+            assert_eq!(url, None, "{bad}");
+            let warning = warning.expect("a warning");
+            assert!(warning.starts_with("Ignoring LIBRISYNC_APPLICATION_URL: it must"), "{warning}");
+            assert!(!warning.contains("secret"), "the value is not logged: {warning}");
+        }
     }
 }

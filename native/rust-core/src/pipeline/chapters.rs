@@ -53,6 +53,24 @@ pub(crate) fn normalise(chapters: Vec<Chapter>) -> Vec<Chapter> {
         .collect()
 }
 
+/// For a joined plan with exactly one chapter per part: the plan's titles, timed by the
+/// parts' probed durations (`durations[i]` for part `i`) instead of the store's figures.
+/// `None` when the counts differ or a duration is unknown — the plan's own times are
+/// then used as they are.
+pub(crate) fn retime_per_part(chapters: &[PlanChapter], durations: &[Option<u64>]) -> Option<Vec<Chapter>> {
+    if chapters.is_empty() || chapters.len() != durations.len() {
+        return None;
+    }
+    let mut cursor = 0u64;
+    let mut out = Vec::with_capacity(chapters.len());
+    for (chapter, duration) in chapters.iter().zip(durations) {
+        let length = (*duration)?;
+        out.push(Chapter { title: chapter.title.clone(), start_ms: cursor, end_ms: cursor + length });
+        cursor += length;
+    }
+    Some(normalise(out))
+}
+
 /// Escape a value for an FFMETADATA file: `=`, `;`, `#`, `\` and newline are prefixed
 /// with a backslash. Carriage returns and NULs are dropped — they have no escaped form.
 pub(crate) fn escape_ffmetadata(value: &str) -> String {
@@ -147,6 +165,19 @@ mod tests {
         assert_eq!(chapter_file_name(3, 150, "Three"), "003 - Three.mp3");
         assert_eq!(chapter_file_name(150, 150, "Last"), "150 - Last.mp3");
         assert_eq!(chapter_file_name(4, 10, "  ?? "), "04 - Chapter 4.mp3");
+    }
+
+    #[test]
+    fn per_part_chapters_take_the_probed_durations() {
+        let plan = |t: &str, s, e| PlanChapter { title: t.into(), start_ms: s, end_ms: e };
+        let chapters = [plan("One", 0, 60_000), plan("Two", 60_000, 120_000)];
+        assert_eq!(
+            retime_per_part(&chapters, &[Some(60_400), Some(59_000)]),
+            Some(vec![ch("One", 0, 60_400), ch("Two", 60_400, 119_400)])
+        );
+        assert_eq!(retime_per_part(&chapters, &[Some(1), None]), None, "an unknown duration");
+        assert_eq!(retime_per_part(&chapters, &[Some(1)]), None, "not one chapter per part");
+        assert_eq!(retime_per_part(&[], &[]), None);
     }
 
     #[test]

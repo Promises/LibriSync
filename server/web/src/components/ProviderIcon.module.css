@@ -45,6 +45,11 @@
   color: var(--color-special-fg);
 }
 
+.librivox {
+  background: var(--color-success-bg);
+  color: var(--color-success-fg);
+}
+
 .letter {
   font-family: var(--font-serif);
   font-style: italic;

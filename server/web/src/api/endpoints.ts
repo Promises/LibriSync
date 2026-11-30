@@ -9,9 +9,13 @@ import type {
   BookView,
   BulkDownloadResult,
   Credentials,
+  SetupRequest,
   DeviceCodeSession,
+  DeviceView,
   ExternalLoginSession,
   HealthItem,
+  LibrivoxAddResult,
+  LibrivoxBook,
   HistoryItem,
   HistoryQuery,
   LogLevel,
@@ -21,6 +25,7 @@ import type {
   NotificationTestResult,
   Page,
   PageParams,
+  PairingCode,
   ProviderInfo,
   QueueItem,
   QueuePriority,
@@ -44,7 +49,7 @@ export const systemApi = {
 
 export const authApi = {
   state: () => request<AuthState>('/auth/state'),
-  setup: (body: Credentials) => request<void>('/auth/setup', { method: 'POST', body }),
+  setup: (body: SetupRequest) => request<void>('/auth/setup', { method: 'POST', body }),
   login: (body: Credentials) => request<void>('/auth/login', { method: 'POST', body }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   changePassword: (body: { currentPassword: string; newPassword: string }) =>
@@ -86,6 +91,7 @@ export const loginApi = {
     }),
   credentials: (body: { provider: 'librofm' | 'chirp'; email: string; password: string }) =>
     request<AccountView>('/login/credentials', { method: 'POST', body }),
+  librivox: () => request<AccountView>('/login/librivox', { method: 'POST' }),
 };
 
 function bookQuery(q: BookQuery) {
@@ -118,6 +124,13 @@ export const booksApi = {
   wanted: (q: PageParams) => request<WantedPage>('/wanted', { query: q }),
 };
 
+export const librivoxApi = {
+  search: (q: string, limit = 20) => request<LibrivoxBook[]>('/librivox/search', { query: { q, limit } }),
+  add: (refs: string[], download: boolean) =>
+    request<LibrivoxAddResult>('/librivox/books', { method: 'POST', body: { refs, download } }),
+  remove: (bookId: string) => request<void>(`/librivox/books/${seg(bookId)}/remove`, { method: 'POST' }),
+};
+
 export const queueApi = {
   list: () => request<QueueItem[]>('/queue'),
   cancel: (id: string) => request<void>(`/queue/${seg(id)}`, { method: 'DELETE' }),
@@ -138,6 +151,12 @@ export const settingsApi = {
   put: (body: Settings) => request<Settings>('/settings', { method: 'PUT', body }),
   regenerateApiKey: () =>
     request<{ apiKey: string }>('/settings/api-key/regenerate', { method: 'POST' }),
+};
+
+export const devicesApi = {
+  list: () => request<DeviceView[]>('/devices'),
+  createPairing: () => request<PairingCode>('/devices/pairing', { method: 'POST' }),
+  revoke: (id: string) => request<void>(`/devices/${seg(id)}`, { method: 'DELETE' }),
 };
 
 export const notificationsApi = {

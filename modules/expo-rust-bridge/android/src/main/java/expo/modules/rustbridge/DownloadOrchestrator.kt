@@ -16,6 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import androidx.documentfile.provider.DocumentFile
 import android.net.Uri
+import expo.modules.rustbridge.reconcile.UserClearedBooks
 
 /**
  * Download Orchestrator - Manages the complete download → conversion pipeline
@@ -126,6 +127,10 @@ class DownloadOrchestrator(
         if (plan.joinParts && plan.parts.any { it !is DownloadPart.PlainPart }) {
             throw Exception("A joined download plan must contain only plain parts ($asin)")
         }
+        // The id and the file names become cache paths.
+        PlanSafety.requireSafe(asin, plan)
+        // Downloading it again: no longer a book the user marked not downloaded.
+        UserClearedBooks.remove(context, asin)
         if (plan.chapters.isNotEmpty()) planChapters[asin] = plan.chapters
         return enqueuePlanPart(asin, title, plan, 0, outputDirectory)
     }

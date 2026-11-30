@@ -42,6 +42,19 @@ class AudioProgressTest {
     }
 
     @Test
+    fun copyStreamWithProgress_fastCopyIsThrottledButEndsAtHundred() {
+        // An in-memory copy finishes in well under the report interval: only the first
+        // percent and the final 100% may be reported, not one call per percent.
+        val data = ByteArray(30_000_000) { 3 }
+        val reports = mutableListOf<Int>()
+        copyStreamWithProgress(ByteArrayInputStream(data), ByteArrayOutputStream(), data.size.toLong()) { pct, _ ->
+            reports.add(pct)
+        }
+        assertEquals(100, reports.last())
+        assertTrue("expected a throttled handful of reports, got ${reports.size}", reports.size <= 5)
+    }
+
+    @Test
     fun copyStreamWithProgress_unknownTotal_noProgressButStillCopies() {
         val data = ByteArray(1000) { 7 }
         val out = ByteArrayOutputStream()

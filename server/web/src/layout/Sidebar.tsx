@@ -17,6 +17,7 @@ import {
   type LucideProps,
 } from 'lucide-react';
 import { authApi } from '../api/endpoints';
+import { asset } from '../base';
 import type { EventStreamStatus } from '../api/events';
 import { keys, useAccounts, useQueue, useSystemStatus } from '../api/queries';
 import type { AuthState, HealthItem } from '../api/types';
@@ -119,7 +120,7 @@ export function Sidebar({
   return (
     <aside id={id} className={open ? `${styles.sidebar} ${styles.open}` : styles.sidebar} aria-label="Main">
       <div className={styles.brand}>
-        <img src="/favicon.svg" alt="" width={32} height={32} className={styles.logo} />
+        <img src={asset('favicon.svg')} alt="" width={32} height={32} className={styles.logo} />
         <div className={styles.brandText}>
           <span className={styles.brandName}>LibriSync</span>
           <span className={styles.brandSub}>Server{status.data ? ` · v${status.data.version}` : ''}</span>

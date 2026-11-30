@@ -9,7 +9,9 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
 import expo.modules.rustbridge.ExpoRustBridgeModule
-import expo.modules.rustbridge.ExistingDownloadScanner
+import expo.modules.rustbridge.DownloadDirectorySettings
+import expo.modules.rustbridge.reconcile.DownloadReconciler
+import expo.modules.rustbridge.ServerModeState
 import expo.modules.rustbridge.tasks.BackgroundTaskManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -76,12 +78,23 @@ class LibrarySyncWorker(
         try {
             Log.d(TAG, "Library sync worker started")
 
+            // Connected to a LibriSync Server: the server syncs the store accounts and the
+            // phone's own copies are paused. Success, not failure — nothing is wrong, and
+            // the periodic schedule should simply carry on for after a disconnect.
+            if (ServerModeState.isStandalonePaused(applicationContext)) {
+                Log.d(TAG, "Connected to a LibriSync Server; phone library sync is paused")
+                return@withContext Result.success()
+            }
+
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database
+            // Load account from SQLite database. Scoped to Audible: this worker syncs
+            // through the Audible-only nativeSyncLibraryPage, so another provider's
+            // account (or the LibriSync Server's) must never reach it.
             val getAccountParams = JSONObject().apply {
                 put("db_path", dbPath)
+                put("provider", "audible")
             }
             val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
             val accountResultObj = JSONObject(accountResultJson)
@@ -198,20 +211,19 @@ class LibrarySyncWorker(
 
             Log.d(TAG, "Library sync complete: $totalItemsSynced items ($totalItemsAdded added, $totalItemsUpdated updated)")
 
-            val downloadDirectory = ExistingDownloadScanner.getSavedDownloadDirectory(applicationContext)
-            if (!downloadDirectory.isNullOrBlank()) {
+            // Reconcile the download folder against the freshly synced library: link files
+            // already there, report ones deleted. An automatic run never marks books not
+            // downloaded (auto-download below would fetch them all again); only the user's
+            // own scan does. Changes nothing if the folder is unreadable.
+            if (DownloadDirectorySettings.get(applicationContext) != null) {
                 try {
-                    val scanResult = ExistingDownloadScanner.scan(applicationContext, dbPath, downloadDirectory)
-                    Log.d(
-                        TAG,
-                        "Existing download scan complete: ${scanResult.booksLinked} linked, " +
-                            "${scanResult.booksAlreadyLinked} already linked, ${scanResult.filesUnmatched} unmatched"
-                    )
+                    val result = DownloadReconciler.reconcile(applicationContext, dbPath, null, null)
+                    Log.d(TAG, "Download folder reconcile after sync: ${result.summary()}")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Existing download scan failed after successful library sync", e)
+                    Log.w(TAG, "Download folder reconcile failed after successful library sync", e)
                 }
             } else {
-                Log.d(TAG, "No download directory configured; skipping existing download scan")
+                Log.d(TAG, "No download directory configured; skipping download folder reconcile")
             }
 
             // Let auto-download react to the freshly synced library. This is the WorkManager

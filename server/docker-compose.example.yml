@@ -16,6 +16,9 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Etc/UTC
+      # Behind a reverse proxy under a sub-path (README "Behind nginx"):
+      # - LIBRISYNC_URL_BASE=/librisync
+      # - LIBRISYNC_TRUSTED_PROXIES=172.16.0.0/12
     volumes:
       - ./config:/config
       - /path/to/audiobooks:/audiobooks

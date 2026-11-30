@@ -3919,6 +3919,65 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSetBoo
         .into_raw()
 }
 
+/// Record a LibriSync Server book in the phone DB, as a download through the
+/// `librisync` provider would (connected mode's download folder reconcile, which links
+/// files already on the phone to server books).
+///
+/// # Arguments (JSON string)
+/// ```json
+/// {
+///   "db_path": "/data/data/.../audible.db",
+///   "account_id": "librisync:<deviceId>",
+///   "book": { "id": "B07NP9L44Y", "title": "…", "authors": ["…"], "provider": "audible" }
+/// }
+/// ```
+///
+/// # Returns (JSON)
+/// ```json
+/// { "success": true, "data": { "recorded": true } }
+/// ```
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRecordServerBook(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            db_path: String,
+            account_id: String,
+            book: serde_json::Value,
+        }
+
+        match (move || -> crate::Result<String> {
+            let params_str = params_str_result?;
+            let params: Params = serde_json::from_str(&params_str)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+
+            RUNTIME.block_on(async {
+                let db = crate::storage::Database::new(&params.db_path).await?;
+                crate::providers::librisync::record_server_book(
+                    &db,
+                    params.book,
+                    &params.account_id,
+                )
+                .await?;
+                Ok(success_response(serde_json::json!({"recorded": true})))
+            })
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Clear all library data (for testing)
 ///
 /// # Arguments (JSON string)

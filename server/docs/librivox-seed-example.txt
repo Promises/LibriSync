@@ -1,0 +1,19 @@
+# LibriVox books for a demo or review instance (LIBRISYNC_LIBRIVOX_SEED=@/config/seed.txt).
+#
+# One LibriVox id or link per line; "#" starts a comment. Ids and titles checked against
+# the LibriVox API on 2026-11-30. All public domain, read by LibriVox volunteers.
+# Short ones first, so the demo has finished books within minutes (about 64 h in all).
+
+397        # The Raven, Edgar Allan Poe (10 min, 1 section)
+391        # The Gift of the Magi, O. Henry (13 min, 1 section)
+421        # The Happy Prince and Other Tales, Oscar Wilde (1 h 42 min)
+527        # The Metamorphosis, Franz Kafka (2 h 34 min)
+200        # Alice's Adventures in Wonderland, Lewis Carroll (3 h)
+140        # A Christmas Carol, Charles Dickens (3 h 14 min)
+158        # The Call of the Wild, Jack London (3 h 24 min)
+332        # The Wonderful Wizard of Oz, L. Frank Baum (3 h 45 min)
+https://librivox.org/the-time-machine-by-hg-wells/   # The Time Machine, H. G. Wells (4 h 9 min)
+449        # Treasure Island, Robert Louis Stevenson (7 h 30 min)
+381        # Frankenstein, Mary Shelley (8 h 17 min)
+314        # The Adventures of Sherlock Holmes, Arthur Conan Doyle (10 h 18 min)
+https://librivox.org/pride-and-prejudice-by-jane-austen/   # Pride and Prejudice, Jane Austen (13 h 7 min)

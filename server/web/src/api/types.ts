@@ -31,6 +31,8 @@ export type SystemStatus = {
   books: number;
   downloaded: number;
   queued: number;
+  /** LIBRISYNC_LOCKDOWN: changes need the web UI admin; this key/device is limited. */
+  lockdown?: boolean;
 };
 
 export type HealthType = 'ok' | 'notice' | 'warning' | 'error';
@@ -70,12 +72,15 @@ export type AuthState = {
 };
 
 export type Credentials = { username: string; password: string };
+/** `POST /auth/setup`: `setupCode` is the one-time code printed in the server log. */
+export type SetupRequest = Credentials & { setupCode: string };
 
 // ---- Providers ---------------------------------------------------------------------
 
-export type ProviderId = 'audible' | 'librofm' | 'chirp';
+export type ProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
 
-export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials';
+/** `none`: no sign-in (LibriVox: `POST /login/librivox` adds the shelf). */
+export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials' | 'none';
 
 export type OutputFormat = 'm4b' | 'mp3';
 
@@ -172,11 +177,54 @@ export type BookView = {
   downloadedAt: Timestamp | null;
   lastError: string | null;
   backoffUntil: Timestamp | null;
+  /** Paired devices waiting for this book ("server + phone"). */
+  wantedBy: WantedBy[];
 };
+
+export type WantedBy = { deviceId: string; name: string };
 
 export type BookDetail = BookView & {
   description: string;
   history: HistoryItem[];
+};
+
+// ---- LibriVox shelf ----------------------------------------------------------------
+
+/** A LibriVox catalogue entry (`GET /librivox/search`). */
+export type LibrivoxBook = {
+  /** The LibriVox id ("817"). */
+  id: string;
+  /** Its library book id, `librivox_<id>`. */
+  bookId: string;
+  title: string;
+  authors: string[];
+  readers: string[];
+  description: string;
+  language: string;
+  lengthMinutes: number;
+  sections: number;
+  coverUrl: string | null;
+  librivoxUrl: string | null;
+  inLibrary: boolean;
+};
+
+export type LibrivoxRefResult = {
+  ref: string;
+  status: 'added' | 'alreadyInLibrary' | 'failed';
+  bookId: string | null;
+  title: string | null;
+  message: string | null;
+  /** Queued for download by this request. */
+  queued: boolean;
+};
+
+/** `POST /librivox/books`. */
+export type LibrivoxAddResult = {
+  added: BookView[];
+  alreadyInLibrary: string[];
+  failed: { ref: string; message: string }[];
+  /** One per reference, in the order sent. */
+  results: LibrivoxRefResult[];
 };
 
 export type BookSort = 'title' | 'author' | 'added' | 'purchased' | 'released';
@@ -305,6 +353,10 @@ export type Settings = {
     /** Read-only. */
     apiKey: string;
     logLevel: ServerLogLevel;
+    /** The address phones and links use to reach this server; null = this browser's. */
+    externalUrl: string | null;
+    /** Read-only: LIBRISYNC_APPLICATION_URL is set and overrides externalUrl. */
+    externalUrlFromEnv: boolean;
   };
   media: {
     /** Read-only (env). */
@@ -400,6 +452,23 @@ export type AbsLibrary = { id: string; name: string; folders: string[] };
 /** The value the server returns in place of a stored secret; sending it back keeps it. */
 export const SECRET_MASK = '********';
 
+// ---- Devices (connected mode) ------------------------------------------------------
+
+export type DeviceView = {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: Timestamp;
+  lastSeen: Timestamp | null;
+};
+
+export type PairingCode = {
+  code: string;
+  expiresAt: Timestamp;
+  /** LIBRISYNC_APPLICATION_URL when set; otherwise the QR uses the browser's origin. */
+  url: string | null;
+};
+
 // ---- Errors ------------------------------------------------------------------------
 
 export type ApiErrorCode =
@@ -412,4 +481,6 @@ export type ApiErrorCode =
   | 'license_throttled'
   | 'account_cooldown'
   | 'provider_error'
+  | 'rate_limited'
+  | 'not_on_server'
   | 'internal';

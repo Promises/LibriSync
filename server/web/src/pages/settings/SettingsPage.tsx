@@ -20,6 +20,7 @@ import {
   SECTIONS,
   type SetField,
 } from './SettingsSections';
+import { DevicesCard } from './DevicesCard';
 import { PasswordCard } from './PasswordCard';
 import { validateSettings, type FieldErrors } from './validate';
 import styles from './SettingsPage.module.css';
@@ -139,6 +140,9 @@ function SettingsForm({ saved }: { saved: Settings }) {
             </li>
           ))}
           <li>
+            <a href="#devices">Devices</a>
+          </li>
+          <li>
             <a href="#password">Password</a>
           </li>
         </ul>
@@ -183,6 +187,7 @@ function SettingsForm({ saved }: { saved: Settings }) {
         )}
       </form>
       <div className={styles.after}>
+        <DevicesCard />
         <PasswordCard />
       </div>
     </div>

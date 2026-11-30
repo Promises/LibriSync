@@ -1,22 +1,28 @@
 //! LibriSync Server: a self-hosted daemon that syncs purchased audiobook libraries
-//! (Audible, Libro.fm, Chirp), downloads new purchases, back-fills the rest at a pace
-//! Audible tolerates, and hands books to Audiobookshelf. See DESIGN.md and API.md.
+//! (Audible, Libro.fm, Chirp) plus a shelf of public-domain LibriVox books, downloads
+//! new purchases, back-fills the rest at a pace Audible tolerates, and hands books to
+//! Audiobookshelf. See DESIGN.md and API.md.
 
 mod accounts;
 mod api;
 mod auth;
+mod authlimit;
 mod backfill;
 mod books;
 mod config;
 mod covers;
 mod db;
+mod devices;
 mod error;
 mod events;
 mod executor;
+mod files;
 mod health;
 mod history;
+mod librivox;
 mod logging;
 mod login;
+mod net;
 mod notify;
 mod pacing;
 mod queue;
@@ -27,6 +33,7 @@ mod sync;
 mod template;
 mod time;
 mod web;
+mod zipstream;
 
 #[cfg(test)]
 mod test_support;
@@ -72,8 +79,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `librisync-server healthcheck`: exit 0 if `/ping` answers, 1 otherwise (Docker
-/// HEALTHCHECK without curl in the image).
+/// `librisync-server healthcheck`: exit 0 if `<url base>/ping` answers, 1 otherwise
+/// (Docker HEALTHCHECK without curl in the image).
 async fn healthcheck() -> ExitCode {
     let cfg = match Config::from_env() {
         Ok(c) => c,
@@ -106,6 +113,9 @@ async fn serve() -> Result<()> {
     let logging = logging::init(&cfg.logs_dir(), cfg.log_override.as_deref(), "info");
     logging::install_panic_hook();
     tracing::info!("LibriSync Server {} starting", env!("CARGO_PKG_VERSION"));
+    for warning in &cfg.startup_warnings {
+        tracing::warn!("{warning}");
+    }
     tracing::info!("Config: {}  Library: {}", cfg.config_dir.display(), cfg.library_dir.display());
 
     let tools = MediaTools { ffmpeg: cfg.ffmpeg.clone(), ffprobe: cfg.ffprobe.clone() };
@@ -118,6 +128,7 @@ async fn serve() -> Result<()> {
     let app = App::build(Deps {
         cfg: cfg.clone(),
         executor,
+        catalog: Arc::new(librivox::LiveCatalog),
         logs: logging.buffer.clone(),
         set_log_level: logging.set_level.clone(),
     })
@@ -133,16 +144,36 @@ async fn serve() -> Result<()> {
     }
 
     start_background(&app).await;
+    if let Some(spec) = cfg.librivox_seed.clone() {
+        let app = app.clone();
+        tokio::spawn(async move { librivox::seed(&app, &spec).await });
+    }
+
+    if !cfg.url_base.is_empty() {
+        tracing::info!("Serving under the URL base {}/", cfg.url_base);
+    }
+    if !cfg.trusted_proxies.is_empty() {
+        tracing::info!("Trusting X-Forwarded-* headers from {}", cfg.trusted_proxies);
+    }
+    if let Some(code) = app.setup_code() {
+        let line = "*".repeat(64);
+        tracing::warn!("{line}");
+        tracing::warn!("No admin user exists yet. To create one, open the web UI and enter");
+        tracing::warn!("this one-time setup code: {}", auth::display_setup_code(&code));
+        tracing::warn!("(A new code is printed on every start until setup is done.)");
+        tracing::warn!("{line}");
+    }
 
     let addr = SocketAddr::new(cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    tracing::info!("Listening on http://{addr}");
+    tracing::info!("Listening on http://{addr}{}/", cfg.url_base);
 
     let shutdown = app.shutdown.clone();
     let router = api::router(app.clone());
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+    // Connect info gives every request its TCP peer (client address, trusted proxies).
+    let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
         wait_for_signal().await;
         shutdown.cancel();
     });

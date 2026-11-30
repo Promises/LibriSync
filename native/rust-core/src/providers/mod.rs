@@ -22,6 +22,8 @@ use crate::{LibationError, Result};
 pub mod audible;
 pub mod chirp;
 pub mod http;
+pub mod librisync;
+pub mod librivox;
 pub mod librofm;
 
 /// Stable identifier for a provider. Serializes to a lowercase string that also
@@ -33,6 +35,9 @@ pub enum ProviderId {
     Librivox,
     Librofm,
     Chirp,
+    /// A LibriSync Server the phone is connected to (connected mode). Not a store:
+    /// its "account" is hidden from store lists and its library is read live.
+    Librisync,
 }
 
 impl ProviderId {
@@ -43,6 +48,7 @@ impl ProviderId {
             ProviderId::Librivox => "librivox",
             ProviderId::Librofm => "librofm",
             ProviderId::Chirp => "chirp",
+            ProviderId::Librisync => "librisync",
         }
     }
 
@@ -54,6 +60,7 @@ impl ProviderId {
             "librivox" => Ok(ProviderId::Librivox),
             "librofm" => Ok(ProviderId::Librofm),
             "chirp" => Ok(ProviderId::Chirp),
+            "librisync" => Ok(ProviderId::Librisync),
             other => Err(LibationError::InvalidInput(format!(
                 "Unknown provider id: {other}"
             ))),
@@ -66,7 +73,7 @@ pub type Headers = BTreeMap<String, String>;
 
 /// Opaque, per-provider credential blob persisted in `Accounts.identity_json`.
 /// Audible = the existing `Identity`/`Account` JSON; Libro.fm = `{access_token,…}`;
-/// LibriVox = null (no account).
+/// LibriVox = `{account_id: "librivox"}` (no sign-in; it only names the shelf).
 pub type CredentialBlob = serde_json::Value;
 
 /// Raw login fields collected by the UI (e.g. `{username, password}`), passed
@@ -195,21 +202,20 @@ pub enum AnyProvider {
     Audible(audible::AudibleProvider),
     Librofm(librofm::LibrofmProvider),
     Chirp(chirp::ChirpProvider),
-    // Librivox is folded in during Phase 5 cleanup.
+    Librisync(librisync::LibrisyncProvider),
+    Librivox(librivox::LibrivoxProvider),
 }
 
 impl AnyProvider {
-    /// Resolve a provider by id. Returns an error for providers not yet wired
-    /// into the registry.
+    /// Resolve a provider by id. Every [`ProviderId`] is wired today; the `Result`
+    /// stays so a provider can be declared before it is implemented.
     pub fn get(id: ProviderId) -> Result<Self> {
         match id {
             ProviderId::Audible => Ok(AnyProvider::Audible(audible::AudibleProvider)),
             ProviderId::Librofm => Ok(AnyProvider::Librofm(librofm::LibrofmProvider)),
             ProviderId::Chirp => Ok(AnyProvider::Chirp(chirp::ChirpProvider)),
-            other => Err(LibationError::InvalidInput(format!(
-                "Provider not yet implemented: {}",
-                other.as_str()
-            ))),
+            ProviderId::Librisync => Ok(AnyProvider::Librisync(librisync::LibrisyncProvider)),
+            ProviderId::Librivox => Ok(AnyProvider::Librivox(librivox::LibrivoxProvider)),
         }
     }
 
@@ -220,6 +226,8 @@ impl AnyProvider {
             AnyProvider::Audible(p) => p,
             AnyProvider::Librofm(p) => p,
             AnyProvider::Chirp(p) => p,
+            AnyProvider::Librisync(p) => p,
+            AnyProvider::Librivox(p) => p,
         }
     }
 }
@@ -235,6 +243,7 @@ mod tests {
             ProviderId::Librivox,
             ProviderId::Librofm,
             ProviderId::Chirp,
+            ProviderId::Librisync,
         ] {
             assert_eq!(ProviderId::from_str(id.as_str()).unwrap(), id);
         }
@@ -265,12 +274,15 @@ mod tests {
     }
 
     #[test]
-    fn registry_resolves_implemented_and_rejects_unimplemented() {
+    fn registry_resolves_every_provider() {
         assert!(AnyProvider::get(ProviderId::Audible).is_ok());
         assert!(AnyProvider::get(ProviderId::Librofm).is_ok());
         assert!(AnyProvider::get(ProviderId::Chirp).is_ok());
-        // Librivox is folded in during Phase 5 cleanup.
-        assert!(AnyProvider::get(ProviderId::Librivox).is_err());
+        assert!(AnyProvider::get(ProviderId::Librisync).is_ok());
+        assert_eq!(
+            AnyProvider::get(ProviderId::Librivox).unwrap().as_provider().id(),
+            ProviderId::Librivox
+        );
         assert_eq!(
             AnyProvider::get(ProviderId::Librofm)
                 .unwrap()

@@ -134,8 +134,14 @@ export interface Locale {
 /**
  * Which audiobook source an account belongs to. Matches the Rust `ProviderId`
  * and the `Accounts.provider` / `Books.source` column values.
+ *
+ * `librisync` is a LibriSync Server the phone is connected to (connected mode), not a
+ * store: its account is never shown in store lists — see {@link isStoreAccount}.
  */
-export type ProviderId = 'audible' | 'librivox' | 'librofm' | 'chirp';
+export type ProviderId = 'audible' | 'librivox' | 'librofm' | 'chirp' | 'librisync';
+
+/** A real audiobook source — every {@link ProviderId} but the LibriSync Server. */
+export type StoreProviderId = Exclude<ProviderId, 'librisync'>;
 
 /**
  * User account with credentials and identity information.
@@ -158,6 +164,25 @@ export interface Account {
 /** The provider an account belongs to, defaulting legacy rows to Audible. */
 export function accountProvider(account: Pick<Account, 'provider'>): ProviderId {
   return account.provider ?? 'audible';
+}
+
+/**
+ * Whether an account is a store account the user manages on the phone. False for the
+ * LibriSync Server's pseudo-account, which must never appear in store account lists,
+ * the provider picker, account filters or "Sync All".
+ */
+export function isStoreAccount(account: Pick<Account, 'provider'>): boolean {
+  return accountProvider(account) !== 'librisync';
+}
+
+/**
+ * Whether an `Accounts.account_id` is a LibriSync Server's pseudo-account
+ * (`librisync:<deviceId>`, set by the Rust provider). Books downloaded from a server are
+ * linked to it, so code that picks a book's owning account to talk to a *store* must
+ * skip these ids.
+ */
+export function isServerAccountId(accountId: string): boolean {
+  return accountId.startsWith('librisync:');
 }
 
 /**
@@ -289,17 +314,198 @@ export interface DownloadPlan {
   chapters: { title: string; start_ms: number; end_ms: number }[];
 }
 
+// ----------------------------------------------------------------------------
+// Download folder reconcile
+// ----------------------------------------------------------------------------
+
+/** Why a reconcile changed nothing. */
+export type ReconcileAbortReason =
+  /** Another reconcile is running. */
+  | 'busy'
+  /** No download folder has been chosen. */
+  | 'no_directory'
+  /** The app no longer holds a permission for the folder: choose it again. */
+  | 'no_permission'
+  /** The folder is gone or (partly) unreadable — e.g. its SD card is out. */
+  | 'not_accessible'
+  /**
+   * Too many books would be marked not downloaded at once (`clearMissing` runs only);
+   * rerun with `confirmMassMissing`.
+   */
+  | 'mass_missing';
+
 /**
- * Existing download directory scan statistics.
+ * A book the reconcile may link a file to (connected mode: one of the server's books).
+ * A `BookView` is accepted as is; the extra fields are recorded in the phone DB when
+ * the book is linked.
  */
-export interface DownloadDirectoryScanStats {
-  files_scanned: number;
-  books_matched: number;
-  books_linked: number;
-  books_already_linked: number;
-  files_unmatched: number;
-  ambiguous_matches: number;
+export interface ReconcileCandidate {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  authors: string[];
+  series?: string | null;
+  seriesSequence?: string | null;
+  /** The book's store. */
+  provider?: string;
+  narrators?: string[];
+  coverUrl?: string | null;
+  lengthMinutes?: number;
+  releaseDate?: string | null;
+}
+
+export interface ReconcileOptions {
+  /**
+   * Mark books whose file is gone as not downloaded. Only the user's own scan sets it:
+   * without it (every automatic run) missing books are reported and left as they are.
+   */
+  clearMissing?: boolean;
+  /** Go ahead even though many books would be marked not downloaded (the user agreed). */
+  confirmMassMissing?: boolean;
+  /**
+   * Let files be linked to books the user marked not downloaded (the user's own scan).
+   * Automatic runs leave those books alone.
+   */
+  relinkUserCleared?: boolean;
+  /** Only check recorded downloads; link nothing (connected, but the server is away). */
+  verifyOnly?: boolean;
+}
+
+/** What a reconcile matched files against. */
+export type ReconcileMode =
+  /** The phone's own library. */
+  | 'standalone'
+  /** The connected server's library. */
+  | 'server'
+  /** Nothing: connected, but the server was unreachable, so downloads were only checked. */
+  | 'verifyOnly';
+
+export interface ReconcileResult {
+  mode: ReconcileMode;
+  filesScanned: number;
+  /** Recorded downloads that were checked. */
+  recorded: number;
+  /** Recorded downloads whose file is still there. */
+  alreadyLinked: number;
+  /** Books linked to a file found in the folder. */
+  linked: number;
+  linkedIds: string[];
+  /**
+   * Recorded downloads whose file is gone: marked not downloaded when `missingCleared`,
+   * otherwise only reported (an automatic run, or aborted with `mass_missing`).
+   */
+  missing: number;
+  missingIds: string[];
+  /** Up to 20 of their titles. */
+  missingTitles: string[];
+  /** Whether the missing books were marked not downloaded by this run. */
+  missingCleared: boolean;
+  /** Recorded downloads whose storage couldn't be checked; left as they are. */
+  unverifiable: number;
+  /** Files that could be more than one book (not linked). */
+  ambiguous: number;
+  /** Books found in more than one place (reported only). */
+  duplicates: number;
+  unmatchedFiles: number;
+  /** Whether files were matched to books (false for a verify-only run). */
+  discovery: boolean;
   errors: string[];
+  aborted: ReconcileAbortReason | null;
+  /** Something was linked or marked not downloaded: library screens should refresh. */
+  changed: boolean;
+  durationMs: number;
+}
+
+/** A book as the scan details describe it. */
+export interface ScanBook {
+  bookId: string;
+  title: string;
+  authors: string[];
+  /** Its store (`audible`, `librofm`, …), when known. */
+  provider: string | null;
+  series: string | null;
+  seriesSequence: number | null;
+}
+
+/** An audio file in the download folder. Size and modified time are -1 when unknown. */
+export interface ScanFile {
+  /** Relative to the download folder. */
+  path: string;
+  uri: string;
+  sizeBytes: number;
+  /** Epoch ms. */
+  modified: number;
+}
+
+/** The lists of a download folder scan, by name. */
+export type ScanListName =
+  | 'linked'
+  | 'missing'
+  | 'ambiguous'
+  | 'unmatched'
+  | 'duplicates'
+  | 'present'
+  | 'unverifiable';
+
+/** When and how the last download folder scan ran, and its counts (no lists). */
+export interface DownloadScanSummary {
+  version: number;
+  /** Epoch ms. */
+  startedAt: number;
+  durationMs: number;
+  mode: ReconcileMode;
+  /** The folder as stored (a SAF tree URI or a path), and as a person reads it. */
+  folder: string | null;
+  folderName: string | null;
+  aborted: ReconcileAbortReason | null;
+  /**
+   * Whether the missing books were marked not downloaded. False for an automatic run,
+   * which only reports them. Absent in scans saved before automatic runs stopped
+   * clearing (those did clear, unless aborted).
+   */
+  missingCleared?: boolean;
+  /** Two candidates closer than this are an unclear match. */
+  minScoreMargin: number;
+  counts: {
+    filesScanned: number;
+    recorded: number;
+    present: number;
+    linked: number;
+    missing: number;
+    unverifiable: number;
+    ambiguous: number;
+    unmatched: number;
+    duplicates: number;
+  };
+  errors: string[];
+}
+
+/**
+ * Everything the last download folder scan found, item by item (saved natively by every
+ * run, including the daily one). Each list holds at most 2000 entries; `truncated` says
+ * which were cut, and `counts` stay complete.
+ */
+export interface DownloadScan extends DownloadScanSummary {
+  /** Books linked to a file found this scan. */
+  linked: (ScanBook & ScanFile)[];
+  /**
+   * Recorded downloads whose file is gone: marked not downloaded when `missingCleared`
+   * is not false and the scan wasn't aborted, otherwise only reported. Recorded paths
+   * are relative to the download folder when `inFolder`, else name their storage
+   * ("Internal storage/…").
+   */
+  missing: (ScanBook & { previousPath: string; inFolder: boolean })[];
+  /** Files that could be more than one book, with each candidate's score. */
+  ambiguous: (ScanFile & { candidates: (ScanBook & { score: number })[] })[];
+  /** Audio files that matched no book. */
+  unmatched: (ScanFile & { extension: string })[];
+  /** Books found in more than one place; `linked` = one of them is its recorded download. */
+  duplicates: (ScanBook & { paths: string[]; linked: boolean })[];
+  /** Recorded downloads still in place. */
+  present: (ScanBook & { path: string; inFolder: boolean })[];
+  /** Recorded downloads that couldn't be checked: `no_access` or `storage_unavailable`. */
+  unverifiable: (ScanBook & { path: string; inFolder: boolean; reason: string })[];
+  truncated: Partial<Record<ScanListName, boolean>>;
 }
 
 // ----------------------------------------------------------------------------
@@ -631,13 +837,37 @@ export interface ExpoRustBridgeModule {
    */
   getDownloadDirectory(): RustResponse<{ directory: string | null }>;
 
-  /**
-   * Scan the download directory and link existing files to synced audiobooks.
-   */
-  scanDownloadDirectory(
+  /** Download folder reconcile; `candidatesJson` is null in standalone mode. */
+  reconcileDownloads(
     dbPath: string,
-    downloadDirectory?: string | null
-  ): Promise<RustResponse<DownloadDirectoryScanStats>>;
+    directory: string | null,
+    candidatesJson: string | null,
+    optionsJson: string | null
+  ): Promise<RustResponse<ReconcileResult>>;
+
+  /** Link a book's files if they already sit where a download would put them. */
+  linkIfAlreadyPresent(
+    dbPath: string,
+    directory: string | null,
+    bookId: string,
+    title: string,
+    expectedFilesJson: string | null
+  ): Promise<RustResponse<{ path: string | null }>>;
+
+  /** Record a LibriSync Server book in the phone DB under the server account. */
+  recordServerBook(dbPath: string, accountId: string, bookJson: string): Promise<RustResponse<{ recorded: boolean }>>;
+
+  /** Schedule the daily download folder reconcile (idempotent). */
+  scheduleDownloadReconcile(): RustResponse<void>;
+
+  /** When a download folder reconcile last ran: epoch ms, 0 = never. */
+  getDownloadReconcileLastRun(): RustResponse<{ last_run_at: number }>;
+
+  /** The last download folder scan as saved JSON (without its lists: `summaryOnly`); null when none. */
+  getLastDownloadScan(summaryOnly: boolean): Promise<RustResponse<{ json: string | null }>>;
+
+  /** Android folder picker that needs no pre-registered launcher; null on cancel. */
+  pickDirectoryNative(): Promise<string | null>;
 
   // --------------------------------------------------------------------------
   // Utilities
@@ -970,6 +1200,9 @@ export interface ExpoRustBridgeModule {
     filePath: string
   ): Promise<RustResponse<{ task_id: string }>>;
 
+  /** Remember that the user marked a book not downloaded (automatic scans then leave it alone). */
+  markDownloadClearedByUser(bookId: string): RustResponse<void>;
+
   /**
    * Create cover art file (EmbeddedCover.jpg) for a book.
    *
@@ -1025,6 +1258,14 @@ export interface ExpoRustBridgeModule {
    * Cancel all background workers.
    */
   cancelAllBackgroundTasks(): RustResponse<{ success: boolean }>;
+
+  /** Connected mode: record (or, with null, clear) the connected server account. */
+  setServerConnection(accountId: string | null): RustResponse<void>;
+  /** Connected mode: the native view of the connection. */
+  getServerConnection(): RustResponse<{ account_id: string | null }>;
+  /** Connected mode: run the wants worker once now. No-op when not connected. */
+  runServerWantsNow(): RustResponse<void>;
+
   cancelAllDownloads(): RustResponse<{ cancelled: number }>;
   cancelAllProcesses(): RustResponse<{ cancelled: number }>;
 
@@ -1882,14 +2123,92 @@ function getDownloadDirectory(): string | null {
 }
 
 /**
- * Scan the download directory and link existing audio files to synced audiobooks.
+ * Download folder reconcile: check every recorded download still exists (clearing the
+ * ones that don't, without deleting anything) and link audio files in the folder to
+ * books. Call through `src/services/reconcile.ts`, which adds the triggers, connected
+ * mode's candidates and the library refresh.
+ *
+ * @param directory the download folder; null = the one saved natively.
+ * @param candidates connected mode: the server's books; omit for the phone's library.
  */
-async function scanDownloadDirectory(
+async function reconcileDownloads(
   dbPath: string,
-  downloadDirectory?: string | null
-): Promise<DownloadDirectoryScanStats> {
-  const response = await NativeModule!.scanDownloadDirectory(dbPath, downloadDirectory ?? null);
+  directory: string | null,
+  candidates: ReconcileCandidate[] | null,
+  options: ReconcileOptions = {},
+): Promise<ReconcileResult> {
+  const response = await NativeModule!.reconcileDownloads(
+    dbPath,
+    directory,
+    candidates ? JSON.stringify(candidates) : null,
+    JSON.stringify(options),
+  );
   return unwrapResult(response);
+}
+
+/**
+ * Before downloading a book: if its files are already where a download would put them
+ * (the naming pattern's folder), link them and return the path; otherwise null. With
+ * the server's file list (`expectedFiles`) multi-file books qualify too. The book must
+ * be in the phone DB.
+ */
+async function linkIfAlreadyPresent(
+  dbPath: string,
+  directory: string | null,
+  bookId: string,
+  title: string,
+  expectedFiles: { name: string; size: number }[] | null,
+): Promise<string | null> {
+  const response = await NativeModule!.linkIfAlreadyPresent(
+    dbPath,
+    directory,
+    bookId,
+    title,
+    expectedFiles ? JSON.stringify(expectedFiles) : null,
+  );
+  return unwrapResult(response).path;
+}
+
+/** Record a LibriSync Server book (a `BookView`) in the phone DB, as a download would. */
+async function recordServerBook(dbPath: string, accountId: string, book: object): Promise<void> {
+  unwrapResult(await NativeModule!.recordServerBook(dbPath, accountId, JSON.stringify(book)));
+}
+
+/** Schedule the daily download folder reconcile. Safe to call on every start. */
+function scheduleDownloadReconcile(): void {
+  const response = NativeModule!.scheduleDownloadReconcile();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to schedule the download folder check');
+  }
+}
+
+/** When a download folder reconcile last ran (epoch ms; 0 = never). */
+function getDownloadReconcileLastRun(): number {
+  return unwrapResult(NativeModule!.getDownloadReconcileLastRun()).last_run_at;
+}
+
+/**
+ * The last download folder scan's details, or null when none has been saved yet (no scan
+ * since the app was updated, or not Android).
+ */
+async function getLastDownloadScan(): Promise<DownloadScan | null> {
+  const { json } = unwrapResult(await NativeModule!.getLastDownloadScan(false));
+  return json ? (JSON.parse(json) as DownloadScan) : null;
+}
+
+/** When and how the last scan ran, with its counts but not its lists: cheap enough for Settings. */
+async function getLastDownloadScanSummary(): Promise<DownloadScanSummary | null> {
+  const { json } = unwrapResult(await NativeModule!.getLastDownloadScan(true));
+  return json ? (JSON.parse(json) as DownloadScanSummary) : null;
+}
+
+/**
+ * Android folder picker that doesn't depend on an ActivityResultLauncher registered at
+ * startup (see `src/utils/pickDirectory.ts`). Resolves with the tree URI, holding a
+ * persisted read/write permission, or null when cancelled.
+ */
+function pickDirectoryNative(): Promise<string | null> {
+  return NativeModule!.pickDirectoryNative();
 }
 
 /**
@@ -2407,12 +2726,17 @@ async function getBookFilePath(dbPath: string, asin: string): Promise<string | n
  * @param dbPath - Database path
  * @param asin - Audible product ID (ASIN)
  * @param deleteFile - Whether to delete the downloaded file
+ * @param options.byUser - The user's own "Mark as Not Downloaded" / "Remove from phone"
+ *   (not clearing a stale task before a retry): automatic download folder scans then
+ *   won't link the book's leftover files to it again. Only the user's own scan, a new
+ *   download or picking a file for it undoes that.
  * @returns Object with cleared status and file deletion info
  */
 async function clearBookDownloadState(
   dbPath: string,
   asin: string,
-  deleteFile: boolean = false
+  deleteFile: boolean = false,
+  options: { byUser?: boolean } = {}
 ): Promise<{
   cleared: boolean;
   file_deleted: boolean;
@@ -2424,7 +2748,16 @@ async function clearBookDownloadState(
   cleanup_error?: string | null;
 }> {
   const response = await NativeModule!.clearBookDownloadState(dbPath, asin, deleteFile);
-  return unwrapResult(response);
+  const result = unwrapResult(response);
+  // Android only: iOS has no download folder reconcile to protect the book from.
+  if (options.byUser && typeof NativeModule!.markDownloadClearedByUser === 'function') {
+    const marked = NativeModule!.markDownloadClearedByUser(asin);
+    if (!marked.success) {
+      // The book is cleared either way; an automatic scan may just link its files again.
+      console.warn('[ExpoRustBridge] Could not remember the cleared book:', marked.error);
+    }
+  }
+  return result;
 }
 
 /**
@@ -2628,6 +2961,40 @@ function cancelAllBackgroundTasks(): void {
   }
 }
 
+// ============================================================================
+// Connected mode (LibriSync Server)
+// ============================================================================
+
+/**
+ * Tell the native side the phone is connected to a LibriSync Server as `accountId`
+ * (or, with null, that it no longer is). Pauses / resumes the native sync and
+ * auto-download workers and schedules / cancels the wants worker. Call through
+ * `src/services/server/connection.ts`, not directly.
+ */
+function setServerConnection(accountId: string | null): void {
+  const response = NativeModule!.setServerConnection(accountId);
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to update the server connection');
+  }
+}
+
+/** The connected server account id the native side knows about, or null. */
+function getServerConnectionAccountId(): string | null {
+  const response = NativeModule!.getServerConnection();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to read the server connection');
+  }
+  return response.data?.account_id ?? null;
+}
+
+/** Pull ready "server + phone" books now (the app came to the foreground). */
+function runServerWantsNow(): void {
+  const response = NativeModule!.runServerWantsNow();
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to check server wants');
+  }
+}
+
 /**
  * Master stop — cancel all downloads only (leaves scheduled sync/token work running).
  * @returns number of persistent download tasks cancelled
@@ -2766,7 +3133,14 @@ export {
   syncPodcastEpisodes,
   setDownloadDirectory,
   getDownloadDirectory,
-  scanDownloadDirectory,
+  reconcileDownloads,
+  linkIfAlreadyPresent,
+  recordServerBook,
+  scheduleDownloadReconcile,
+  getDownloadReconcileLastRun,
+  getLastDownloadScan,
+  getLastDownloadScanSummary,
+  pickDirectoryNative,
   getBooks,
   getBooksWithFilters,
   getAllSeries,
@@ -2829,6 +3203,10 @@ export {
   cancelLibrarySync,
   cancelAllBackgroundTasks,
   cancelAllDownloads,
+  // Connected mode
+  setServerConnection,
+  getServerConnectionAccountId,
+  runServerWantsNow,
   cancelAllProcesses,
   getTokenRefreshStatus,
   getLibrarySyncStatus,

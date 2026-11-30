@@ -12,6 +12,8 @@ import {
     getAllSeries,
     getAllCategories,
     getAllAccounts,
+    isServerAccountId,
+    isStoreAccount,
     initializeDatabase,
     refreshToken,
     enqueueDownloadNew,
@@ -38,13 +40,15 @@ import {
 import type {Book, Account, DownloadTask, EnqueueStatus, ProviderId, StageProgress} from '../../modules/expo-rust-bridge';
 import * as SecureStore from 'expo-secure-store';
 import * as DocumentPicker from 'expo-document-picker';
-import {Directory, Paths} from 'expo-file-system';
+import {pickDirectory} from '../utils/pickDirectory';
 import {getDatabasePath} from '../utils/appPaths';
 import {getBook} from '../services/librivox';
 import LegacyAccountBanner from '../components/LegacyAccountBanner';
 import {hasLegacyAudibleAccounts} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
+import {isStandalonePaused} from '../services/server/connection';
 import {formatEtaShort, isBetweenParts, isSavedTask, taskPerBook} from '../services/downloadTasks';
+import {subscribeToReconcile} from '../services/reconcile';
 import {DEMO_BOOKS, DEMO_SERIES, DEMO_CATEGORIES, DEMO_ACCOUNT} from '../services/demo/demoData';
 import {isDemoAccountId, isDemoBook, filterSortPaginate} from '../services/demo/demoMode';
 import * as demoDownloads from '../services/demo/demoDownloads';
@@ -185,11 +189,26 @@ export default function LibraryScreen() {
     // Debounce search
     const searchTimeout = useRef<NodeJS.Timeout | null>(null);
 
+    // The loaded rows, for the reconcile listener (registered once, so it can't close over state).
+    const loadedBooksRef = useRef<Book[]>([]);
+    loadedBooksRef.current = [...audiobooks, ...podcastEpisodes];
+
     // Load saved preferences on mount
     useEffect(() => {
         loadPreferences();
         loadFilterOptions();
     }, []);
+
+    // A download folder reconcile linked or cleared books: refresh those rows' download
+    // state in place. Reloading the list would drop the loaded pages and the scroll position.
+    useEffect(() => subscribeToReconcile((result) => {
+        const changed = new Set([...result.linkedIds, ...(result.missingCleared ? result.missingIds : [])]);
+        const visible = loadedBooksRef.current.filter(book => changed.has(book.audible_product_id));
+        if (visible.length === 0) return;
+        refreshRowsDownloadState(visible).catch(error =>
+            console.warn('[LibraryScreen] Could not refresh rows after a folder scan:', error),
+        );
+    }), []);
 
     // Load books when filters change
     useEffect(() => {
@@ -328,8 +347,9 @@ export default function LibraryScreen() {
                 initializeDatabase(dbPath);
                 const series = getAllSeries(dbPath);
                 const categories = getAllCategories(dbPath);
-                // Unscoped on purpose: the account filter chips span every provider.
-                const accounts = await getAllAccounts(dbPath);
+                // Unscoped on purpose: the account filter chips span every store
+                // provider — but not the LibriSync Server's pseudo-account.
+                const accounts = (await getAllAccounts(dbPath)).filter(isStoreAccount);
 
                 setAllSeries(series);
                 setAllCategories(categories);
@@ -470,10 +490,14 @@ export default function LibraryScreen() {
             let remoteEpisodeCount: number | null = null;
 
             try {
-                const accountId = podcast.account?.split(',').find(Boolean) || singleAccountFilter;
-                const account = accountId
-                    ? await getAccount(dbPath, accountId)
-                    : await getPrimaryAccount(dbPath, 'audible');
+                const accountId = getBookAccountIds(podcast)[0] || singleAccountFilter;
+                // Connected to a LibriSync Server: the phone's Audible account is paused,
+                // so show the episodes already stored rather than syncing more.
+                const account = isStandalonePaused()
+                    ? null
+                    : accountId
+                        ? await getAccount(dbPath, accountId)
+                        : await getPrimaryAccount(dbPath, 'audible');
 
                 if (account) {
                     const syncStats = await syncPodcastEpisodes(
@@ -761,9 +785,8 @@ export default function LibraryScreen() {
                 return;
             }
 
-            const directory = await Directory.pickDirectoryAsync(
-                Platform.OS === 'android' ? undefined : Paths.document.uri
-            );
+            const directory = await pickDirectory();
+            if (!directory) return;
             const files = await exportLibrary(books, directory, {
                 formats: exportFormats,
                 sortField: exportSortField,
@@ -945,11 +968,13 @@ export default function LibraryScreen() {
             ));
     };
 
+    // Store accounts only: a book pulled from a LibriSync Server is also linked to the
+    // server's pseudo-account, which can neither label nor download it here.
     const getBookAccountIds = (book: Book): string[] => {
         return (book.account || '')
             .split(',')
             .map(value => value.trim())
-            .filter(Boolean);
+            .filter(value => value && !isServerAccountId(value));
     };
 
     const getBookAccountLabels = (book: Book): string[] => {
@@ -1322,6 +1347,25 @@ export default function LibraryScreen() {
         }
     };
 
+    /** Re-read these books' saved file and patch it into the loaded rows (and episodes). */
+    const refreshRowsDownloadState = async (books: Book[]) => {
+        const dbPath = getDatabasePath();
+        const paths = new Map<string, string | undefined>();
+        await Promise.all(books.map(async book => {
+            try {
+                paths.set(book.audible_product_id, (await getBookFilePath(dbPath, book.audible_product_id)) ?? undefined);
+            } catch (error) {
+                console.warn('[LibraryScreen] Could not read the file path of', book.audible_product_id, error);
+            }
+        }));
+        if (paths.size === 0) return;
+        const patch = (list: Book[]) => list.map(book =>
+            paths.has(book.audible_product_id) ? {...book, file_path: paths.get(book.audible_product_id)} : book
+        );
+        setAudiobooks(patch);
+        setPodcastEpisodes(patch);
+    };
+
     const refreshAfterDownloadStateChange = (book: Book) => {
         loadBooks(true);
 
@@ -1358,7 +1402,7 @@ export default function LibraryScreen() {
                             text: 'Clear Status Only',
                             onPress: async () => {
                                 try {
-                                    await clearBookDownloadState(dbPath, book.audible_product_id, false);
+                                    await clearBookDownloadState(dbPath, book.audible_product_id, false, { byUser: true });
                                     console.log('[LibraryScreen] Cleared download status:', book.title);
                                     Alert.alert('Success', `Download status cleared for "${book.title}".\n\nThe file still exists on disk.`);
                                     refreshAfterDownloadStateChange(book);
@@ -1373,7 +1417,7 @@ export default function LibraryScreen() {
                             style: 'destructive',
                             onPress: async () => {
                                 try {
-                                    const result = await clearBookDownloadState(dbPath, book.audible_product_id, true);
+                                    const result = await clearBookDownloadState(dbPath, book.audible_product_id, true, { byUser: true });
                                     if (result.file_deleted) {
                                         console.log('[LibraryScreen] Deleted file and cleared status:', {
                                             title: book.title,
@@ -1416,7 +1460,7 @@ export default function LibraryScreen() {
                             style: 'destructive',
                             onPress: async () => {
                                 try {
-                                    await clearBookDownloadState(dbPath, book.audible_product_id, false);
+                                    await clearBookDownloadState(dbPath, book.audible_product_id, false, { byUser: true });
                                     console.log('[LibraryScreen] Cleared download status:', book.title);
                                     Alert.alert('Success', `Download status cleared for "${book.title}".`);
                                     refreshAfterDownloadStateChange(book);

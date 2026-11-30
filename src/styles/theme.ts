@@ -40,6 +40,8 @@ export type ColorScheme = {
   accent: string;
   accentDim: string;
   accentSecondary: string;
+  /** Text and icons on an `accent` (or `info`) fill — e.g. filled primary buttons. */
+  textOnAccent: string;
 
   // Borders & Dividers
   border: string;
@@ -69,6 +71,7 @@ export const darkColors: ColorScheme = {
   accent: nord8,
   accentDim: nord7,
   accentSecondary: nord9,
+  textOnAccent: nord0,   // light cyan fill: dark text (Snow Storm on nord8 is unreadable)
 
   border: nord3,
   borderLight: nord2,
@@ -95,6 +98,7 @@ export const lightColors: ColorScheme = {
   accent: nord10,        // darker blue for better contrast on light
   accentDim: nord9,
   accentSecondary: nord8,
+  textOnAccent: nord6,   // dark blue fill: light text
 
   border: nord4,
   borderLight: nord5,

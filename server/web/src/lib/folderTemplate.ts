@@ -24,7 +24,7 @@ export const TEMPLATE_TOKENS: { token: string; description: string }[] = [
   { token: '{year}', description: 'Release year' },
   { token: '{narrator}', description: 'First narrator' },
   { token: '{asin}', description: 'Store product id' },
-  { token: '{provider}', description: 'Store (audible, librofm, chirp)' },
+  { token: '{provider}', description: 'Store (audible, librofm, chirp, librivox)' },
 ];
 
 const KNOWN = new Set(TEMPLATE_TOKENS.map((t) => t.token.slice(1, -1)));

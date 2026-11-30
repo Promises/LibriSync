@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import expo.modules.rustbridge.ExpoRustBridgeModule
+import expo.modules.rustbridge.ServerModeState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filter
 import org.json.JSONObject
@@ -101,6 +102,17 @@ class AutoDownloadWorker(
             // Check if enabled
             if (!isEnabled()) {
                 Log.d(TAG, "Auto-download is disabled, skipping")
+                task.status = TaskStatus.CANCELLED
+                task.completedAt = java.util.Date()
+                manager.emitEvent(TaskEvent.TaskCancelled(task))
+                manager.unregisterActiveTask(task.id)
+                return@withContext
+            }
+
+            // Connected to a LibriSync Server: the server downloads for the store accounts
+            // and the phone's copies are paused, so they must not ask for licences.
+            if (ServerModeState.isStandalonePaused(context)) {
+                Log.d(TAG, "Connected to a LibriSync Server; phone auto-download is paused")
                 task.status = TaskStatus.CANCELLED
                 task.completedAt = java.util.Date()
                 manager.emitEvent(TaskEvent.TaskCancelled(task))
@@ -226,7 +238,7 @@ class AutoDownloadWorker(
             val candidates = mutableListOf<Map<String, Any>>()
             var offset = 0
 
-            // Page through the library exactly like ExistingDownloadScanner. The `file_path`
+            // Page through the library exactly like the download folder reconcile. The `file_path`
             // (the "already downloaded" signal) is only populated by the filtered query, and
             // books expose `audible_product_id`/`authors[]`, not `asin`/`author` — the plain
             // getBooks call and the old `download_status` field never carried this data.
@@ -333,8 +345,11 @@ class AutoDownloadWorker(
      */
     private fun getAccountJson(): String? {
         return try {
+            // Scoped to Audible: books here go through the Audible licence path
+            // (DownloadService.enqueueBook), so no other provider's account may reach it.
             val getAccountParams = org.json.JSONObject().apply {
                 put("db_path", manager.getDbPath())
+                put("provider", "audible")
             }
             val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
             val accountResultObj = org.json.JSONObject(accountResultJson)

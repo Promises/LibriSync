@@ -19,7 +19,15 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import android.app.Activity
+import android.content.Intent
+import expo.modules.kotlin.functions.Queues
+import expo.modules.rustbridge.reconcile.DownloadFolder
+import expo.modules.rustbridge.reconcile.DownloadReconciler
+import expo.modules.rustbridge.reconcile.UserClearedBooks
 import expo.modules.rustbridge.workers.WorkerScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
@@ -28,6 +36,9 @@ import kotlin.math.max
 import kotlin.math.min
 
 class ExpoRustBridgeModule : Module() {
+  /** The JS call waiting on [PICK_DIRECTORY_REQUEST]'s result (`pickDirectoryNative`). */
+  private var pendingDirectoryPick: Promise? = null
+
   override fun definition() = ModuleDefinition {
     Name("ExpoRustBridge")
 
@@ -373,7 +384,7 @@ class ExpoRustBridgeModule : Module() {
     Function("setDownloadDirectory") { directory: String ->
       try {
         val context = appContext.reactContext ?: throw Exception("Context not available")
-        ExistingDownloadScanner.saveDownloadDirectory(context, directory)
+        DownloadDirectorySettings.save(context, directory)
         mapOf("success" to true, "data" to mapOf("saved" to true))
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
@@ -388,7 +399,7 @@ class ExpoRustBridgeModule : Module() {
         val context = appContext.reactContext ?: throw Exception("Context not available")
         mapOf(
           "success" to true,
-          "data" to mapOf("directory" to ExistingDownloadScanner.getSavedDownloadDirectory(context))
+          "data" to mapOf("directory" to DownloadDirectorySettings.get(context))
         )
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
@@ -396,20 +407,167 @@ class ExpoRustBridgeModule : Module() {
     }
 
     /**
-     * Scan the download directory for existing audio files and link matches to synced books.
+     * Download folder reconcile (see [DownloadReconciler]): verify recorded downloads
+     * against the folder and link files found there. Never deletes or moves files.
+     *
+     * @param directory the download folder; null = the saved one.
+     * @param candidatesJson connected mode: the server's books
+     *   `[{id, title, subtitle, authors, series, seriesSequence, provider, …}]`, recorded
+     *   in the phone DB when linked; null = match the phone's own library (standalone).
+     * @param optionsJson `{ clearMissing?, confirmMassMissing?, relinkUserCleared?,
+     *   verifyOnly? }` (all false by default). `clearMissing` and `relinkUserCleared` are
+     *   for the user's own scan only: automatic runs report missing books and leave books
+     *   the user marked not downloaded alone.
      */
-    AsyncFunction("scanDownloadDirectory") { dbPath: String, downloadDirectory: String? ->
+    AsyncFunction("reconcileDownloads") Coroutine { dbPath: String, directory: String?, candidatesJson: String?, optionsJson: String? ->
       try {
         val context = appContext.reactContext ?: throw Exception("Context not available")
-        val directory = downloadDirectory
-          ?: ExistingDownloadScanner.getSavedDownloadDirectory(context)
-          ?: throw Exception("Download directory is not set")
-
-        ExistingDownloadScanner.saveDownloadDirectory(context, directory)
-        val scanResult = ExistingDownloadScanner.scan(context, dbPath, directory)
-        mapOf("success" to true, "data" to scanResult.toMap())
+        val options = JSONObject(optionsJson ?: "{}")
+        val result = withContext(Dispatchers.IO) {
+          DownloadReconciler.reconcile(
+            context,
+            dbPath,
+            directory,
+            candidatesJson?.let(DownloadReconciler::parseCandidates),
+            DownloadReconciler.Options(
+              clearMissing = options.optBoolean("clearMissing", false),
+              confirmMassMissing = options.optBoolean("confirmMassMissing", false),
+              relinkUserCleared = options.optBoolean("relinkUserCleared", false),
+              verifyOnly = options.optBoolean("verifyOnly", false),
+            ),
+          )
+        }
+        mapOf("success" to true, "data" to result.toMap())
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
+     * Before downloading a book: if its files are already where a download would put
+     * them, link them instead. `expectedFilesJson` is the server's `[{name, size}]`
+     * (connected mode) or null. Resolves `{ path }` — null when nothing was linked.
+     */
+    AsyncFunction("linkIfAlreadyPresent") Coroutine { dbPath: String, directory: String?, bookId: String, title: String, expectedFilesJson: String? ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val expected = expectedFilesJson?.let { json ->
+          val array = JSONArray(json)
+          (0 until array.length()).mapNotNull { i ->
+            array.optJSONObject(i)?.let { it.optString("name") to it.optLong("size", -1L) }
+          }.filter { it.first.isNotBlank() }.ifEmpty { null }
+        }
+        val path = withContext(Dispatchers.IO) {
+          DownloadReconciler.linkIfAlreadyPresent(context, dbPath, directory, bookId, title, expected)
+        }
+        mapOf("success" to true, "data" to mapOf("path" to path))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** Record a LibriSync Server book (`BookView` JSON) in the phone DB under `accountId`. */
+    AsyncFunction("recordServerBook") Coroutine { dbPath: String, accountId: String, bookJson: String ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+          put("book", JSONObject(bookJson))
+        }
+        parseJsonResponse(withContext(Dispatchers.IO) { nativeRecordServerBook(params.toString()) })
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** Schedule the daily download folder reconcile (idempotent). */
+    Function("scheduleDownloadReconcile") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        WorkerScheduler.scheduleDownloadReconcile(context)
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
+     * The last download folder scan's details (lists of what was linked, missing, unclear,
+     * …) as the JSON string the reconcile saved, or null if none was saved yet.
+     * `summaryOnly`: the same without the lists (when, mode, folder, counts).
+     */
+    AsyncFunction("getLastDownloadScan") { summaryOnly: Boolean ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("json" to DownloadReconciler.lastScanJson(context, summaryOnly)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** When a download folder reconcile last ran (epoch ms, 0 = never). */
+    Function("getDownloadReconcileLastRun") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("last_run_at" to DownloadReconciler.lastRunAt(context).toDouble()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
+     * Folder picker without a pre-registered ActivityResultLauncher.
+     *
+     * `Directory.pickDirectoryAsync` (expo-file-system) throws "Attempting to launch an
+     * unregistered ActivityResultLauncher" once the activity has been recreated while the
+     * JS runtime survived: its launcher was registered with the old activity. This starts
+     * `ACTION_OPEN_DOCUMENT_TREE` on whatever activity is current and takes the result
+     * through [OnActivityResult]. Resolves with the tree URI (a persistable read/write
+     * permission is taken on it), or null when the user cancels.
+     */
+    AsyncFunction("pickDirectoryNative") { promise: Promise ->
+      val activity = appContext.currentActivity
+      if (activity == null) {
+        promise.reject("ERR_NO_ACTIVITY", "There is no screen to show the folder picker on.", null)
+        return@AsyncFunction
+      }
+      if (pendingDirectoryPick != null) {
+        promise.reject("ERR_PICKER_OPEN", "A folder picker is already open.", null)
+        return@AsyncFunction
+      }
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        addFlags(
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        )
+      }
+      pendingDirectoryPick = promise
+      try {
+        activity.startActivityForResult(intent, PICK_DIRECTORY_REQUEST)
+      } catch (e: Exception) {
+        pendingDirectoryPick = null
+        promise.reject("ERR_PICKER", e.message ?: "Could not open the folder picker.", e)
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    OnActivityResult { _, payload ->
+      if (payload.requestCode != PICK_DIRECTORY_REQUEST) return@OnActivityResult
+      val promise = pendingDirectoryPick ?: return@OnActivityResult
+      pendingDirectoryPick = null
+
+      val uri = payload.data?.data
+      if (payload.resultCode != Activity.RESULT_OK || uri == null) {
+        promise.resolve(null)
+        return@OnActivityResult
+      }
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        DownloadFolder.persistPermission(context, uri, payload.data?.flags ?: 0)
+        promise.resolve(uri.toString())
+      } catch (e: Exception) {
+        promise.reject("ERR_PICKER_PERMISSION", e.message ?: "Could not keep access to the folder.", e)
       }
     }
 
@@ -1327,6 +1485,22 @@ class ExpoRustBridgeModule : Module() {
     }
 
     /**
+     * Remember that the user marked a book as not downloaded, so automatic download
+     * folder reconciles don't link its leftover files to it again (see
+     * [UserClearedBooks]). Call after the user's own "Mark as Not Downloaded" /
+     * "Remove from phone", not when clearing a stale task before a retry.
+     */
+    Function("markDownloadClearedByUser") { bookId: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        UserClearedBooks.add(context, bookId)
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
      * Set the file path for a book manually.
      *
      * Allows marking a book as downloaded by associating it with an existing
@@ -1345,8 +1519,12 @@ class ExpoRustBridgeModule : Module() {
           put("title", title)
           put("file_path", filePath)
         }
-        val result = nativeSetBookFilePath(params.toString())
-        parseJsonResponse(result)
+        val result = parseJsonResponse(nativeSetBookFilePath(params.toString()))
+        // The user linked a file to it: no longer a book they marked not downloaded.
+        if (result["success"] == true) {
+          appContext.reactContext?.let { UserClearedBooks.remove(it, asin) }
+        }
+        result
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
       }
@@ -1610,6 +1788,56 @@ class ExpoRustBridgeModule : Module() {
     Function("cancelAllBackgroundTasks") {
       try {
         WorkerScheduler.cancelAllWork(appContext.reactContext!!)
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    // ============================================================================
+    // CONNECTED MODE (LibriSync Server)
+    // ============================================================================
+
+    /**
+     * Record that the phone is connected to a LibriSync Server as `accountId` (the
+     * `librisync:<deviceId>` account), or — with null — that it no longer is.
+     *
+     * Connected pauses every phone-side sync / auto-download path (they consult
+     * [ServerModeState]) and schedules the wants worker; disconnected undoes both.
+     */
+    Function("setServerConnection") { accountId: String? ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        if (accountId.isNullOrBlank()) {
+          ServerModeState.clear(context)
+          WorkerScheduler.cancelServerWants(context)
+        } else {
+          ServerModeState.setConnected(context, accountId)
+          WorkerScheduler.scheduleServerWants(context)
+        }
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** The native view of connected mode: `{ account_id: String | null }`. */
+    Function("getServerConnection") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("account_id" to ServerModeState.connectedAccountId(context)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** Run the wants worker once now (the app came to the foreground). No-op if not connected. */
+    Function("runServerWantsNow") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        if (ServerModeState.isStandalonePaused(context)) {
+          WorkerScheduler.runServerWantsNow(context)
+        }
         mapOf("success" to true)
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
@@ -2722,6 +2950,9 @@ class ExpoRustBridgeModule : Module() {
   }
 
   companion object {
+    /** Request code for `pickDirectoryNative`'s ACTION_OPEN_DOCUMENT_TREE. */
+    private const val PICK_DIRECTORY_REQUEST = 0x5AF7
+
     init {
       try {
         System.loadLibrary("rust_core")
@@ -2791,6 +3022,7 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeGetBookFilePath(paramsJson: String): String
     @JvmStatic external fun nativeClearBookDownloadState(paramsJson: String): String
     @JvmStatic external fun nativeSetBookFilePath(paramsJson: String): String
+    @JvmStatic external fun nativeRecordServerBook(paramsJson: String): String
     @JvmStatic external fun nativeClearLibrary(paramsJson: String): String
 
     // LibriVox

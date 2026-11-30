@@ -3,13 +3,18 @@ package expo.modules.rustbridge
 import java.io.InputStream
 import java.io.OutputStream
 
+/** Minimum gap between copy-progress reports (see [copyStreamWithProgress]). */
+private const val COPY_PROGRESS_INTERVAL_MS = 500L
+
 /**
  * Copy [input] to [output] while reporting progress and an ETA.
  *
- * [onProgress] is invoked as (percentage 0..100, etaSeconds) and only fires on
- * whole-percent increases to avoid flooding the notification. ETA is derived from
- * the observed throughput so far. If [totalBytes] <= 0 the copy still runs but no
- * progress is reported (percentage would be meaningless without a known size).
+ * [onProgress] is invoked as (percentage 0..100, etaSeconds) on whole-percent
+ * increases, at most once per [COPY_PROGRESS_INTERVAL_MS] — every report becomes a
+ * notification update, and a fast local copy would otherwise post ~100 of them within
+ * a fraction of a second. 100% is always reported. ETA is derived from the observed
+ * throughput so far. If [totalBytes] <= 0 the copy still runs but no progress is
+ * reported (percentage would be meaningless without a known size).
  */
 fun copyStreamWithProgress(
     input: InputStream,
@@ -21,6 +26,7 @@ fun copyStreamWithProgress(
     val buffer = ByteArray(256 * 1024)
     var copied = 0L
     var lastPct = -1
+    var lastReportMs = 0L
     val startMs = System.currentTimeMillis()
 
     while (true) {
@@ -33,9 +39,11 @@ fun copyStreamWithProgress(
 
         if (totalBytes > 0) {
             val pct = ((copied.toDouble() / totalBytes) * 100.0).toInt().coerceIn(0, 100)
-            if (pct > lastPct) {
+            val nowMs = System.currentTimeMillis()
+            if (pct > lastPct && (pct == 100 || nowMs - lastReportMs >= COPY_PROGRESS_INTERVAL_MS)) {
                 lastPct = pct
-                val elapsedSec = (System.currentTimeMillis() - startMs) / 1000.0
+                lastReportMs = nowMs
+                val elapsedSec = (nowMs - startMs) / 1000.0
                 val etaSec = if (elapsedSec > 0.0 && copied > 0) {
                     val bytesPerSec = copied / elapsedSec
                     if (bytesPerSec > 0) ((totalBytes - copied) / bytesPerSec).toInt().coerceAtLeast(0) else 0

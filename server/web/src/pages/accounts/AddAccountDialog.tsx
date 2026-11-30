@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ExternalLink, KeyRound, Mail, Smartphone } from 'lucide-react';
+import { useNavigate } from 'react-router';
+import { ArrowLeft, ExternalLink, Gift, KeyRound, Mail, Smartphone } from 'lucide-react';
 import { keys, useProviders } from '../../api/queries';
 import type { AccountView, LoginMethod, ProviderId, ProviderInfo } from '../../api/types';
 import { Badge } from '../../components/Badge';
@@ -9,7 +10,7 @@ import { ErrorState, SkeletonRows } from '../../components/Feedback';
 import { Modal } from '../../components/Modal';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { toast } from '../../components/Toast';
-import { CredentialsFlow, DeviceCodeFlow, ExternalBrowserFlow } from './LoginFlows';
+import { CredentialsFlow, DeviceCodeFlow, ExternalBrowserFlow, NoSignInFlow } from './LoginFlows';
 import styles from './AddAccountDialog.module.css';
 
 const METHOD_INFO: Record<LoginMethod, { title: string; description: string; Icon: typeof Smartphone }> = {
@@ -28,9 +29,14 @@ const METHOD_INFO: Record<LoginMethod, { title: string; description: string; Ico
     description: 'Sign in with the email and password you use in the store app.',
     Icon: Mail,
   },
+  none: {
+    title: 'No sign-in needed',
+    description: 'Public-domain books, free for everyone.',
+    Icon: Gift,
+  },
 };
 
-const METHOD_ORDER: LoginMethod[] = ['deviceCode', 'credentials', 'externalBrowser'];
+const METHOD_ORDER: LoginMethod[] = ['deviceCode', 'credentials', 'externalBrowser', 'none'];
 
 type Step = { kind: 'provider' } | { kind: 'method'; provider: ProviderInfo } | { kind: 'flow'; provider: ProviderInfo; method: LoginMethod };
 
@@ -55,6 +61,7 @@ export function AddAccountDialog({
   const [chosen, setStep] = useState<Step>({ kind: 'provider' });
   const providers = useProviders();
   const client = useQueryClient();
+  const navigate = useNavigate();
   const reauthProvider = reauth ? providers.data?.find((p) => p.id === reauth.provider) : undefined;
   // Re-authentication starts at the account's store; there is no picker to go back to.
   const start = reauthProvider ? firstStep(reauthProvider) : ({ kind: 'provider' } as Step);
@@ -71,9 +78,12 @@ export function AddAccountDialog({
       list ? [...list.filter((a) => a.id !== account.id), account] : [account],
     );
     void client.invalidateQueries({ queryKey: keys.accounts });
-    if (reauth) toast.success('Signed in again', account.name);
-    else toast.success('Account added', `${account.name}: the first sync has started.`);
     close();
+    if (reauth) toast.success('Signed in again', account.name);
+    else if (account.provider === 'librivox') {
+      toast.success('LibriVox added', 'Now choose some books for the shelf.');
+      void navigate('/library/librivox');
+    } else toast.success('Account added', `${account.name}: the first sync has started.`);
   };
 
   const pickProvider = (p: ProviderInfo) => setStep(firstStep(p));
@@ -170,6 +180,7 @@ export function AddAccountDialog({
           defaultEmail={reauth?.name.includes('@') ? reauth.name : undefined}
         />
       )}
+      {step.kind === 'flow' && step.method === 'none' && <NoSignInFlow provider={step.provider} onAdded={onAdded} />}
 
       {step.kind === 'provider' && (
         <p className={styles.footnote}>

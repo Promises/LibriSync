@@ -1446,11 +1446,14 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "crc32fast",
  "fs2",
  "futures-util",
  "hex",
  "http-body-util",
+ "httpdate",
  "mime_guess",
+ "qrcode",
  "rand",
  "reqwest",
  "rust-core",
@@ -1472,6 +1475,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -1837,6 +1841,12 @@ dependencies = [
  "idna 1.1.0",
  "psl-types",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

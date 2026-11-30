@@ -6,6 +6,21 @@ history (no changelog was kept before v0.0.24), so wording is approximate.
 
 ## v0.0.36
 
+- New: connect the app to your own LibriSync Server, a self-hosted companion that syncs
+  your stores and downloads in the background (see the GitHub page). Browse the
+  server's library, get books onto the server, download them to your phone, or both in
+  one step. Pair by scanning a QR code or with the server's API key. Optional — the app
+  works exactly as before without a server.
+- New: the app keeps track of your download folder. Books already in it (for example
+  downloaded by another app) are recognised, and books whose files you deleted are
+  noticed. Settings → Storage → Scan Download Folder shows what was found, with a
+  details screen. Nothing is ever deleted by a scan.
+- Fixed: choosing a download folder could fail with an error after the app had been in
+  the background for a while.
+- Audible Plus titles you no longer have access to now say so straight away, instead of
+  failing later as a damaged download.
+- Buttons are easier to read in both light and dark mode.
+- Fewer notification updates while a finished book is copied into your folder.
 - LibriSync can now be installed on devices without a portrait screen, such as some
   Chromebooks. Phones still stay in portrait.
 - The app's code is now optimised and compacted for release, as Google Play requires.

@@ -101,11 +101,14 @@ RUN if [ -n "$GIT_REPO" ]; then \
 # Install Node.js dependencies
 RUN npm ci
 
-# Set APP_VERSION and GITHUB_RELEASE as environment variables (read by app.config.js)
+# Set APP_VERSION, GITHUB_RELEASE and ENABLE_SERVER_MODE as environment variables
+# (read by app.config.js). Connected mode is on unless ENABLE_SERVER_MODE=false.
 ARG APP_VERSION
 ARG GITHUB_RELEASE=""
+ARG ENABLE_SERVER_MODE=""
 ENV APP_VERSION=${APP_VERSION}
 ENV GITHUB_RELEASE=${GITHUB_RELEASE}
+ENV ENABLE_SERVER_MODE=${ENABLE_SERVER_MODE}
 
 # Save FFmpeg-Kit AAR before Expo prebuild wipes it
 RUN if [ -f android/app/libs/ffmpeg-kit.aar ]; then \

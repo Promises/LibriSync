@@ -156,6 +156,9 @@ impl LibrisyncProvider {
     /// the pairing code / API key was refused), 400/409 → `invalid_input` carrying the
     /// server's message (409 `not_on_server`: the server doesn't have the book yet),
     /// everything else keeps its status, so 404 → `not_found` and 429/5xx → `network`.
+    /// The server's code is appended to the message (`… (too_many_devices)`,
+    /// `… (locked_down)`) so the app can tell refusals apart and still show the server's
+    /// own words.
     async fn error_from(resp: Response, endpoint: &str) -> LibationError {
         let status = resp.status();
         let body: ServerError = resp.json().await.unwrap_or_default();
@@ -164,6 +167,13 @@ impl LibrisyncProvider {
             .message
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| format!("LibriSync Server request failed ({status})"));
+        let with_code = |message: String| {
+            if code.is_empty() {
+                message
+            } else {
+                format!("{message} ({code})")
+            }
+        };
 
         match status {
             StatusCode::UNAUTHORIZED => LibationError::AuthenticationFailed {
@@ -171,14 +181,10 @@ impl LibrisyncProvider {
                 account_id: None,
             },
             StatusCode::BAD_REQUEST | StatusCode::CONFLICT => {
-                LibationError::InvalidInput(if code.is_empty() {
-                    message
-                } else {
-                    format!("{message} ({code})")
-                })
+                LibationError::InvalidInput(with_code(message))
             }
             _ => LibationError::ApiRequestFailed {
-                message,
+                message: with_code(message),
                 status_code: Some(status.as_u16()),
                 endpoint: Some(endpoint.to_string()),
             },
@@ -696,6 +702,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.error_code(), "auth_expired");
         assert!(refused.to_string().contains("Invalid or expired pairing code"));
+    }
+
+    /// Refusals the app shows as the server words them: too many API-key devices, and a
+    /// server in lockdown. The code rides along so the app can recognise them.
+    #[tokio::test]
+    async fn pairing_refusals_keep_the_servers_message_and_code() {
+        let message = "This server already has 10 paired devices. Revoke some in Settings → Devices, or pair with a code.";
+        let (url, _) = mock_server(409, json!({"error": "too_many_devices", "message": message})).await;
+        let err = LibrisyncProvider
+            .login(json!({"server_url": url, "api_key": "k", "name": "P"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "invalid_input");
+        assert!(err.to_string().contains(&format!("{message} (too_many_devices)")), "{err}");
+
+        let message = "This server is in read-only demo mode: changes are disabled.";
+        let (url, _) = mock_server(403, json!({"error": "locked_down", "message": message})).await;
+        let err = LibrisyncProvider
+            .login(json!({"server_url": url, "api_key": "k", "name": "P"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&format!("{message} (locked_down)")), "{err}");
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ name = "librisync-server"
 path = "src/main.rs"
 
 [dependencies]
+# SVG QR code of a pairing link (GET /devices/pairing/qr). Pure Rust, SVG renderer only.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rust-core = { path = "../native/rust-core" }
 
 # Must match rust-core's majors: two libsqlite3-sys versions won't link, and

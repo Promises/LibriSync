@@ -97,6 +97,7 @@ pub fn router(app: AppState) -> Router {
         // Devices (connected mode)
         .route("/devices", get(devices::list))
         .route("/devices/pairing", post(devices::create_pairing))
+        .route("/devices/pairing/qr", get(devices::pairing_qr))
         .route("/devices/pair", post(devices::pair))
         .route("/devices/me", get(devices::me))
         .route("/devices/me/wants", get(devices::wants).post(devices::add_want))

@@ -774,3 +774,35 @@ fn lockdown_whitelist_matches_specific_routes_before_wildcards() {
     assert!(lockdown_may(&Method::DELETE, "/api/v1/devices/me/wants/B1"));
     assert!(!lockdown_may(&Method::PATCH, "/api/v1/accounts/x"));
 }
+
+#[tokio::test]
+async fn the_pairing_qr_is_an_svg_for_the_api_key_even_under_lockdown_but_not_for_devices() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| {
+        cfg.lockdown = true;
+        cfg.application_url = Some("https://example.org/librisync-demo".into());
+    })
+    .await;
+    let key = app.api_key();
+
+    // The API key in the query string, as a link handed to a reviewer would carry it.
+    let r = call(&app, req("GET", &format!("/api/v1/devices/pairing/qr?apikey={key}"), &[], None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("content-type"), Some("image/svg+xml"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(String::from_utf8_lossy(&r.body).contains("<svg"));
+    // Each request issues a new single-use code.
+    let codes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pairing_codes").fetch_one(&app.db).await.unwrap();
+    assert_eq!(codes, 1);
+
+    // Without credentials: refused. A paired phone: refused (device admin is not its job).
+    assert_eq!(call(&app, req("GET", "/api/v1/devices/pairing/qr", &[], None)).await.status, StatusCode::UNAUTHORIZED);
+    let r = call(&app, req("POST", "/api/v1/devices/pair", &[("x-api-key", &key)], Some(json!({ "name": "Phone", "platform": "android" })))).await;
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(device(&app, &token, "GET", "/api/v1/devices/pairing/qr", None).await.status, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn the_pairing_link_is_encoded_the_way_the_app_parses_it() {
+    let link = super::devices::pairing_link_for_tests("https://example.org/librisync-demo", "ABCD2345");
+    assert_eq!(link, "librisync://pair?url=https%3A%2F%2Fexample.org%2Flibrisync-demo&code=ABCD2345");
+}

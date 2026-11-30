@@ -437,6 +437,9 @@ pub fn lockdown_may(method: &Method, path: &str) -> bool {
         ["books", _] | ["books", _, "cover" | "files" | "archive.zip" | "device-plan"]
         | ["books", _, "files", _] => read,
         ["devices", "me", "wants"] => read || *method == Method::POST,
+        // A QR of a fresh pairing link for the API key (paired devices are already kept
+        // off `/devices/*` by `device_may`), so a reviewer can be sent one link to scan.
+        ["devices", "pairing", "qr"] => read,
         ["devices", "me", "wants", _] => *method == Method::DELETE,
         _ => false,
     }

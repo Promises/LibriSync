@@ -50,6 +50,50 @@ pub async fn create_pairing(
     Ok(Json(PairingCode { code, expires_at, url: app.external_url() }))
 }
 
+/// `GET /devices/pairing/qr`: an SVG QR code of a fresh pairing link
+/// (`librisync://pair?url=…&code=…`, as the web UI's Devices panel shows), for an admin
+/// without the web UI — e.g. a link with `?apikey=` handed to a reviewer: open it, scan it
+/// with the app. Every request issues a new single-use code (valid 10 minutes); the
+/// response is never cached.
+pub async fn pairing_qr(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    client: Client,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult<Response> {
+    require_admin(&principal)?;
+    let server_url = super::files::public_base(&app, &client, &headers, &uri)?;
+    let (code, expires_at) = devices::create_pairing_code(&app.db).await?;
+    let link = pairing_link(&server_url, &code);
+    let svg = qrcode::QrCode::new(link.as_bytes())
+        .map_err(|e| ApiError::internal(format!("QR code: {e}")))?
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(320, 320)
+        .quiet_zone(true)
+        .build();
+    tracing::info!("Pairing QR issued (valid until {expires_at})");
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "image/svg+xml"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
+    )
+        .into_response())
+}
+
+/// The link the app's QR scanner and `librisync://` deep link understand; parameters are
+/// percent-encoded like the web UI's `encodeURIComponent`.
+fn pairing_link(server_url: &str, code: &str) -> String {
+    format!("librisync://pair?url={}&code={}", urlencoding::encode(server_url), urlencoding::encode(code))
+}
+
+#[cfg(test)]
+pub(super) fn pairing_link_for_tests(server_url: &str, code: &str) -> String {
+    pairing_link(server_url, code)
+}
+
 #[derive(Deserialize)]
 pub struct PairBody {
     #[serde(default)]

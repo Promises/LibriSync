@@ -29,8 +29,7 @@ use crate::{LibationError, Result};
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, Headers, LoginInput, PlanOptions, Provider,
-    ProviderId,
+    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanOptions, Provider, ProviderId,
 };
 
 /// Prefix for `Accounts.account_id`. The server's device id is a bare id that could
@@ -186,16 +185,19 @@ impl LibrisyncProvider {
         }
     }
 
-    /// Resolve a part URL against the server and make sure parts served by this server
-    /// carry the device token. The server is meant to put the header in itself; adding
-    /// it when missing costs nothing and keeps a server that forgets from producing a
-    /// plan that 401s on every byte.
+    /// Resolve a part URL against the server and decide which credentials go with it.
+    ///
+    /// The device token is the phone's only credential for its server, so the server
+    /// does not get to choose where it goes: every `Authorization` / `Cookie` header the
+    /// plan carries is dropped, and `Authorization: Bearer <token>` is added only when
+    /// the resolved URL is under the server URL — same scheme, host and port, and under
+    /// its path. A plan pointing at another host, at plain http while paired over https,
+    /// or at another app on the same host gets no credentials at all.
     ///
     /// A relative URL is relative to the server URL, path included: a server behind a
     /// reverse proxy at `https://host/librisync` that sends `/api/v1/…` means
-    /// `https://host/librisync/api/v1/…`, not the proxy's root. The token goes only to
-    /// URLs under the server URL (same origin and path prefix), never to another site
-    /// or another app on the same host.
+    /// `https://host/librisync/api/v1/…`, not the proxy's root. Only http(s) URLs are
+    /// accepted.
     fn authorize_part(part: &mut DownloadPart, conn: &Connection) -> Result<()> {
         let (url, headers) = match part {
             DownloadPart::Plain { url, headers, .. }
@@ -213,13 +215,40 @@ impl LibrisyncProvider {
         let resolved = base
             .join(relative)
             .map_err(|e| LibationError::InvalidData(format!("Invalid part URL from server: {e}")))?;
+        if resolved.scheme() != "http" && resolved.scheme() != "https" {
+            return Err(LibationError::InvalidData(format!(
+                "The server's device plan has a non-HTTP file URL ({})",
+                resolved.scheme()
+            )));
+        }
         *url = resolved.to_string();
 
+        headers.retain(|name, _| !CREDENTIAL_HEADERS.iter().any(|c| name.eq_ignore_ascii_case(c)));
+        // `url` normalises dot segments (`%2e%2e` included), so a path that climbs out
+        // of the server's path no longer starts with it.
         let ours = resolved.origin() == base.origin() && resolved.path().starts_with(base.path());
-        if ours && !has_header(headers, "authorization") {
+        if ours {
             headers.insert("Authorization".into(), format!("Bearer {}", conn.token));
         }
         Ok(())
+    }
+
+    /// Make every file name in the server's plan a plain file name. The engine puts
+    /// them in its cache folder as given, so a name with a path in it (`../x`,
+    /// `/data/…`) would write outside it. A name is reduced to its last path component;
+    /// one that is still unusable (empty, `.`/`..`, control characters, overlong)
+    /// becomes `part-N.<ext>`, keeping its extension only if it is a known audio or
+    /// archive type.
+    fn sanitize_part_names(plan: &mut DownloadPlan) {
+        for (i, part) in plan.parts.iter_mut().enumerate() {
+            let (filename, default_ext) = match part {
+                DownloadPart::Plain { filename, .. } => (filename, "m4b"),
+                DownloadPart::Aaxc { filename, .. } => (filename, "aaxc"),
+                DownloadPart::Aax { filename, .. } => (filename, "aax"),
+                DownloadPart::Zip { .. } => continue,
+            };
+            *filename = safe_file_name(filename, i + 1, default_ext);
+        }
     }
 
     /// Record the server's book in the phone DB, so the download engine has title,
@@ -277,6 +306,56 @@ impl LibrisyncProvider {
     }
 }
 
+/// Headers that carry credentials. The server's plan never gets to set them; the
+/// provider adds the device token itself where it belongs.
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+
+/// Extensions a generated part name may keep.
+const SAFE_EXTENSIONS: [&str; 12] = [
+    "m4b", "m4a", "mp3", "mp4", "aac", "ogg", "opus", "flac", "wav", "aax", "aaxc", "zip",
+];
+
+/// Longest file name taken as is (bytes); filesystems stop at 255.
+const MAX_FILE_NAME: usize = 200;
+
+/// `name` as a plain file name (see `sanitize_part_names`); `number` is the part's
+/// 1-based position, for the generated fallback.
+fn safe_file_name(name: &str, number: usize, default_ext: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let usable = !base.is_empty()
+        && base != "."
+        && base != ".."
+        && base.len() <= MAX_FILE_NAME
+        && !base.chars().any(char::is_control);
+    if usable {
+        return base.to_string();
+    }
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| SAFE_EXTENSIONS.contains(&ext.as_str()))
+        .unwrap_or_else(|| default_ext.to_string());
+    format!("part-{number}.{ext}")
+}
+
+/// Refuse a book id that can't safely name a file. The id becomes cache file names on
+/// the phone (`<id>.zip`, `<id>.m4b`) and the local product id, so it must not contain
+/// a path separator, `..` or control characters.
+pub fn validate_book_id(id: &str) -> Result<()> {
+    let bad = id.trim().is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.chars().any(char::is_control);
+    if bad {
+        return Err(LibationError::InvalidInput(format!(
+            "Invalid book id from the server: {:?}",
+            id.chars().take(80).collect::<String>()
+        )));
+    }
+    Ok(())
+}
+
 /// Record a server book (a `BookView`-shaped JSON object) in the phone DB, exactly as a
 /// download through this provider would, linked to the connected server's account.
 ///
@@ -292,11 +371,8 @@ pub async fn record_server_book(db: &Database, book: Value, account_id: &str) ->
     if book.id.trim().is_empty() || book.title.trim().is_empty() {
         return Err(LibationError::InvalidInput("A server book needs an id and a title".into()));
     }
+    validate_book_id(&book.id)?;
     LibrisyncProvider::record_book(db, &book, account_id).await
-}
-
-fn has_header(headers: &Headers, name: &str) -> bool {
-    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 fn required<'a>(input: &'a LoginInput, key: &str) -> Result<&'a str> {
@@ -378,6 +454,7 @@ impl Provider for LibrisyncProvider {
         _options: &PlanOptions,
     ) -> Result<DownloadPlan> {
         let conn = Self::connection_of(creds)?;
+        validate_book_id(item_ref)?;
         let endpoint = format!("/api/v1/books/{}/device-plan", urlencoding::encode(item_ref));
 
         let resp = Self::client()?
@@ -397,6 +474,9 @@ impl Provider for LibrisyncProvider {
             .filter(|b| !b.is_null())
             .map(serde_json::from_value::<ServerBook>)
             .transpose()?;
+        if let Some(book) = &book {
+            validate_book_id(&book.id)?;
+        }
         let plan_value = match body.get_mut("plan") {
             Some(plan) => plan.take(),
             None => body,
@@ -411,6 +491,7 @@ impl Provider for LibrisyncProvider {
         for part in &mut plan.parts {
             Self::authorize_part(part, &conn)?;
         }
+        Self::sanitize_part_names(&mut plan);
 
         if let Some(book) = book {
             Self::record_book(db, &book, &conn.account_id).await?;
@@ -713,10 +794,99 @@ mod tests {
         assert!(headers.contains_key("Authorization"));
     }
 
+    /// A part as the server might send it: `url` with its own credential headers.
+    fn zip_with_headers(url: &str) -> DownloadPart {
+        DownloadPart::Zip {
+            url: url.into(),
+            headers: [
+                ("Authorization".to_string(), "Bearer server-chosen".to_string()),
+                ("cookie".to_string(), "session=abc".to_string()),
+                ("X-Other".to_string(), "kept".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn https_conn() -> Connection {
+        Connection {
+            server_url: "https://host.example/librisync".into(),
+            token: "tok".into(),
+            account_id: "librisync:dev1".into(),
+        }
+    }
+
+    #[test]
+    fn server_supplied_credentials_are_always_dropped() {
+        let conn = https_conn();
+        for url in [
+            "https://cdn.example.com/x.zip",
+            "http://host.example/librisync/x.zip",
+            "/api/v1/books/B1/archive.zip",
+        ] {
+            let mut part = zip_with_headers(url);
+            LibrisyncProvider::authorize_part(&mut part, &conn).unwrap();
+            let DownloadPart::Zip { headers, .. } = part else { unreachable!() };
+            assert!(!headers.keys().any(|k| k.eq_ignore_ascii_case("cookie")), "{url}");
+            assert_ne!(headers.get("Authorization").map(String::as_str), Some("Bearer server-chosen"), "{url}");
+            assert_eq!(headers.get("X-Other").map(String::as_str), Some("kept"), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_absolute_url_on_another_host_gets_no_token() {
+        let mut part = zip_with_headers("https://cdn.example.com/librisync/x.zip");
+        LibrisyncProvider::authorize_part(&mut part, &https_conn()).unwrap();
+        let DownloadPart::Zip { url, headers } = part else { unreachable!() };
+        assert_eq!(url, "https://cdn.example.com/librisync/x.zip");
+        assert!(!headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
+    }
+
+    #[test]
+    fn plain_http_while_paired_over_https_gets_no_token() {
+        let mut part = zip_with_headers("http://host.example/librisync/api/v1/books/B1/archive.zip");
+        LibrisyncProvider::authorize_part(&mut part, &https_conn()).unwrap();
+        let DownloadPart::Zip { headers, .. } = part else { unreachable!() };
+        assert!(!headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
+    }
+
+    #[test]
+    fn a_relative_url_under_the_base_path_gets_the_device_token() {
+        let mut part = zip_with_headers("/api/v1/books/B1/archive.zip");
+        LibrisyncProvider::authorize_part(&mut part, &https_conn()).unwrap();
+        let DownloadPart::Zip { url, headers } = part else { unreachable!() };
+        assert_eq!(url, "https://host.example/librisync/api/v1/books/B1/archive.zip");
+        assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer tok"));
+        assert_eq!(headers.keys().filter(|k| k.eq_ignore_ascii_case("authorization")).count(), 1);
+    }
+
+    #[test]
+    fn a_path_climbing_out_of_the_server_path_gets_no_token() {
+        for url in ["/../other-app/x.zip", "https://host.example/librisync/%2e%2e/other/x.zip"] {
+            let mut part = zip_with_headers(url);
+            LibrisyncProvider::authorize_part(&mut part, &https_conn()).unwrap();
+            let DownloadPart::Zip { url: resolved, headers } = part else { unreachable!() };
+            assert!(!resolved.contains("/librisync/"), "{url} → {resolved}");
+            assert!(!headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_non_http_part_url_is_refused() {
+        for url in ["file:///data/data/x", "ftp://host.example/librisync/x.zip"] {
+            let mut part = zip_with_headers(url);
+            assert!(LibrisyncProvider::authorize_part(&mut part, &https_conn()).is_err(), "{url}");
+        }
+    }
+
     #[tokio::test]
-    async fn download_plan_keeps_a_servers_own_header_and_foreign_urls_untouched() {
+    async fn download_plan_sends_no_credentials_to_a_foreign_url() {
         let mut body = device_plan("https://cdn.example.com/x.zip");
-        body["plan"]["parts"][0] = json!({"kind": "zip", "url": "https://cdn.example.com/x.zip"});
+        body["plan"]["parts"][0] = json!({
+            "kind": "zip",
+            "url": "https://cdn.example.com/x.zip",
+            "headers": {"Authorization": "Bearer tok123", "Cookie": "s=1"}
+        });
         let (url, _) = mock_server(200, body).await;
         let db = Database::new_in_memory().await.unwrap();
 
@@ -727,10 +897,83 @@ mod tests {
         match &plan.parts[0] {
             DownloadPart::Zip { url, headers } => {
                 assert_eq!(url, "https://cdn.example.com/x.zip");
-                assert!(headers.is_empty(), "token must not go to another host");
+                assert!(headers.is_empty(), "no credentials may go to another host: {headers:?}");
             }
             other => panic!("unexpected part {other:?}"),
         }
+    }
+
+    #[test]
+    fn part_file_names_are_reduced_to_safe_base_names() {
+        let cases = [
+            ("Book.m4b", "Book.m4b"),
+            ("../../../etc/passwd.mp3", "passwd.mp3"),
+            ("/data/data/tech.henning.librisync/files/audible.db", "audible.db"),
+            ("..\\..\\x.m4a", "x.m4a"),
+            ("sub/dir/", "part-3.m4b"),
+            ("..", "part-3.m4b"),
+            (".", "part-3.m4b"),
+            ("", "part-3.m4b"),
+            ("evil\u{0}.mp3", "part-3.mp3"),
+            ("bad\nname.exe", "part-3.m4b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(safe_file_name(input, 3, "m4b"), expected, "{input:?}");
+        }
+        let long = format!("{}.flac", "a".repeat(300));
+        assert_eq!(safe_file_name(&long, 1, "m4b"), "part-1.flac");
+        assert_eq!(safe_file_name("x/..", 2, "aaxc"), "part-2.aaxc");
+    }
+
+    #[test]
+    fn book_ids_that_could_name_a_path_are_refused() {
+        for ok in ["B0TEST0001", "chirp_42", "9781234567890", "librivox_12"] {
+            assert!(validate_book_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", " ", "../x", "a/b", "a\\b", "..", "x..y", "a\nb", "a\u{0}"] {
+            assert!(validate_book_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_plan_sanitises_names_and_refuses_unsafe_ids() {
+        let mut body = device_plan("/api/v1/books/B0TEST0001/files/a.m4b");
+        body["plan"]["parts"] = json!([
+            {"kind": "plain", "url": "/api/v1/books/B0TEST0001/files/a", "filename": "../../shared_prefs/x.xml"},
+            {"kind": "plain", "url": "/api/v1/books/B0TEST0001/files/b", "filename": ".."}
+        ]);
+        let (url, seen) = mock_server(200, body.clone()).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let plan = LibrisyncProvider
+            .download_plan(&db, &creds(&url), "B0TEST0001", &json!({}))
+            .await
+            .unwrap();
+        let names: Vec<_> = plan
+            .parts
+            .iter()
+            .map(|p| match p {
+                DownloadPart::Plain { filename, .. } => filename.clone(),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["x.xml", "part-2.m4b"]);
+
+        // An unsafe id asked for is refused before any request is made.
+        let before = seen.lock().unwrap().len();
+        let err = LibrisyncProvider
+            .download_plan(&db, &creds(&url), "../B0TEST0001", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "invalid_input");
+        assert_eq!(seen.lock().unwrap().len(), before);
+
+        // …and so is an unsafe id in the book the server sends back.
+        body["book"]["id"] = json!("../../evil");
+        let (url, _) = mock_server(200, body).await;
+        assert!(LibrisyncProvider
+            .download_plan(&db, &creds(&url), "B0TEST0001", &json!({}))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

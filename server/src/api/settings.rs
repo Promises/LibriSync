@@ -18,7 +18,13 @@ pub async fn get(State(app): State<AppState>, Extension(principal): Extension<Pr
     Json(s)
 }
 
-pub async fn put(State(app): State<AppState>, JsonBody(new): JsonBody<Settings>) -> ApiResult<Json<Settings>> {
+pub async fn put(State(app): State<AppState>, JsonBody(mut new): JsonBody<Settings>) -> ApiResult<Json<Settings>> {
+    new.general.external_url_from_env = false;
+    if app.cfg.application_url.is_some() {
+        // The field shows the environment's value read-only; keep the user's own.
+        new.general.external_url = app.stored_settings().general.external_url;
+    }
+    new.normalize();
     new.validate().map_err(|e| ApiError::invalid_field(e.field, e.message))?;
     let old = app.settings();
     settings::save(&app.db, &new).await?;

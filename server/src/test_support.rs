@@ -93,7 +93,9 @@ pub async fn test_app_configured(
         log_override: None,
         ffmpeg: "ffmpeg".into(),
         ffprobe: "ffprobe".into(),
-        application_url: String::new(),
+        application_url: None,
+        url_base: String::new(),
+        trusted_proxies: Default::default(),
     };
     adjust(&mut cfg);
     let app = App::build(Deps {

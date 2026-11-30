@@ -56,6 +56,14 @@ pub struct General {
     #[serde(default)]
     pub api_key: String,
     pub log_level: LogLevel,
+    /// The address phones and links use to reach this server
+    /// (`https://example.com/librisync`); `None` = work it out from each request.
+    /// Missing from settings saved before it existed.
+    #[serde(default)]
+    pub external_url: Option<String>,
+    /// Read-only: `LIBRISYNC_APPLICATION_URL` is set and overrides `external_url`.
+    #[serde(default)]
+    pub external_url_from_env: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +132,8 @@ impl Default for Settings {
                 instance_name: "LibriSync".into(),
                 api_key: String::new(),
                 log_level: LogLevel::Info,
+                external_url: None,
+                external_url_from_env: false,
             },
             media: Media {
                 library_dir: String::new(),
@@ -171,10 +181,28 @@ pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
 }
 
 impl Settings {
+    /// Put free-form fields in canonical form before validating and saving: a blank
+    /// external URL is unset, a set one loses its trailing slash. A value that isn't a
+    /// URL is left alone for [`Settings::validate`] to reject.
+    pub fn normalize(&mut self) {
+        if let Some(url) = &self.general.external_url {
+            if let Ok(n) = crate::net::normalize_external_url(url) {
+                self.general.external_url = n;
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), FieldError> {
         let name = self.general.instance_name.trim();
         if name.is_empty() || name.chars().count() > 100 {
             return err("general.instanceName", "must be 1–100 characters");
+        }
+        if let Some(url) = &self.general.external_url {
+            match crate::net::normalize_external_url(url) {
+                Ok(Some(n)) if n == *url => {}
+                Ok(_) => return err("general.externalUrl", "must be a URL without a trailing slash"),
+                Err(e) => return err("general.externalUrl", e),
+            }
         }
         if let Err(e) = template::validate(&self.media.folder_template) {
             return err("media.folderTemplate", e);
@@ -257,6 +285,7 @@ pub async fn save(pool: &SqlitePool, settings: &Settings) -> sqlx::Result<()> {
     let mut stored = settings.clone();
     // Read-only fields have their own sources; don't persist copies that could go stale.
     stored.general.api_key.clear();
+    stored.general.external_url_from_env = false;
     stored.media.library_dir.clear();
     let json = serde_json::to_string(&stored).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
@@ -384,6 +413,29 @@ mod tests {
         let json = serde_json::to_value(&on).unwrap();
         assert_eq!(json["audible"]["includePlusCatalog"], true);
         assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), on);
+    }
+
+    #[test]
+    fn the_external_url_is_optional_normalised_and_validated() {
+        let mut stored = serde_json::to_value(Settings::default()).unwrap();
+        stored["general"].as_object_mut().unwrap().remove("externalUrl");
+        stored["general"].as_object_mut().unwrap().remove("externalUrlFromEnv");
+        let loaded: Settings = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded.general.external_url, None, "settings saved before it existed load");
+
+        let mut s = Settings::default();
+        s.general.external_url = Some(" https://example.com/librisync/ ".into());
+        s.normalize();
+        assert_eq!(s.general.external_url.as_deref(), Some("https://example.com/librisync"));
+        assert_eq!(s.validate(), Ok(()));
+        s.general.external_url = Some("  ".into());
+        s.normalize();
+        assert_eq!(s.general.external_url, None);
+        for bad in ["example.com/librisync", "ftp://example.com", "https://example.com/?x=1"] {
+            s.general.external_url = Some(bad.into());
+            s.normalize();
+            assert_eq!(field_of(&s), "general.externalUrl", "{bad}");
+        }
     }
 
     #[tokio::test]

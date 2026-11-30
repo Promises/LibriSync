@@ -25,7 +25,7 @@ futures-util = "0.3"
 async-trait = "0.1"
 
 axum = { version = "0.8", features = ["macros"] }
-tower = "0.5"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "trace", "catch-panic"] }
 rust-embed = "8.5"
 mime_guess = "2"

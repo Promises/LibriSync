@@ -186,10 +186,16 @@ impl LibrisyncProvider {
         }
     }
 
-    /// Resolve a part URL against the server (the server may send `/api/v1/...`) and
-    /// make sure parts served by this server carry the device token. The server is
-    /// meant to put the header in itself; adding it when missing costs nothing and keeps
-    /// a server that forgets from producing a plan that 401s on every byte.
+    /// Resolve a part URL against the server and make sure parts served by this server
+    /// carry the device token. The server is meant to put the header in itself; adding
+    /// it when missing costs nothing and keeps a server that forgets from producing a
+    /// plan that 401s on every byte.
+    ///
+    /// A relative URL is relative to the server URL, path included: a server behind a
+    /// reverse proxy at `https://host/librisync` that sends `/api/v1/…` means
+    /// `https://host/librisync/api/v1/…`, not the proxy's root. The token goes only to
+    /// URLs under the server URL (same origin and path prefix), never to another site
+    /// or another app on the same host.
     fn authorize_part(part: &mut DownloadPart, conn: &Connection) -> Result<()> {
         let (url, headers) = match part {
             DownloadPart::Plain { url, headers, .. }
@@ -199,12 +205,18 @@ impl LibrisyncProvider {
         };
         let base = url::Url::parse(&format!("{}/", conn.server_url))
             .map_err(|e| LibationError::InvalidInput(format!("Invalid server URL: {e}")))?;
+        // `/x` is server-relative; `//host/x` is a network-path reference (another host).
+        let relative = match url.strip_prefix('/') {
+            Some(rest) if !rest.starts_with('/') => rest,
+            _ => url.as_str(),
+        };
         let resolved = base
-            .join(url)
+            .join(relative)
             .map_err(|e| LibationError::InvalidData(format!("Invalid part URL from server: {e}")))?;
         *url = resolved.to_string();
 
-        if resolved.origin() == base.origin() && !has_header(headers, "authorization") {
+        let ours = resolved.origin() == base.origin() && resolved.path().starts_with(base.path());
+        if ours && !has_header(headers, "authorization") {
             headers.insert("Authorization".into(), format!("Bearer {}", conn.token));
         }
         Ok(())
@@ -635,6 +647,70 @@ mod tests {
         let book = queries::find_book_by_asin(db.pool(), "B0TEST0001").await.unwrap().unwrap();
         assert_eq!(book.title, "The Test Book");
         assert_eq!(book.length_in_minutes, 321);
+    }
+
+    /// A server behind a reverse proxy under a sub-path (`https://host/librisync`):
+    /// pairing, the device plan and the plan's file URLs all keep the path.
+    #[tokio::test]
+    async fn a_server_under_a_sub_path_keeps_its_path_everywhere() {
+        let (url, seen) = mock_server(200, json!({"deviceId": "dev1", "token": "tok123"})).await;
+        let creds_out = LibrisyncProvider
+            .login(json!({"server_url": format!("{url}/librisync/"), "code": "ABCD2345", "name": "Pixel 6"}))
+            .await
+            .unwrap();
+        assert_eq!(creds_out["server_url"], format!("{url}/librisync"));
+        assert_eq!(seen.lock().unwrap()[0].path, "/librisync/api/v1/devices/pair");
+
+        let (url, seen) = mock_server(200, device_plan("/api/v1/books/B0TEST0001/files/Book.m4b")).await;
+        let server = format!("{url}/librisync");
+        let db = Database::new_in_memory().await.unwrap();
+        let plan = LibrisyncProvider
+            .download_plan(&db, &creds(&server), "B0TEST0001", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap()[0].path, "/librisync/api/v1/books/B0TEST0001/device-plan");
+        match &plan.parts[0] {
+            DownloadPart::Plain { url: part_url, headers, .. } => {
+                assert_eq!(part_url, &format!("{server}/api/v1/books/B0TEST0001/files/Book.m4b"));
+                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer tok123"));
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+
+    #[test]
+    fn part_urls_resolve_under_the_server_path_and_the_token_stays_there() {
+        let conn = Connection {
+            server_url: "https://host.example/librisync".into(),
+            token: "tok".into(),
+            account_id: "librisync:dev1".into(),
+        };
+        let cases = [
+            ("https://host.example/librisync/api/v1/books/B1/files/a.m4b", "https://host.example/librisync/api/v1/books/B1/files/a.m4b", true),
+            ("/api/v1/books/B1/archive.zip", "https://host.example/librisync/api/v1/books/B1/archive.zip", true),
+            ("api/v1/books/B1/archive.zip", "https://host.example/librisync/api/v1/books/B1/archive.zip", true),
+            // Same host, but another app on it: no token.
+            ("https://host.example/other-app/x.zip", "https://host.example/other-app/x.zip", false),
+            ("https://host.example/librisyncx/x.zip", "https://host.example/librisyncx/x.zip", false),
+            ("http://host.example/librisync/x.zip", "http://host.example/librisync/x.zip", false),
+            ("//cdn.example.com/x.zip", "https://cdn.example.com/x.zip", false),
+            ("https://cdn.example.com/x.zip", "https://cdn.example.com/x.zip", false),
+        ];
+        for (input, expected, token) in cases {
+            let mut part = DownloadPart::Zip { url: input.into(), headers: Default::default() };
+            LibrisyncProvider::authorize_part(&mut part, &conn).unwrap();
+            let DownloadPart::Zip { url, headers } = part else { unreachable!() };
+            assert_eq!(url, expected, "{input}");
+            assert_eq!(headers.contains_key("Authorization"), token, "{input}");
+        }
+
+        // At the root, a server-relative URL is simply under the root.
+        let root = Connection { server_url: "http://192.168.1.5:8383".into(), ..conn };
+        let mut part = DownloadPart::Zip { url: "/api/v1/books/B1/archive.zip".into(), headers: Default::default() };
+        LibrisyncProvider::authorize_part(&mut part, &root).unwrap();
+        let DownloadPart::Zip { url, headers } = part else { unreachable!() };
+        assert_eq!(url, "http://192.168.1.5:8383/api/v1/books/B1/archive.zip");
+        assert!(headers.contains_key("Authorization"));
     }
 
     #[tokio::test]

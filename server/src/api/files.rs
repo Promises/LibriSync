@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, Uri};
+use axum::http::{header, HeaderMap, Method, Uri};
 use axum::response::Response;
 use axum::{Extension, Json};
 use rust_core::providers::{DownloadPart, DownloadPlan};
@@ -17,6 +17,7 @@ use crate::auth::{self, Principal};
 use crate::books::BookView;
 use crate::error::{ApiError, ApiResult};
 use crate::files::{self, BookFolder, Decision, FileInfo, Validators};
+use crate::net::Client;
 use crate::state::AppState;
 use crate::zipstream::{ZipEntry, ZipLayout};
 
@@ -141,54 +142,31 @@ pub struct DevicePlanView {
     book: BookView,
 }
 
-/// The address the caller reached us on: `LIBRISYNC_APPLICATION_URL` when set, else the
-/// forwarded proto/host from a reverse proxy, else the request's own `Host`.
-pub(super) fn public_base(app: &AppState, headers: &HeaderMap, uri: &Uri) -> ApiResult<String> {
-    let configured = app.cfg.application_url.trim().trim_end_matches('/');
-    if !configured.is_empty() {
-        return Ok(configured.to_string());
+/// The address the caller reached us on, URL base included: the external URL when set
+/// (`LIBRISYNC_APPLICATION_URL`, else Settings → General), else a trusted proxy's
+/// `X-Forwarded-Proto` / `X-Forwarded-Host`, else the request's own `Host` over http.
+pub(super) fn public_base(app: &AppState, client: &Client, headers: &HeaderMap, uri: &Uri) -> ApiResult<String> {
+    if let Some(url) = app.external_url() {
+        return Ok(url);
     }
-    let first = |name: &str| {
-        headers
-            .get(name)
+    let proto = client.forwarded_proto.as_deref().unwrap_or("http");
+    let host = match &client.forwarded_host {
+        Some(h) => h.clone(),
+        None => headers
+            .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
             .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .filter(|h| !h.is_empty())
             .map(str::to_string)
-    };
-    let proto = first("x-forwarded-proto")
-        .map(|p| p.to_ascii_lowercase())
-        .filter(|p| p == "http" || p == "https")
-        .unwrap_or_else(|| "http".into());
-    let mut host = match first("x-forwarded-host") {
-        Some(h) => {
-            // A proxy on a non-default port may send it separately.
-            match first("x-forwarded-port").filter(|_| !h.contains(':') || h.ends_with(']')) {
-                Some(port) if port.bytes().all(|b| b.is_ascii_digit()) && port != default_port(&proto) => {
-                    format!("{h}:{port}")
-                }
-                _ => h,
-            }
-        }
-        None => first("host")
             .or_else(|| uri.authority().map(|a| a.to_string()))
             .ok_or_else(|| ApiError::invalid("The request has no Host header"))?,
-    };
-    host = host.to_ascii_lowercase();
-    let valid = host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b));
+    }
+    .to_ascii_lowercase();
+    let valid = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b));
     if !valid {
         return Err(ApiError::invalid("The request's Host header is not a host name"));
     }
-    Ok(format!("{proto}://{host}"))
-}
-
-fn default_port(proto: &str) -> &'static str {
-    if proto == "https" {
-        "443"
-    } else {
-        "80"
-    }
+    Ok(format!("{proto}://{host}{}", app.cfg.url_base))
 }
 
 /// `GET /books/{id}/device-plan`: a plan the phone's download engine runs as-is, with
@@ -197,6 +175,7 @@ pub async fn device_plan(
     State(app): State<AppState>,
     Path(id): Path<String>,
     Extension(principal): Extension<Principal>,
+    client: Client,
     headers: HeaderMap,
     uri: Uri,
 ) -> ApiResult<Json<DevicePlanView>> {
@@ -211,7 +190,7 @@ pub async fn device_plan(
     let not_there = || ApiError::not_on_server("The book's files are no longer on the server");
     let folder = files::book_folder(&app, &id).await?.ok_or_else(not_there)?;
     let audio = audio_files(&folder).await?;
-    let base = format!("{}/api/v1/books/{}", public_base(&app, &headers, &uri)?, urlencoding::encode(&id));
+    let base = format!("{}/api/v1/books/{}", public_base(&app, &client, &headers, &uri)?, urlencoding::encode(&id));
     let auth_headers: BTreeMap<String, String> = [("Authorization".to_string(), format!("Bearer {token}"))].into();
     let part = match audio.as_slice() {
         [] => return Err(not_there()),

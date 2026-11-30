@@ -3,6 +3,11 @@
 The contract between `server/src` (backend) and `server/web` (UI). JSON in and out,
 `camelCase` keys, timestamps are RFC 3339 UTC strings, ids are strings unless noted.
 
+**URL base.** With `LIBRISYNC_URL_BASE` set (e.g. `/librisync`), every path below — the
+web UI, `/api/v1/*`, the event stream and `/ping` — is served under it
+(`/librisync/api/v1/books`, `/librisync/ping`), and anything outside it is `404`. The
+paths in this document are relative to the base.
+
 **Auth.** Every `/api/v1/*` route except those marked *anon* requires a session cookie
 (`librisync_session`, set by `auth/login`), the API key (`X-Api-Key` header or `?apikey=`
 query), or a paired device's token (`Authorization: Bearer <token>`, see
@@ -10,8 +15,23 @@ query), or a paired device's token (`Authorization: Bearer <token>`, see
 Unauthenticated → `401 {"error":"unauthorized"}`.
 Cookie-authenticated requests other than GET/HEAD must come from the UI's own origin
 (CSRF): `Sec-Fetch-Site` must be `same-origin` or `none`, or, without that header, `Origin`
-must match `Host` (or `X-Forwarded-Host`); otherwise `403 {"error":"forbidden"}`. API-key
-and device-token requests are exempt. A request body must be sent as `Content-Type: application/json`.
+must match `Host` (or `X-Forwarded-Host` from a trusted proxy); otherwise `403 {"error":"forbidden"}`. API-key
+and device-token requests are exempt. A request body must be sent as `Content-Type: application/json`,
+and may be at most 1 MiB (`413`, `invalid_input`).
+
+**Failed credentials are limited** per client address (an IPv6 client counts as its /64),
+separately for sign-in, API keys, device tokens, pairing codes and the setup code: after
+5 failures within an hour each further attempt must wait 1 s, 2 s, 4 s … up to 60 s after
+the previous failure, and 20 failures within the hour lock that address out of that kind
+of credential for 15 minutes. While limited, a request is refused before its credential is
+looked at → `429 rate_limited` with `Retry-After` (seconds), even if the credential is
+right. A successful sign-in clears the address's sign-in failures. Sign-in is also limited
+per user name: once a name has 10 failures within the hour from any mix of addresses, each
+address that has itself failed for it may try it only once per 15 minutes; addresses with
+no failures for the name are unaffected (so an attacker can't lock the admin out). Wrong
+pairing codes are additionally capped at 100 per 10 minutes server-wide. The client address
+is the TCP peer, or — only when the peer is in `LIBRISYNC_TRUSTED_PROXIES` — the
+right-most `X-Forwarded-For` entry that isn't a trusted proxy (else `X-Real-IP`).
 
 **Errors.** Any non-2xx carries `{"error": "<machine_code>", "message": "<human text>"}`,
 plus `"field": "<dotted.path>"` on `400 invalid_input` when one field is at fault
@@ -29,7 +49,7 @@ Machine codes include `unauthorized`, `forbidden`, `not_found`, `invalid_input`,
 
 | Method | Path | Notes |
 |---|---|---|
-| GET/HEAD | `/ping` | *anon*. `{"status":"OK"}` — Docker HEALTHCHECK |
+| GET/HEAD | `/ping` | *anon*. `{"status":"OK"}` — Docker HEALTHCHECK (`librisync-server healthcheck` calls `<base>/ping`) |
 | GET | `/api/v1/system/status` | `SystemStatus` |
 | GET | `/api/v1/health` | `HealthItem[]` |
 | GET | `/api/v1/system/tasks` | `ScheduledTask[]` |
@@ -78,12 +98,16 @@ sync failed), `notifications` (last delivery failed).
 | Method | Path | Body → Response |
 |---|---|---|
 | GET | `/api/v1/auth/state` | *anon* → `{ "setupRequired": bool, "authenticated": bool, "username": string\|null }` |
-| POST | `/api/v1/auth/setup` | *anon, only while setupRequired* `{username, password}` → `204` + session cookie |
-| POST | `/api/v1/auth/login` | *anon* `{username, password}` → `204` + session cookie; `401` on bad credentials |
+| POST | `/api/v1/auth/setup` | *anon, only while setupRequired* `{username, password, setupCode}` → `204` + session cookie. `setupCode` is the one-time code the server prints to its log at start-up while no user exists (16 characters from the pairing alphabet, shown as `ABCD-EFGH-JKMN-PQRS`; case, dashes and spaces ignored; a new one on every start). Missing or wrong → `400 invalid_input` with `field: "setupCode"`; already set up → `409 conflict` |
+| POST | `/api/v1/auth/login` | *anon* `{username, password}` → `204` + session cookie; `401` on bad credentials; `429 rate_limited` (see above) |
 | POST | `/api/v1/auth/logout` | → `204`, clears cookie |
 | POST | `/api/v1/auth/password` | `{currentPassword, newPassword}` → `204`; wrong current password → `400 invalid_input` with `field: "currentPassword"` |
 
-Passwords: minimum 8 characters.
+Passwords: minimum 8 characters. A wrong `currentPassword` counts as a failed sign-in.
+
+The session cookie is `librisync_session`, `HttpOnly`, `SameSite=Lax`, `Path=<URL base>` (or
+`/`), and `Secure` when the request arrived over HTTPS (`X-Forwarded-Proto: https` from a
+trusted proxy).
 
 ## Providers
 
@@ -231,7 +255,7 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is `LIBRISYNC_APPLICATION_URL` when set, else `null` (the UI then uses its own origin). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
+| POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is the external URL (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`) when set, else `null` (the UI then uses its own origin plus the URL base). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
 | POST | `/api/v1/devices/pair` | *anon* (the code is the credential) **or** the API key | `{ code, name, platform? }` → `{ deviceId, token }`; or with `X-Api-Key` / `?apikey=` and `{ name, platform? }` (no code). See below |
 | GET | `/api/v1/devices` | admin | → `DeviceView[]` (revoked devices are not listed) |
 | DELETE | `/api/v1/devices/{id}` | admin | revoke → `204`; its token stops working at once (`401`) and its wants are deleted. `404` if unknown or already revoked |
@@ -249,10 +273,9 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
 - **API-key pairing:** with `X-Api-Key` or `?apikey=` the code is not needed; a wrong key →
   `401 unauthorized`. A session cookie does **not** count: a cookie-only request needs a
   code like an anonymous one. The app exchanges the key once and does not keep it.
-- **Rate limit:** every attempt counts, successful or not, codes and API keys alike: 10 per
-  minute per client address and 30 per minute in total → `429 rate_limited` with
-  `Retry-After` (seconds). The address is the TCP peer: behind a reverse proxy all phones
-  share the proxy's allowance (forwarded addresses are not trusted, any client can set them).
+- **Rate limit:** wrong codes and wrong API keys count against the client address as
+  described under *Failed credentials are limited* above (codes and keys separately, plus
+  the server-wide cap on wrong codes) → `429 rate_limited` with `Retry-After` (seconds).
 - The token is 256 random bits (64 hex characters), returned once; only its SHA-256 is
   stored. A paired device starts with `lastSeen: null`; it is updated at most once a
   minute while the token is used.
@@ -308,8 +331,10 @@ Any authenticated caller may fetch files; the phone uses its device token.
               "embed_metadata": false, "chapters": [], "join_parts": false, "licence_throttled": false },
     "book": { "id": "B0X", "status": "downloaded", … } }
   ```
-  The base URL is `LIBRISYNC_APPLICATION_URL` when set; otherwise `X-Forwarded-Proto` (http/https)
-  and `X-Forwarded-Host` (+ `X-Forwarded-Port`) from a reverse proxy, else the request's `Host`.
+  The base URL is the external URL when set (`LIBRISYNC_APPLICATION_URL`, else
+  `general.externalUrl`); otherwise `X-Forwarded-Proto` (http/https) and `X-Forwarded-Host`
+  (+ `X-Forwarded-Port`) from a trusted proxy, else `http://` and the request's `Host`, followed
+  by the URL base.
   `404` if the book isn't in the library; `409 not_on_server` if the server hasn't downloaded
   it, or its files are missing on disk.
 
@@ -362,7 +387,17 @@ type HistoryItem = {
 
 ```ts
 type Settings = {
-  general: { instanceName: string; apiKey: string /* read-only */; logLevel: 'debug'|'info'|'warn' };
+  general: {
+    instanceName: string; apiKey: string /* read-only */; logLevel: 'debug'|'info'|'warn';
+    // The address phones and links use to reach this server ("https://example.com/librisync"):
+    // absolute http(s), no credentials, query or fragment; a trailing slash is trimmed; null
+    // = work it out per request. Used for device-plan file URLs, the pairing `url` and the
+    // webhook `applicationUrl`. Missing from older settings = null.
+    externalUrl: string | null;
+    // Read-only: LIBRISYNC_APPLICATION_URL is set. It then overrides externalUrl, which reads
+    // back as the environment's value; a PUT keeps the stored value.
+    externalUrlFromEnv: boolean;
+  };
   media: {
     libraryDir: string;                 // read-only (env)
     folderTemplate: string;             // "{author}/{series}/{seriesSequence} - {title}"
@@ -413,4 +448,4 @@ type AbsConfig = { url: string; apiKey: string; libraryId: string; pathPrefix?: 
 | POST | `/api/v1/notifications/test` | body = a `Notification` (unsaved allowed) → `{ ok, message }` |
 | POST | `/api/v1/notifications/abs/libraries` | `{url, apiKey, id?}` → `{ id, name, folders: string[] }[]`. With `id` of a saved Audiobookshelf connection, a masked `apiKey` (`"********"`) means "use the stored key" (only for the same server as the stored `url`) |
 
-Webhook payload: `{ eventType, instanceName, applicationUrl, time, account?: {id, provider, name}, book?: {id, title, authors, series, seriesSequence, outputPath}, message }`.
+Webhook payload (`applicationUrl` = the external URL, or `""`): `{ eventType, instanceName, applicationUrl, time, account?: {id, provider, name}, book?: {id, title, authors, series, seriesSequence, outputPath}, message }`.

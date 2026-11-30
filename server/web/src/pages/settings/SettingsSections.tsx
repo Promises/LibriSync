@@ -4,6 +4,7 @@ import { Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { settingsApi } from '../../api/endpoints';
 import { keys, useBooks } from '../../api/queries';
 import type { Settings } from '../../api/types';
+import { BASE } from '../../base';
 import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { useConfirm } from '../../components/Confirm';
@@ -375,6 +376,28 @@ export function GeneralSection({ draft, set, errors }: SectionProps) {
       <div className={styles.stack}>
         <FormField label="Instance name" error={errors['general.instanceName']} hint="Shown in notifications, to tell several servers apart.">
           {(p) => <TextInput {...p} value={g.instanceName} onChange={(e) => set('general', 'instanceName', e.target.value)} />}
+        </FormField>
+        <FormField
+          label="External URL"
+          error={errors['general.externalUrl']}
+          hint={
+            g.externalUrlFromEnv
+              ? 'Set by the LIBRISYNC_APPLICATION_URL environment variable.'
+              : 'The address phones and links use to reach this server, e.g. https://example.com/librisync. Leave it empty to use the address in your browser.'
+          }
+        >
+          {(p) => (
+            <TextInput
+              {...p}
+              type="url"
+              inputMode="url"
+              spellCheck={false}
+              placeholder={`${window.location.origin}${BASE}`}
+              readOnly={g.externalUrlFromEnv}
+              value={g.externalUrl ?? ''}
+              onChange={(e) => set('general', 'externalUrl', e.target.value.trim() === '' ? null : e.target.value)}
+            />
+          )}
         </FormField>
         <ApiKeyField apiKey={g.apiKey} />
         <FormField label="Log level" error={errors['general.logLevel']} hint="Debug is verbose; use it while chasing a problem.">

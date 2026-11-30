@@ -5,6 +5,7 @@
 mod accounts;
 mod api;
 mod auth;
+mod authlimit;
 mod backfill;
 mod books;
 mod config;
@@ -19,6 +20,7 @@ mod health;
 mod history;
 mod logging;
 mod login;
+mod net;
 mod notify;
 mod pacing;
 mod queue;
@@ -75,8 +77,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `librisync-server healthcheck`: exit 0 if `/ping` answers, 1 otherwise (Docker
-/// HEALTHCHECK without curl in the image).
+/// `librisync-server healthcheck`: exit 0 if `<url base>/ping` answers, 1 otherwise
+/// (Docker HEALTHCHECK without curl in the image).
 async fn healthcheck() -> ExitCode {
     let cfg = match Config::from_env() {
         Ok(c) => c,
@@ -137,15 +139,30 @@ async fn serve() -> Result<()> {
 
     start_background(&app).await;
 
+    if !cfg.url_base.is_empty() {
+        tracing::info!("Serving under the URL base {}/", cfg.url_base);
+    }
+    if !cfg.trusted_proxies.is_empty() {
+        tracing::info!("Trusting X-Forwarded-* headers from {}", cfg.trusted_proxies);
+    }
+    if let Some(code) = app.setup_code() {
+        let line = "*".repeat(64);
+        tracing::warn!("{line}");
+        tracing::warn!("No admin user exists yet. To create one, open the web UI and enter");
+        tracing::warn!("this one-time setup code: {}", auth::display_setup_code(&code));
+        tracing::warn!("(A new code is printed on every start until setup is done.)");
+        tracing::warn!("{line}");
+    }
+
     let addr = SocketAddr::new(cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    tracing::info!("Listening on http://{addr}");
+    tracing::info!("Listening on http://{addr}{}/", cfg.url_base);
 
     let shutdown = app.shutdown.clone();
     let router = api::router(app.clone());
-    // Connect info gives `devices/pair` the client address for its rate limit.
+    // Connect info gives every request its TCP peer (client address, trusted proxies).
     let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
         wait_for_signal().await;
         shutdown.cancel();

@@ -22,8 +22,10 @@ use sqlx::SqlitePool;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 
+use crate::authlimit::{Kind, Limited};
 use crate::devices::{self, DeviceView};
 use crate::error::ApiError;
+use crate::net::Client;
 use crate::state::AppState;
 use crate::time;
 
@@ -208,16 +210,42 @@ pub async fn prune_sessions(pool: &SqlitePool) -> sqlx::Result<u64> {
         .rows_affected())
 }
 
-pub fn session_cookie(token: &str) -> HeaderValue {
-    let v = format!(
-        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-        SESSION_DAYS * 24 * 3600
-    );
+/// Where the cookie applies: the URL base (`/librisync`, which by the cookie path rules
+/// covers `/librisync` and everything under `/librisync/` but not `/librisyncfoo`), or
+/// `/`. `Secure` when the request came over HTTPS (through a trusted proxy).
+fn cookie_attributes(url_base: &str, secure: bool) -> String {
+    let path = if url_base.is_empty() { "/" } else { url_base };
+    let secure = if secure { "; Secure" } else { "" };
+    format!("Path={path}; HttpOnly; SameSite=Lax{secure}")
+}
+
+pub fn session_cookie(token: &str, url_base: &str, secure: bool) -> HeaderValue {
+    let v = format!("{COOKIE}={token}; {}; Max-Age={}", cookie_attributes(url_base, secure), SESSION_DAYS * 24 * 3600);
     HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-pub fn clear_cookie() -> HeaderValue {
-    HeaderValue::from_static("librisync_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+pub fn clear_cookie(url_base: &str, secure: bool) -> HeaderValue {
+    let v = format!("{COOKIE}=; {}; Max-Age=0", cookie_attributes(url_base, secure));
+    HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// Characters of the first-run setup code: the pairing alphabet (no 0/O, 1/I/L).
+const SETUP_CODE_LEN: usize = 16;
+
+/// A new first-run setup code: 16 characters (~79 bits) from the pairing alphabet.
+pub fn new_setup_code() -> String {
+    (0..SETUP_CODE_LEN / devices::CODE_LEN).map(|_| devices::new_code()).collect()
+}
+
+/// `ABCD-EFGH-JKMN-PQRS`, for the log.
+pub fn display_setup_code(code: &str) -> String {
+    code.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
+}
+
+/// Does `typed` match the setup code (any case, dashes and spaces ignored)?
+pub fn is_setup_code(app: &AppState, typed: &str) -> bool {
+    let Some(code) = app.setup_code() else { return false };
+    constant_time_eq(devices::normalize_code(typed).as_bytes(), code.as_bytes())
 }
 
 pub fn cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -256,33 +284,76 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
 }
 
+/// The outcome of [`authenticate`].
+pub enum Auth {
+    Ok(Principal),
+    /// No credential, or an expired session cookie.
+    Anonymous,
+    /// A wrong API key or device token (counted and logged).
+    Denied,
+    /// Too many wrong ones from this address; the credential was not looked at.
+    Limited(Limited),
+}
+
+impl Auth {
+    pub fn principal(self) -> Option<Principal> {
+        match self {
+            Auth::Ok(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Check an API key from `client`, counting a wrong one against its address.
+pub fn check_api_key(app: &AppState, key: &str, client: &Client) -> Result<bool, Limited> {
+    app.auth_limiter.check(Kind::ApiKey, client.ip)?;
+    if is_api_key(app, key) {
+        return Ok(true);
+    }
+    tracing::warn!("Invalid API key from {}", client.ip_str());
+    app.auth_limiter.fail(Kind::ApiKey, client.ip);
+    Ok(false)
+}
+
 /// Resolve the caller from the API key, a device token or the session cookie, in that
 /// order. A bearer token that doesn't name a live device is refused even if a valid
-/// cookie comes with it.
-pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri) -> Option<Principal> {
+/// cookie comes with it. Wrong keys and tokens count against the client's address
+/// ([`crate::authlimit`]); a session cookie is not limited (an expired one is normal).
+pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri, client: &Client) -> Auth {
     if let Some(key) = api_key_from(headers, uri) {
-        return is_api_key(app, &key).then(Principal::api_key);
+        return match check_api_key(app, &key, client) {
+            Ok(true) => Auth::Ok(Principal::api_key()),
+            Ok(false) => Auth::Denied,
+            Err(l) => Auth::Limited(l),
+        };
     }
     if let Some(token) = bearer_token(headers) {
+        if let Err(l) = app.auth_limiter.check(Kind::DeviceToken, client.ip) {
+            return Auth::Limited(l);
+        }
         return match devices::by_token(&app.db, &token).await {
             Ok(Some(mut device)) => {
                 devices::touch(&app.db, &mut device).await;
-                Some(Principal { user: None, device: Some(device) })
+                Auth::Ok(Principal { user: None, device: Some(device) })
             }
-            Ok(None) => None,
+            Ok(None) => {
+                tracing::warn!("Invalid device token from {}", client.ip_str());
+                app.auth_limiter.fail(Kind::DeviceToken, client.ip);
+                Auth::Denied
+            }
             Err(e) => {
                 tracing::error!("Device lookup failed: {e}");
-                None
+                Auth::Anonymous
             }
         };
     }
-    let token = cookie_token(headers)?;
+    let Some(token) = cookie_token(headers) else { return Auth::Anonymous };
     match session_user(&app.db, &token).await {
-        Ok(Some(user)) => Some(Principal { user: Some(user), device: None }),
-        Ok(None) => None,
+        Ok(Some(user)) => Auth::Ok(Principal { user: Some(user), device: None }),
+        Ok(None) => Auth::Anonymous,
         Err(e) => {
             tracing::error!("Session lookup failed: {e}");
-            None
+            Auth::Anonymous
         }
     }
 }
@@ -294,8 +365,9 @@ pub fn is_anonymous(path: &str) -> bool {
 /// Did this request come from our own pages? `Sec-Fetch-Site` (sent by every current
 /// browser) must be `same-origin` or `none` (typed into the address bar); without it,
 /// the `Origin` must name the host the request was sent to. A request with neither
-/// header isn't trusted.
-pub fn same_origin(headers: &HeaderMap) -> bool {
+/// header isn't trusted. `forwarded_host` is a trusted proxy's `X-Forwarded-Host`
+/// ([`Client::forwarded_host`]); from anyone else that header is ignored.
+pub fn same_origin(headers: &HeaderMap, forwarded_host: Option<&str>) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return matches!(site.to_str().map(str::to_ascii_lowercase).as_deref(), Ok("same-origin" | "none"));
     }
@@ -307,9 +379,11 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         None => host.to_string(),
     };
     // Behind a reverse proxy that rewrites Host, the original host is forwarded.
-    [header::HOST.as_str(), "x-forwarded-host"]
-        .iter()
-        .filter_map(|h| headers.get(*h).and_then(|v| v.to_str().ok()))
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .into_iter()
+        .chain(forwarded_host)
         .any(|h| h.trim().eq_ignore_ascii_case(&authority))
 }
 
@@ -343,10 +417,11 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
     if is_anonymous(&path) {
         return next.run(req).await;
     }
-    match authenticate(&app, req.headers(), req.uri()).await {
-        Some(principal) => {
+    let client = req.extensions().get::<Client>().cloned().unwrap_or_default();
+    match authenticate(&app, req.headers(), req.uri(), &client).await {
+        Auth::Ok(principal) => {
             let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-            if principal.user.is_some() && !safe && !same_origin(req.headers()) {
+            if principal.user.is_some() && !safe && !same_origin(req.headers(), client.forwarded_host.as_deref()) {
                 tracing::warn!("Refused a cross-site {} {path}", req.method());
                 return ApiError::new(StatusCode::FORBIDDEN, "forbidden", "Cross-site request refused").into_response();
             }
@@ -356,7 +431,8 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
-        None => ApiError::unauthorized().into_response(),
+        Auth::Limited(l) => ApiError::rate_limited(&l).into_response(),
+        Auth::Anonymous | Auth::Denied => ApiError::unauthorized().into_response(),
     }
 }
 

@@ -56,7 +56,7 @@ type DeviceView = { id: string; name: string; platform: string; createdAt: strin
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| POST | `/devices/pairing` | admin (session or API key) | → `{ code, expiresAt }`. One-time code, 10 min, 8 chars from an unambiguous alphabet. The **web UI** renders the QR from its own origin: `librisync://pair?url=<origin>&code=<code>` (the UI knows the URL the user actually reaches the server on, e.g. through the reverse proxy; `LIBRISYNC_APPLICATION_URL` is used if set). |
+| POST | `/devices/pairing` | admin (session or API key) | → `{ code, expiresAt }`. One-time code, 10 min, 8 chars from an unambiguous alphabet. The **web UI** renders the QR from its own address: `librisync://pair?url=<origin + URL base>&code=<code>` (the UI knows the URL the user actually reaches the server on, e.g. through the reverse proxy); the external URL (Settings → General, or `LIBRISYNC_APPLICATION_URL`) is used if set. The panel shows the encoded address and warns when it is plain http on a public host or differs from the browser's. The server URL may carry a path (`https://host/librisync`); the app keeps it for every call, resolves relative part URLs under it, and sends the token only to URLs under it. |
 | POST | `/devices/pair` | **anon** with a code, **or** the admin API key | `{ code, name, platform }` → `{ deviceId, token }`; or with header `X-Api-Key` and body `{ name, platform }` (no code). Code is single-use; rate-limited (failed API keys count too); token (256-bit) is returned once and stored only as a SHA-256 hash. A session cookie does not count as the API-key path. |
 | GET | `/devices` | admin | `DeviceView[]` |
 | DELETE | `/devices/{id}` | admin | revoke |

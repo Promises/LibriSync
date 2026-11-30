@@ -185,7 +185,8 @@ async fn the_api_key_can_pair_instead_of_a_code_but_a_session_cannot() {
     assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthorized")));
 
     // A session cookie is not the API-key path: without a code there is nothing to check.
-    let setup = call(&app, req("POST", "/api/v1/auth/setup", &[], Some(json!({ "username": "admin", "password": "long enough" })))).await;
+    let code = app.setup_code().unwrap();
+    let setup = call(&app, req("POST", "/api/v1/auth/setup", &[], Some(json!({ "username": "admin", "password": "long enough", "setupCode": code })))).await;
     let cookie = setup.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
     let r = call(&app, req("POST", "/api/v1/devices/pair", &[("cookie", &cookie), ("sec-fetch-site", "same-origin")], body())).await;
     assert_eq!((r.status, r.json()["field"].as_str()), (StatusCode::BAD_REQUEST, Some("code")));
@@ -193,32 +194,50 @@ async fn the_api_key_can_pair_instead_of_a_code_but_a_session_cannot() {
 }
 
 #[tokio::test]
-async fn pairing_attempts_are_rate_limited_per_address_and_in_total() {
+async fn wrong_pairing_codes_and_keys_are_limited_per_address() {
+    use crate::authlimit::FREE_FAILURES;
     let (app, _dir) = test_app().await;
     let attempt = |ip: [u8; 4], key: Option<&str>| {
         let auth: Vec<(&str, &str)> = key.map(|k| vec![("x-api-key", k)]).unwrap_or_default();
         let body = if key.is_some() { json!({ "name": "P" }) } else { json!({ "code": "ABCDEFGH", "name": "P" }) };
         from_ip(req("POST", "/api/v1/devices/pair", &auth, Some(body)), ip)
     };
-    // Wrong codes and wrong API keys both count.
-    for i in 0..crate::devices::PAIR_PER_IP_PER_MINUTE {
-        let key = (i % 2 == 0).then_some("wrong");
-        assert_eq!(call(&app, attempt([192, 168, 1, 5], key)).await.status, StatusCode::UNAUTHORIZED);
+    let home = [192, 168, 1, 5];
+    for _ in 0..FREE_FAILURES {
+        assert_eq!(call(&app, attempt(home, None)).await.status, StatusCode::UNAUTHORIZED);
     }
-    let r = call(&app, attempt([192, 168, 1, 5], None)).await;
+    let r = call(&app, attempt(home, None)).await;
     assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")));
     assert!(r.header("retry-after").unwrap().parse::<u64>().unwrap() >= 1);
-    // Even the right key waits once the address is over the limit.
-    let key = app.api_key();
-    assert_eq!(call(&app, attempt([192, 168, 1, 5], Some(&key))).await.status, StatusCode::TOO_MANY_REQUESTS);
 
-    // Another address may still try, up to the global cap.
-    let mut statuses = Vec::new();
-    for i in 0..40u8 {
-        statuses.push(call(&app, attempt([10, 0, 0, i], None)).await.status);
+    // Wrong API keys count separately, then the right key waits too: once an address
+    // is limited, its key is not looked at.
+    for _ in 0..FREE_FAILURES {
+        assert_eq!(call(&app, attempt(home, Some("wrong"))).await.status, StatusCode::UNAUTHORIZED);
     }
-    let limited = statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count();
-    assert_eq!(40 - limited, crate::devices::PAIR_GLOBAL_PER_MINUTE - crate::devices::PAIR_PER_IP_PER_MINUTE);
+    let key = app.api_key();
+    assert_eq!(call(&app, attempt(home, Some(&key))).await.status, StatusCode::TOO_MANY_REQUESTS);
+    // A wrong key on any other route counts the same way.
+    let r = call(&app, from_ip(req("GET", "/api/v1/books", &[("x-api-key", &key)], None), home)).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Another address is not affected.
+    assert_eq!(call(&app, attempt([10, 0, 0, 1], Some(&key))).await.status, StatusCode::OK);
+    let r = call(&app, from_ip(req("GET", "/api/v1/books", &[("x-api-key", &key)], None), [10, 0, 0, 1])).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn wrong_device_tokens_are_limited_per_address() {
+    use crate::authlimit::FREE_FAILURES;
+    let (app, _dir) = test_app().await;
+    let (_, token) = pair(&app, "Pixel 6").await;
+    let with = |t: &str, ip: [u8; 4]| from_ip(req("GET", "/api/v1/devices/me", &[("authorization", &format!("Bearer {t}"))], None), ip);
+    for _ in 0..FREE_FAILURES {
+        assert_eq!(call(&app, with("forged", [203, 0, 113, 9])).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(call(&app, with("forged", [203, 0, 113, 9])).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call(&app, with(&token, [198, 51, 100, 1])).await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -447,7 +466,10 @@ fn plan_of(r: &Resp) -> DownloadPlan {
 
 #[tokio::test]
 async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
-    let (app, _dir) = test_app().await;
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| {
+        cfg.trusted_proxies = crate::net::TrustedProxies::parse("172.18.0.0/16").unwrap();
+    })
+    .await;
     downloaded_book(&app, "B1", &[("Book.m4b", b"audio"), ("cover.jpg", b"jpg")]).await;
     downloaded_book(&app, "B2", &[("01 - A.mp3", b"a"), ("02 - B.mp3", b"b")]).await;
     add_book(&app, "acct", "librofm", "B3", "Not yet").await;
@@ -471,15 +493,21 @@ async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
     let r = call(&app, req("GET", path, &[("authorization", headers["Authorization"].as_str())], None)).await;
     assert_eq!(r.body, b"audio");
 
-    // Through a TLS reverse proxy.
+    // Through a TLS reverse proxy (a trusted one).
     let bearer = format!("Bearer {token}");
-    let proxied = req(
-        "GET",
-        "/api/v1/books/B2/device-plan",
-        &[("authorization", &bearer), ("x-forwarded-proto", "https"), ("x-forwarded-host", "books.example.com")],
-        None,
-    );
-    let r = call(&app, proxied).await;
+    let proxied = || {
+        req(
+            "GET",
+            "/api/v1/books/B2/device-plan",
+            &[("authorization", &bearer), ("x-forwarded-proto", "https"), ("x-forwarded-host", "books.example.com")],
+            None,
+        )
+    };
+    // From a peer that isn't a trusted proxy, the forwarded headers mean nothing.
+    let r = call(&app, from_ip(proxied(), [203, 0, 113, 9])).await;
+    let DownloadPart::Zip { url, .. } = &plan_of(&r).parts[0] else { panic!() };
+    assert_eq!(url, "http://librisync.local:8383/api/v1/books/B2/archive.zip");
+    let r = call(&app, from_ip(proxied(), [172, 18, 0, 2])).await;
     let plan = plan_of(&r);
     let DownloadPart::Zip { url, headers } = &plan.parts[0] else { panic!("{:?}", plan.parts) };
     assert_eq!(url, "https://books.example.com/api/v1/books/B2/archive.zip");
@@ -499,7 +527,7 @@ async fn the_device_plan_points_the_phone_at_the_files_with_its_own_token() {
 #[tokio::test]
 async fn the_application_url_wins_over_request_headers() {
     let (app, _dir) = test_app_configured(Default::default(), |cfg| {
-        cfg.application_url = "https://librisync.example.org/".into();
+        cfg.application_url = Some("https://librisync.example.org".into());
     })
     .await;
     downloaded_book(&app, "B1", &[("Book.m4b", b"audio")]).await;
@@ -507,6 +535,54 @@ async fn the_application_url_wins_over_request_headers() {
     let r = device(&app, &token, "GET", "/api/v1/books/B1/device-plan", None).await;
     let DownloadPart::Plain { url, .. } = &plan_of(&r).parts[0] else { panic!() };
     assert_eq!(url, "https://librisync.example.org/api/v1/books/B1/files/Book.m4b");
+
+    // The environment overrides the setting, which shows it read-only.
+    let mut settings = admin(&app, "GET", "/api/v1/settings", None).await.json();
+    assert_eq!(settings["general"]["externalUrl"], "https://librisync.example.org");
+    assert_eq!(settings["general"]["externalUrlFromEnv"], true);
+    settings["general"]["externalUrl"] = json!("https://other.example.com");
+    let r = admin(&app, "PUT", "/api/v1/settings", Some(settings)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["general"]["externalUrl"], "https://librisync.example.org");
+    assert_eq!(admin(&app, "POST", "/api/v1/devices/pairing", None).await.json()["url"], "https://librisync.example.org");
+}
+
+#[tokio::test]
+async fn the_external_url_setting_is_used_for_plans_and_pairing() {
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.url_base = "/librisync".into()).await;
+    downloaded_book(&app, "B1", &[("Book.m4b", b"audio")]).await;
+    let code = {
+        let r = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await;
+        assert_eq!(r.json()["url"], Value::Null, "no external URL: the UI uses its own address");
+        r.json()["code"].as_str().unwrap().to_string()
+    };
+    let r = call(&app, req("POST", "/librisync/api/v1/devices/pair", &[], Some(json!({ "code": code, "name": "P" })))).await;
+    let token = r.json()["token"].as_str().unwrap().to_string();
+
+    // Unset: the request's own host, with the URL base.
+    let r = device(&app, &token, "GET", "/librisync/api/v1/books/B1/device-plan", None).await;
+    let DownloadPart::Plain { url, headers, .. } = &plan_of(&r).parts[0] else { panic!() };
+    assert_eq!(url, "http://librisync.local:8383/librisync/api/v1/books/B1/files/Book.m4b");
+    let path = url.strip_prefix("http://librisync.local:8383").unwrap();
+    let r = call(&app, req("GET", path, &[("authorization", headers["Authorization"].as_str())], None)).await;
+    assert_eq!((r.status, r.body.as_slice()), (StatusCode::OK, b"audio".as_slice()), "the plan's URL works");
+
+    // Set in the UI: used everywhere, trailing slash trimmed.
+    let mut settings = admin(&app, "GET", "/librisync/api/v1/settings", None).await.json();
+    assert_eq!(settings["general"]["externalUrl"], Value::Null);
+    assert_eq!(settings["general"]["externalUrlFromEnv"], false);
+    settings["general"]["externalUrl"] = json!("ftp://nope");
+    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings.clone())).await;
+    assert_eq!((r.status, r.json()["field"].as_str()), (StatusCode::BAD_REQUEST, Some("general.externalUrl")));
+    settings["general"]["externalUrl"] = json!("https://bergen.example.net/librisync/");
+    let r = admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings)).await;
+    assert_eq!(r.json()["general"]["externalUrl"], "https://bergen.example.net/librisync");
+    let r = device(&app, &token, "GET", "/librisync/api/v1/books/B1/device-plan", None).await;
+    let DownloadPart::Plain { url, .. } = &plan_of(&r).parts[0] else { panic!() };
+    assert_eq!(url, "https://bergen.example.net/librisync/api/v1/books/B1/files/Book.m4b");
+    let r = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await;
+    assert_eq!(r.json()["url"], "https://bergen.example.net/librisync");
+    assert_eq!(app.external_url().as_deref(), Some("https://bergen.example.net/librisync"), "and notifications");
 }
 
 async fn settle(app: &AppState) {

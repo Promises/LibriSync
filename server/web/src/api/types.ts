@@ -70,6 +70,8 @@ export type AuthState = {
 };
 
 export type Credentials = { username: string; password: string };
+/** `POST /auth/setup`: `setupCode` is the one-time code printed in the server log. */
+export type SetupRequest = Credentials & { setupCode: string };
 
 // ---- Providers ---------------------------------------------------------------------
 
@@ -309,6 +311,10 @@ export type Settings = {
     /** Read-only. */
     apiKey: string;
     logLevel: ServerLogLevel;
+    /** The address phones and links use to reach this server; null = this browser's. */
+    externalUrl: string | null;
+    /** Read-only: LIBRISYNC_APPLICATION_URL is set and overrides externalUrl. */
+    externalUrlFromEnv: boolean;
   };
   media: {
     /** Read-only (env). */

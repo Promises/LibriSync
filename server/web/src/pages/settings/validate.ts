@@ -9,11 +9,29 @@ function intIn(v: number, min: number, max: number): boolean {
   return Number.isInteger(v) && v >= min && v <= max;
 }
 
+/** Why an external URL won't do, or null if it's fine. Mirrors the server's check. */
+export function externalUrlProblem(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return 'Enter a full address, e.g. https://example.com/librisync.';
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'Use an http:// or https:// address.';
+  if (url.username || url.password) return 'Leave out the user name and password.';
+  if (url.search || url.hash) return 'Leave out the ?query and #fragment.';
+  return null;
+}
+
 /** Client-side checks for the ranges API.md documents. The server validates again. */
 export function validateSettings(s: Settings): FieldErrors {
   const e: FieldErrors = {};
 
   if (!s.general.instanceName.trim()) e['general.instanceName'] = 'Give this instance a name.';
+  if (s.general.externalUrl !== null && !s.general.externalUrlFromEnv) {
+    const problem = externalUrlProblem(s.general.externalUrl);
+    if (problem) e['general.externalUrl'] = problem;
+  }
 
   if (!s.media.folderTemplate.trim()) e['media.folderTemplate'] = 'The template cannot be empty.';
   else if (!s.media.folderTemplate.includes('{title}'))

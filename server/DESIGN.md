@@ -44,6 +44,9 @@ app and the iOS port):
 Env: `LIBRISYNC_CONFIG_DIR` (default `/config`), `LIBRISYNC_LIBRARY_DIR` (default
 `/audiobooks`), `LIBRISYNC_PORT` (default `8383`), `LIBRISYNC_BIND` (default `0.0.0.0`),
 `LIBRISYNC_LOG` (default `info`), `FFMPEG_PATH` / `FFPROBE_PATH` (default from `PATH`),
+`LIBRISYNC_URL_BASE` (default empty: served at the root), `LIBRISYNC_TRUSTED_PROXIES`
+(default empty: trust nobody's `X-Forwarded-*`), `LIBRISYNC_APPLICATION_URL` (overrides the
+External URL setting),
 `PUID`/`PGID`/`UMASK`/`TZ` (entrypoint only).
 
 The core DB keeps the core's own schema untouched. Server state lives in `server.db` with
@@ -195,8 +198,39 @@ secret entered again, so a stored secret can never be redirected to another serv
 
 - First start with no user: the UI shows a setup page that creates the admin
   user (argon2 hash; at most two hashes run at once, so a login flood queues rather than
-  exhausting CPU and memory). Sessions are an `HttpOnly`, `SameSite=Lax` cookie backed
-  by the `sessions` table.
+  exhausting CPU and memory). Setup needs the **one-time setup code** the server prints to
+  its log at start-up (16 characters, in memory only, new on every start, spent by setup),
+  so whoever reaches a fresh server first over the internet can't claim it. There is no
+  loopback exemption: behind a reverse proxy on the same host every request comes from
+  loopback, and a proxy that doesn't add `X-Forwarded-For` would make the internet look
+  local. Sessions are an `HttpOnly`, `SameSite=Lax` cookie backed by the `sessions` table,
+  scoped to the URL base and `Secure` when the request came over HTTPS through a trusted
+  proxy.
+- **URL base** (`LIBRISYNC_URL_BASE`, the *arr "URL Base"): the reverse proxy passes
+  `/librisync/…` through unchanged; the server strips the base before routing, so every
+  route is the same as at the root, and answers `404` outside it. The UI is built with
+  relative asset paths and `index.html` is rewritten when served (absolute asset paths
+  under the base, plus `<meta name="librisync-base">` for the router, API client, event
+  stream and covers) — no `<base href>`, which would break the in-page `#section` links.
+- **Trusted proxies** (`LIBRISYNC_TRUSTED_PROXIES`, IPs/CIDRs, default none): only when the
+  TCP peer is one is `X-Forwarded-For` (right-most entry that isn't a trusted proxy) /
+  `X-Real-IP` taken as the client address and `X-Forwarded-Proto` / `X-Forwarded-Host`
+  believed (cookie `Secure`, CSRF host check, device-plan URLs). Forwarding headers from
+  an untrusted peer are ignored, with a one-time log warning naming the peer.
+- **Failed credentials** (`authlimit.rs`, in memory): per client address and kind of
+  credential, 5 free failures an hour, then waits of 1 s doubling to 60 s between attempts,
+  and a 15-minute lockout at 20; a successful sign-in clears the address. Per user name,
+  against spread-out guessing: once a name has 10 failures in the hour, only addresses
+  that have failed for it are slowed (one try per 15 minutes) — a fresh address, i.e. the
+  real admin, is never held back, so the limiter can't be turned into a lockout of the
+  admin. Wrong pairing codes are also capped at 100 per 10 minutes server-wide (a large
+  botnet still has ~1e-9 chance per code). Each failure is logged at WARN in a fixed,
+  fail2ban-friendly form (`Failed login for user '<u>' from <ip>`, `Invalid API key from
+  <ip>`, `Invalid device token from <ip>`, `Invalid pairing code from <ip>`, `Invalid setup
+  code from <ip>`); user names are stripped of quotes and control characters first.
+- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. Request
+  bodies are capped at 1 MiB.
 - CSRF: a cookie-authenticated request other than GET/HEAD must carry `Sec-Fetch-Site:
   same-origin` (or `none`), or, from a browser that doesn't send it, an `Origin` matching
   `Host` / `X-Forwarded-Host`. API-key requests are exempt (browsers never add the key).
@@ -206,9 +240,9 @@ secret entered again, so a stored secret can never be redirected to another serv
 - **Device tokens** (connected mode, `CONNECTED_MODE.md`): each paired phone has its own
   256-bit bearer token, stored only as a SHA-256 hash and revocable on its own. A token is
   obtained once, with a one-time pairing code (8 characters, 10 minutes, single use; also
-  only hashed) or by presenting the API key to `POST /devices/pair`. Pairing is
-  rate-limited before any credential is looked at: 10 attempts a minute per TCP peer and 30
-  in total, so a code can't be guessed in its lifetime (31^8 codes). A token can use the
+  only hashed) or by presenting the API key to `POST /devices/pair`. Wrong codes and keys
+  are limited per client address as above, plus the server-wide cap on wrong codes, so a
+  code can't be guessed in its lifetime (31^8 codes). A token can use the
   API except what would let a lost phone take over the server: the password, the API key
   (regenerating it, and reading it — `GET /settings` masks it for devices), device
   administration and `PUT /settings`. Bearer requests skip the CSRF check (browsers never

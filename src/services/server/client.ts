@@ -75,7 +75,8 @@ function queryString(query: RequestOptions['query']): string {
 const segment = encodeURIComponent;
 
 /**
- * Normalise a server URL the way the Rust provider does: trimmed, http(s) only, no
+ * Normalise a server URL the way the Rust provider does: trimmed, http(s) only, path
+ * kept (`https://host/librisync` behind a reverse proxy), no query or fragment, no
  * trailing slash. Returns null for anything that isn't a usable base URL.
  */
 export function normalizeServerUrl(raw: string): string | null {

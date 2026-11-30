@@ -372,6 +372,47 @@ class DownloadMatchingTest {
         assertEquals(setOf("C", "D"), ReconcilePolicy.busyBooks(tasks))
     }
 
+    @Test
+    fun booksChangedDuringTheScanAreLeftAlone() {
+        // What the run checked: A and B saved (both found missing), C not downloaded.
+        val checked = mapOf("A" to "content://a", "B" to "content://b")
+        val before = listOf(TaskRow("A", "completed", "content://a"), TaskRow("B", "completed", "content://b"))
+        fun unchanged(id: String, now: List<TaskRow>) = ReconcilePolicy.unchangedSince(
+            id, checked, ReconcilePolicy.savedDownloads(now), ReconcilePolicy.busyBooks(now),
+        )
+
+        // Nothing happened: missing books may be cleared, an undownloaded one linked.
+        assertTrue(unchanged("A", before))
+        assertTrue(unchanged("C", before))
+
+        // A re-download of A started, B was saved again elsewhere, C finished downloading.
+        val after = listOf(
+            TaskRow("A", "downloading", ""),
+            TaskRow("A", "completed", "content://a"),
+            TaskRow("B", "completed", "content://b-new"),
+            TaskRow("C", "completed", "content://c"),
+        ) + before
+        assertFalse(unchanged("A", after))
+        assertFalse(unchanged("B", after))
+        assertFalse(unchanged("C", after))
+
+        // The user marked B not downloaded meanwhile: nothing left to clear.
+        val cleared = listOf(TaskRow("A", "completed", "content://a"))
+        assertFalse(unchanged("B", cleared))
+    }
+
+    @Test
+    fun skippedBooksAreNotLinkedButStillCountAsMatched() {
+        // How automatic runs leave books the user marked not downloaded alone.
+        val files = listOf(file("Andy Weir/Project Hail Mary/01 - Chapter.mp3"), file("Frank Herbert/Dune Messiah.m4b"))
+        val plan = DiscoveryPlanner.plan(
+            files, ReconcileMatcher(library), emptySet(), emptyMap(), skipBookIds = setOf("B000000003"),
+        )
+        assertTrue(plan.links.none { it.bookId == "B000000003" })
+        assertTrue(plan.unmatched.none { it.name == "Dune Messiah.m4b" })
+        assertTrue("B000000003" in plan.matches)
+    }
+
     // ---- single-book check ----------------------------------------------------------
 
     private fun entry(name: String, size: Long) = FolderEntry(file("Author/Book/$name"), size)

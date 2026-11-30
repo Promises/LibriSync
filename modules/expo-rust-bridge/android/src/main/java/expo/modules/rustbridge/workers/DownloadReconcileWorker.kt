@@ -21,8 +21,10 @@ import kotlinx.coroutines.withContext
  * the server's library; if the server can't be reached, the run verifies only. Linked
  * server books have this device's want for them removed, as the app does.
  *
- * Never confirms a mass-missing run: that needs the user (Settings → Scan download
- * folder). Scheduled with battery-not-low (`WorkerScheduler.scheduleDownloadReconcile`).
+ * An automatic run: books whose file is gone are reported, never marked not downloaded
+ * (that needs the user: Settings → Scan Download Folder), and books the user marked not
+ * downloaded aren't linked again. Scheduled with battery-not-low
+ * (`WorkerScheduler.scheduleDownloadReconcile`).
  */
 class DownloadReconcileWorker(
     context: Context,

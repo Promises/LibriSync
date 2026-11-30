@@ -189,8 +189,9 @@ export default function LibraryScreen() {
     // Debounce search
     const searchTimeout = useRef<NodeJS.Timeout | null>(null);
 
-    // Bumped when a download folder reconcile links or clears books, to reload the list.
-    const [reconcileVersion, setReconcileVersion] = useState(0);
+    // The loaded rows, for the reconcile listener (registered once, so it can't close over state).
+    const loadedBooksRef = useRef<Book[]>([]);
+    loadedBooksRef.current = [...audiobooks, ...podcastEpisodes];
 
     // Load saved preferences on mount
     useEffect(() => {
@@ -198,9 +199,18 @@ export default function LibraryScreen() {
         loadFilterOptions();
     }, []);
 
-    useEffect(() => subscribeToReconcile(() => setReconcileVersion(version => version + 1)), []);
+    // A download folder reconcile linked or cleared books: refresh those rows' download
+    // state in place. Reloading the list would drop the loaded pages and the scroll position.
+    useEffect(() => subscribeToReconcile((result) => {
+        const changed = new Set([...result.linkedIds, ...(result.missingCleared ? result.missingIds : [])]);
+        const visible = loadedBooksRef.current.filter(book => changed.has(book.audible_product_id));
+        if (visible.length === 0) return;
+        refreshRowsDownloadState(visible).catch(error =>
+            console.warn('[LibraryScreen] Could not refresh rows after a folder scan:', error),
+        );
+    }), []);
 
-    // Load books when filters change (or a reconcile changed what is downloaded)
+    // Load books when filters change
     useEffect(() => {
         // Debounce search
         if (searchTimeout.current) {
@@ -216,7 +226,7 @@ export default function LibraryScreen() {
                 clearTimeout(searchTimeout.current);
             }
         };
-    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts, reconcileVersion]);
+    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts]);
 
     // Reload books when tab is focused
     useFocusEffect(
@@ -1337,6 +1347,25 @@ export default function LibraryScreen() {
         }
     };
 
+    /** Re-read these books' saved file and patch it into the loaded rows (and episodes). */
+    const refreshRowsDownloadState = async (books: Book[]) => {
+        const dbPath = getDatabasePath();
+        const paths = new Map<string, string | undefined>();
+        await Promise.all(books.map(async book => {
+            try {
+                paths.set(book.audible_product_id, (await getBookFilePath(dbPath, book.audible_product_id)) ?? undefined);
+            } catch (error) {
+                console.warn('[LibraryScreen] Could not read the file path of', book.audible_product_id, error);
+            }
+        }));
+        if (paths.size === 0) return;
+        const patch = (list: Book[]) => list.map(book =>
+            paths.has(book.audible_product_id) ? {...book, file_path: paths.get(book.audible_product_id)} : book
+        );
+        setAudiobooks(patch);
+        setPodcastEpisodes(patch);
+    };
+
     const refreshAfterDownloadStateChange = (book: Book) => {
         loadBooks(true);
 
@@ -1373,7 +1402,7 @@ export default function LibraryScreen() {
                             text: 'Clear Status Only',
                             onPress: async () => {
                                 try {
-                                    await clearBookDownloadState(dbPath, book.audible_product_id, false);
+                                    await clearBookDownloadState(dbPath, book.audible_product_id, false, { byUser: true });
                                     console.log('[LibraryScreen] Cleared download status:', book.title);
                                     Alert.alert('Success', `Download status cleared for "${book.title}".\n\nThe file still exists on disk.`);
                                     refreshAfterDownloadStateChange(book);
@@ -1388,7 +1417,7 @@ export default function LibraryScreen() {
                             style: 'destructive',
                             onPress: async () => {
                                 try {
-                                    const result = await clearBookDownloadState(dbPath, book.audible_product_id, true);
+                                    const result = await clearBookDownloadState(dbPath, book.audible_product_id, true, { byUser: true });
                                     if (result.file_deleted) {
                                         console.log('[LibraryScreen] Deleted file and cleared status:', {
                                             title: book.title,
@@ -1431,7 +1460,7 @@ export default function LibraryScreen() {
                             style: 'destructive',
                             onPress: async () => {
                                 try {
-                                    await clearBookDownloadState(dbPath, book.audible_product_id, false);
+                                    await clearBookDownloadState(dbPath, book.audible_product_id, false, { byUser: true });
                                     console.log('[LibraryScreen] Cleared download status:', book.title);
                                     Alert.alert('Success', `Download status cleared for "${book.title}".`);
                                     refreshAfterDownloadStateChange(book);

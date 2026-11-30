@@ -328,7 +328,10 @@ export type ReconcileAbortReason =
   | 'no_permission'
   /** The folder is gone or (partly) unreadable — e.g. its SD card is out. */
   | 'not_accessible'
-  /** Too many books would be marked not downloaded at once; rerun with `confirmMassMissing`. */
+  /**
+   * Too many books would be marked not downloaded at once (`clearMissing` runs only);
+   * rerun with `confirmMassMissing`.
+   */
   | 'mass_missing';
 
 /**
@@ -352,8 +355,18 @@ export interface ReconcileCandidate {
 }
 
 export interface ReconcileOptions {
+  /**
+   * Mark books whose file is gone as not downloaded. Only the user's own scan sets it:
+   * without it (every automatic run) missing books are reported and left as they are.
+   */
+  clearMissing?: boolean;
   /** Go ahead even though many books would be marked not downloaded (the user agreed). */
   confirmMassMissing?: boolean;
+  /**
+   * Let files be linked to books the user marked not downloaded (the user's own scan).
+   * Automatic runs leave those books alone.
+   */
+  relinkUserCleared?: boolean;
   /** Only check recorded downloads; link nothing (connected, but the server is away). */
   verifyOnly?: boolean;
 }
@@ -377,11 +390,16 @@ export interface ReconcileResult {
   /** Books linked to a file found in the folder. */
   linked: number;
   linkedIds: string[];
-  /** Books marked not downloaded — or, when aborted with `mass_missing`, that would be. */
+  /**
+   * Recorded downloads whose file is gone: marked not downloaded when `missingCleared`,
+   * otherwise only reported (an automatic run, or aborted with `mass_missing`).
+   */
   missing: number;
   missingIds: string[];
   /** Up to 20 of their titles. */
   missingTitles: string[];
+  /** Whether the missing books were marked not downloaded by this run. */
+  missingCleared: boolean;
   /** Recorded downloads whose storage couldn't be checked; left as they are. */
   unverifiable: number;
   /** Files that could be more than one book (not linked). */
@@ -393,7 +411,7 @@ export interface ReconcileResult {
   discovery: boolean;
   errors: string[];
   aborted: ReconcileAbortReason | null;
-  /** Something was linked or marked missing: library screens should reload. */
+  /** Something was linked or marked not downloaded: library screens should refresh. */
   changed: boolean;
   durationMs: number;
 }
@@ -440,6 +458,12 @@ export interface DownloadScanSummary {
   folder: string | null;
   folderName: string | null;
   aborted: ReconcileAbortReason | null;
+  /**
+   * Whether the missing books were marked not downloaded. False for an automatic run,
+   * which only reports them. Absent in scans saved before automatic runs stopped
+   * clearing (those did clear, unless aborted).
+   */
+  missingCleared?: boolean;
   /** Two candidates closer than this are an unclear match. */
   minScoreMargin: number;
   counts: {
@@ -465,8 +489,9 @@ export interface DownloadScan extends DownloadScanSummary {
   /** Books linked to a file found this scan. */
   linked: (ScanBook & ScanFile)[];
   /**
-   * Books marked not downloaded (aborted with `mass_missing`: that would be). Recorded
-   * paths are relative to the download folder when `inFolder`, else name their storage
+   * Recorded downloads whose file is gone: marked not downloaded when `missingCleared`
+   * is not false and the scan wasn't aborted, otherwise only reported. Recorded paths
+   * are relative to the download folder when `inFolder`, else name their storage
    * ("Internal storage/…").
    */
   missing: (ScanBook & { previousPath: string; inFolder: boolean })[];
@@ -1174,6 +1199,9 @@ export interface ExpoRustBridgeModule {
     title: string,
     filePath: string
   ): Promise<RustResponse<{ task_id: string }>>;
+
+  /** Remember that the user marked a book not downloaded (automatic scans then leave it alone). */
+  markDownloadClearedByUser(bookId: string): RustResponse<void>;
 
   /**
    * Create cover art file (EmbeddedCover.jpg) for a book.
@@ -2698,12 +2726,17 @@ async function getBookFilePath(dbPath: string, asin: string): Promise<string | n
  * @param dbPath - Database path
  * @param asin - Audible product ID (ASIN)
  * @param deleteFile - Whether to delete the downloaded file
+ * @param options.byUser - The user's own "Mark as Not Downloaded" / "Remove from phone"
+ *   (not clearing a stale task before a retry): automatic download folder scans then
+ *   won't link the book's leftover files to it again. Only the user's own scan, a new
+ *   download or picking a file for it undoes that.
  * @returns Object with cleared status and file deletion info
  */
 async function clearBookDownloadState(
   dbPath: string,
   asin: string,
-  deleteFile: boolean = false
+  deleteFile: boolean = false,
+  options: { byUser?: boolean } = {}
 ): Promise<{
   cleared: boolean;
   file_deleted: boolean;
@@ -2715,7 +2748,16 @@ async function clearBookDownloadState(
   cleanup_error?: string | null;
 }> {
   const response = await NativeModule!.clearBookDownloadState(dbPath, asin, deleteFile);
-  return unwrapResult(response);
+  const result = unwrapResult(response);
+  // Android only: iOS has no download folder reconcile to protect the book from.
+  if (options.byUser && typeof NativeModule!.markDownloadClearedByUser === 'function') {
+    const marked = NativeModule!.markDownloadClearedByUser(asin);
+    if (!marked.success) {
+      // The book is cleared either way; an automatic scan may just link its files again.
+      console.warn('[ExpoRustBridge] Could not remember the cleared book:', marked.error);
+    }
+  }
+  return result;
 }
 
 /**

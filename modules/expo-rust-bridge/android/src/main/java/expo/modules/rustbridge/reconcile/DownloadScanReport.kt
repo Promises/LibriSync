@@ -14,7 +14,10 @@ import java.io.File
 data class ScanDetails(
     /** Books linked to a file found in the folder this run. */
     val linked: List<LinkedItem> = emptyList(),
-    /** Books marked not downloaded this run (with `mass_missing`: that would be). */
+    /**
+     * Recorded downloads whose file is gone: marked not downloaded by the user's scan,
+     * only reported by an automatic run (or one aborted with `mass_missing`).
+     */
     val missing: List<BookAt> = emptyList(),
     /** Files that could be more than one book; not linked. */
     val ambiguous: List<AmbiguousItem> = emptyList(),
@@ -101,6 +104,8 @@ object DownloadScanStore {
             put("folder", result.folder ?: JSONObject.NULL)
             put("folderName", result.folderName ?: JSONObject.NULL)
             put("aborted", result.aborted?.code ?: JSONObject.NULL)
+            // false: the missing books were only reported (an automatic run) — not changed.
+            put("missingCleared", result.missingCleared)
             put("minScoreMargin", ReconcileMatcher.MIN_SCORE_MARGIN)
             put("counts", JSONObject().apply {
                 put("filesScanned", result.filesScanned)

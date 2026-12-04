@@ -18,6 +18,8 @@ It shares its Rust core with the [LibriSync](../README.md) Android app.
 
 ## Quick start
 
+**New to Docker?** Follow the step-by-step [Getting started guide](GETTING_STARTED.md) instead.
+
 No prebuilt image is published; you build it from this repository. Docker builds for
 whatever architecture it runs on (amd64 or arm64).
 

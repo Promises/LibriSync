@@ -109,6 +109,9 @@ docker run -d --name librisync -p 8383:8383 \
   -v ./config:/config -v /path/to/audiobooks:/audiobooks librisync-server
 ```
 
+New to Docker or git? The **[getting started guide](server/GETTING_STARTED.md)** walks
+through it step by step.
+
 Then open `http://<host>:8383`. Setup, configuration and pacing are covered in
 **[server/README.md](server/README.md)**; the design is in [server/DESIGN.md](server/DESIGN.md).
 

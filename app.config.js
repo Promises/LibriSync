@@ -5,7 +5,8 @@ const versionCode = Math.floor(Date.now() / 10000);
 // Use APP_VERSION from environment (set by CI/CD from git tag), or fallback to default
 const version = process.env.APP_VERSION || "0.0.4";
 
-// Connected mode (the app as a client of a LibriSync Server; server/CONNECTED_MODE.md).
+// Connected mode (the app as a client of a LibriSync Server; the contract is in
+// https://github.com/Promises/librisync-server/blob/main/CONNECTED_MODE.md).
 // On in every build — GitHub and Play — unless a build sets ENABLE_SERVER_MODE=false.
 // It decides the JS feature flag, the camera permission (QR pairing) and cleartext HTTP
 // (servers on a LAN address without TLS) together.

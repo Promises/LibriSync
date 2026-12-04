@@ -1,6 +1,6 @@
 /**
  * Whether this build includes connected mode (the app as a client of a LibriSync
- * Server; see server/CONNECTED_MODE.md).
+ * Server; see https://github.com/Promises/librisync-server/blob/main/CONNECTED_MODE.md).
  *
  * A build-time flag: `extra.enableServerMode` in app.config.js, on in every build
  * unless it was built with `ENABLE_SERVER_MODE=false`. With the flag off no

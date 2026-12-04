@@ -1,5 +1,6 @@
-//! Download pipeline for hosts that run the system `ffmpeg` (the LibriSync server; later
-//! the iOS port and, potentially, the Android app).
+//! Download pipeline for hosts that run the system `ffmpeg` (LibriSync Server,
+//! <https://github.com/Promises/librisync-server>; later the iOS port and, potentially,
+//! the Android app).
 //!
 //! Executes one provider [`DownloadPlan`] end to end: resumable download of every part,
 //! AAXC/AAX decryption, ZIP extraction, joining per-track parts, full-decode validation,

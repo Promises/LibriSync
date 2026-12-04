@@ -1,3 +1,10 @@
+# This crate has a second consumer outside this repository: LibriSync Server
+# (https://github.com/Promises/librisync-server) depends on it as a git dependency
+# pinned to a commit of this repository. Breaking changes to its public API (notably
+# `pipeline`, `providers`, `api::device_code`, `storage` and `LibationError::error_code`)
+# need a matching server update when the server bumps its pin. The server also has to
+# use the same `sqlx` and `reqwest` major versions as this crate.
+
 [package]
 name = "rust-core"
 version = "0.0.1"
@@ -35,7 +42,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # (flate2's default miniz_oxide backend): no C libraries, so it still cross-compiles
 # for Android and iOS.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-# Logging facade for the pipeline; the host (server) installs the logger.
+# Logging facade for the pipeline; the host (LibriSync Server) installs the logger.
 log = "0.4"
 
 # Database

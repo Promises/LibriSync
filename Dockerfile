@@ -153,14 +153,21 @@ RUN if [ "$BUILD_TYPE" = "release" ] && [ -n "$KEYSTORE_FILE" ]; then \
         echo "✓ Signing configuration created"; \
     fi
 
-# Build Android APK or AAB based on BUILD_TYPE and BUNDLE_TYPE
+# Build Android APK or AAB based on BUILD_TYPE and BUNDLE_TYPE.
+# The per-ABI split build packages five APKs (the universal one ~220 MB, with the
+# camera/ML Kit natives since v0.0.36) and runs out of Expo's default 2 GB Gradle heap:
+# on GitHub runners :app:packageRelease failed once and hung until the 6 h job limit the
+# next time. It gets 6 GB (runners have 16), a stack trace, and a 1 h limit so a stall
+# fails the job instead of hanging it. The AAB build is fine at the default.
 ARG BUNDLE_TYPE=apk
 RUN if [ "$BUILD_TYPE" = "release" ] && [ "$BUNDLE_TYPE" = "aab" ]; then \
         echo "Building release AAB..."; \
         cd android && ./gradlew bundleRelease; \
     elif [ "$BUILD_TYPE" = "release" ]; then \
         echo "Building release APKs (per ABI + universal)..."; \
-        cd android && ./gradlew assembleRelease -PabiSplits=true; \
+        cd android && \
+        echo 'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g' >> gradle.properties && \
+        timeout 3600 ./gradlew assembleRelease -PabiSplits=true --stacktrace; \
     else \
         echo "Building debug APK..."; \
         cd android && ./gradlew assembleDebug; \

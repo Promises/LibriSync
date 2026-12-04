@@ -3,13 +3,14 @@
 Libation for Android. Sync, download and keep the audiobooks you've bought on **Audible**,
 **Libro.fm** and **Chirp**, and browse thousands of free **LibriVox** books, all in one app.
 
-**[henning.tech/librisync](https://henning.tech/librisync)** · [Google Play](https://play.google.com/store/apps/details?id=tech.henning.librisync) · [GitHub Releases](https://github.com/Promises/LibriSync/releases) · [LibriSync Server](server/)
+**[henning.tech/librisync](https://henning.tech/librisync)** · [Google Play](https://play.google.com/store/apps/details?id=tech.henning.librisync) · [GitHub Releases](https://github.com/Promises/LibriSync/releases) · [LibriSync Server](https://github.com/Promises/librisync-server)
 
 LibriSync is essentially **[Libation](https://github.com/rmcrackan/Libation)** on your
 phone. Its core is a direct port of Libation's C# codebase to Rust, so you get the same
 proven library-sync and download engine, native on Android.
 
-> **Want it on a home server instead?** **[LibriSync Server](server/)** runs the same engine
+> **Want it on a home server instead?**
+> **[LibriSync Server](https://github.com/Promises/librisync-server)** runs the same engine
 > as a self-hosted Docker service with a web UI, Sonarr/Radarr-style. It syncs every account
 > daily, downloads new purchases automatically, and works through your existing library at a
 > pace that doesn't get your Audible account throttled. It fits Audiobookshelf,
@@ -77,13 +78,14 @@ LibriSync is and always will be free and open source here on GitHub.
 ## LibriSync Server
 
 <p align="center">
-  <img src="server/docs/library.png" width="640" alt="LibriSync Server library view"/>
+  <img src="screenshots/server_library.png" width="640" alt="LibriSync Server library view"/>
 </p>
 
-**[`server/`](server/)** is LibriSync as a self-hosted service: one Docker container with a
-web UI, for people who would rather have their library collected on a home server than on
-a phone. It uses the same Rust core as the app, so fixes to store sign-in and downloads reach
-both.
+**LibriSync Server** is LibriSync as a self-hosted service: one Docker container with a web
+UI, for people who would rather have their library collected on a home server than on a
+phone. It lives in its own repository,
+**[Promises/librisync-server](https://github.com/Promises/librisync-server)**, and is built on
+this repository's Rust core, so fixes to store sign-in and downloads reach both.
 
 - **Hands-off:** syncs every account daily and downloads new purchases on its own.
 - **Gentle with Audible:** your existing library is back-filled at a pace you set, 20 a
@@ -100,28 +102,26 @@ both.
   checks, logs, a REST API with an API key, and webhook, Apprise or Audiobookshelf
   notifications.
 
-No prebuilt image is published; you build it from this repository:
+It is published as a Docker image, `ghcr.io/promises/librisync-server`:
 
 ```bash
-git clone https://github.com/Promises/LibriSync.git && cd LibriSync
-docker build -f server/Dockerfile -t librisync-server .
 docker run -d --name librisync -p 8383:8383 \
-  -v ./config:/config -v /path/to/audiobooks:/audiobooks librisync-server
+  -v ./config:/config -v /path/to/audiobooks:/audiobooks ghcr.io/promises/librisync-server
 ```
 
-New to Docker or git? The **[getting started guide](server/GETTING_STARTED.md)** walks
-through it step by step.
-
-Then open `http://<host>:8383`. Setup, configuration and pacing are covered in
-**[server/README.md](server/README.md)**; the design is in [server/DESIGN.md](server/DESIGN.md).
+Then open `http://<host>:8383`. New to Docker? The **[getting started
+guide](https://github.com/Promises/librisync-server/blob/main/GETTING_STARTED.md)** walks
+through it step by step. Setup, configuration, pacing and building from source are covered
+in the **[server's README](https://github.com/Promises/librisync-server#readme)**.
 
 ---
 
 ## Development
 
 The app is React Native (TypeScript) on top of a Rust core library, a direct port of
-[Libation](https://github.com/rmcrackan/Libation)'s C# codebase. The server is a separate
-Rust crate built on the same core.
+[Libation](https://github.com/rmcrackan/Libation)'s C# codebase.
+[LibriSync Server](https://github.com/Promises/librisync-server) lives in its own
+repository and uses the same core as a git dependency pinned to a commit of this one.
 
 ### Architecture
 
@@ -130,11 +130,13 @@ Rust crate built on the same core.
 │   React Native / TypeScript │   │   Web UI (React)            │
 ├─────────────────────────────┤   ├─────────────────────────────┤
 │   JNI (Android) / FFI (iOS) │   │   LibriSync Server (axum)   │
+│   (this repository)         │   │   (librisync-server repo)   │
 └──────────────┬──────────────┘   └──────────────┬──────────────┘
                │                                 │
 ┌──────────────┴─────────────────────────────────┴──────────────┐
 │   rust-core: Audible · Libro.fm · Chirp providers, library    │
 │   sync, licences, DRM, download pipeline, SQLite storage      │
+│   (native/rust-core; the server pins it as a git dependency)  │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -148,7 +150,6 @@ from any store without store-specific code.
 - **Node.js** >= 20.16.0
 - **Rust** (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
 - **Android**: Android Studio, SDK Platform 34, NDK 29, JDK 17+
-- **Server**: Docker, or ffmpeg ≥ 4.4 (with libmp3lame) for running it outside a container
 
 ```bash
 # Android NDK
@@ -183,10 +184,6 @@ npm run test:rust            # Rust unit tests
 GIT_REPO=https://github.com/Promises/LibriSync.git \
 BUILD_TYPE=release BUNDLE_TYPE=aab \
 ./docker-build.sh build
-
-# Server
-docker build -f server/Dockerfile -t librisync-server .
-cd server && cargo test
 ```
 
 ### Project Structure
@@ -199,11 +196,10 @@ src/                         # React Native UI
 native/rust-core/            # Rust core library (libaudible)
   src/api/                   # Audible API, sign-in, library sync, licences
   src/providers/             # Store providers and typed download plans
-  src/pipeline/              # Download pipeline for ffmpeg hosts (used by the server)
+  src/pipeline/              # Download pipeline for ffmpeg hosts (used by LibriSync Server)
   src/crypto/                # AAX/AAXC decryption
   src/storage/               # SQLite database layer
 modules/expo-rust-bridge/    # Native bridge (JNI + FFI) and Android download engine
-server/                      # LibriSync Server: Rust daemon, web UI, Dockerfile
 scripts/                     # Build automation
 plugins/                     # Expo config plugins
 ```

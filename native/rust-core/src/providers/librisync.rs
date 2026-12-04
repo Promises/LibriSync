@@ -1,5 +1,6 @@
 //! LibriSync Server provider — the phone as a client of a LibriSync Server
-//! ("connected mode", `server/CONNECTED_MODE.md`).
+//! ("connected mode"; the contract is `CONNECTED_MODE.md` in the server repository,
+//! <https://github.com/Promises/librisync-server/blob/main/CONNECTED_MODE.md>).
 //!
 //! Not a store: the server owns the store accounts, licences and decryption, and the
 //! phone only pulls finished books from it. So this provider is deliberately small:

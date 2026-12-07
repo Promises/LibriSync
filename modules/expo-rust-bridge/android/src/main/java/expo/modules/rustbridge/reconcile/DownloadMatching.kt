@@ -167,6 +167,13 @@ class ReconcileMatcher(books: List<MatchBook>) {
 
     val size: Int get() = books.size
 
+    /**
+     * The one book whose id is among [ids] — a file's identity tags (`LIBRISYNC_ID`,
+     * `grouping`, ASIN, ISBN) — or null when none is, or they name different books.
+     */
+    fun matchIds(ids: Collection<String>): String? =
+        ids.mapNotNull { byId[it.trim().uppercase(Locale.US)]?.book?.id }.toSet().singleOrNull()
+
     fun match(file: MatchFile): FileMatch {
         val indexed = IndexedFile(file)
         val scored = candidatesFor(indexed)
@@ -275,6 +282,10 @@ data class DiscoveryPlan(
      * [DuplicateFinder] reports from; it changes nothing.
      */
     val matches: Map<String, List<MatchFile>> = emptyMap(),
+    /** Files the names couldn't place that their identity tags matched. */
+    val matchedByTag: Int = 0,
+    /** Tag reads done (at most one per folder, capped by [DiscoveryPlanner.MAX_TAG_READS]). */
+    val tagReads: Int = 0,
 ) {
     val unmatchedFiles: Int get() = unmatched.size
 }
@@ -290,6 +301,12 @@ object DiscoveryPlanner {
     const val STRONG_SCORE = ReconcileMatcher.EXACT_STEM_SCORE
 
     /**
+     * Reading a file's tags opens it, so a scan reads at most this many. Names settle most
+     * files; tags are only asked for the ones names can't, and once per folder.
+     */
+    const val MAX_TAG_READS = 300
+
+    /**
      * Decide which unlinked files to link to which books.
      *
      * @param files every audio file in the download folder (one tree walk).
@@ -297,6 +314,8 @@ object DiscoveryPlanner {
      * @param linkedFolders non-root folders holding a linked file → that file's book.
      * @param skipBookIds books discovery must not link: their recorded download is present
      *   or can't be checked, or a download of them is under way.
+     * @param readIds a file's identity-tag ids, asked only for files the names leave
+     *   unmatched or ambiguous. A hit is as certain as an id in the path.
      *
      * A book's files are linked only when its best-scoring files are all in one folder;
      * of the files matched to it there, the first by name is linked — the same file a
@@ -310,8 +329,27 @@ object DiscoveryPlanner {
         linkedFileKeys: Set<String>,
         linkedFolders: Map<String, String>,
         skipBookIds: Set<String>,
+        readIds: ((MatchFile) -> List<String>)? = null,
     ): DiscoveryPlan {
         val ambiguous = mutableListOf<AmbiguousFile>()
+        // A folder's tags name one book (an MP3-per-chapter book's chapters all carry its
+        // id), so one read answers for the folder. Root files are separate books.
+        val tagBookByFolder = HashMap<String, String?>()
+        var tagReads = 0
+        var matchedByTag = 0
+        fun tagMatch(file: MatchFile): FileMatch.Match? {
+            if (readIds == null) return null
+            val cached = file.folderPath.isNotEmpty() && file.folderPath in tagBookByFolder
+            val bookId = if (cached) {
+                tagBookByFolder[file.folderPath]
+            } else {
+                if (tagReads >= MAX_TAG_READS) return null
+                tagReads++
+                matcher.matchIds(runCatching { readIds(file) }.getOrDefault(emptyList()))
+                    .also { if (file.folderPath.isNotEmpty()) tagBookByFolder[file.folderPath] = it }
+            }
+            return bookId?.let { matchedByTag++; FileMatch.Match(it, ReconcileMatcher.ID_SCORE) }
+        }
         val byBook = LinkedHashMap<String, MutableList<Pair<MatchFile, Int>>>()
         val matches = LinkedHashMap<String, MutableList<MatchFile>>()
         val unmatched = mutableListOf<MatchFile>()
@@ -320,7 +358,9 @@ object DiscoveryPlanner {
             if (file.key in linkedFileKeys) continue
             val folderBook = if (file.folderPath.isNotEmpty()) linkedFolders[file.folderPath] else null
 
-            when (val match = matcher.match(file)) {
+            val byName = matcher.match(file)
+            val match = if (byName is FileMatch.Match || folderBook != null) byName else tagMatch(file) ?: byName
+            when (match) {
                 FileMatch.None -> if (folderBook == null) unmatched.add(file)
                 is FileMatch.Ambiguous -> if (folderBook == null) {
                     ambiguous.add(AmbiguousFile(file, match.candidates))
@@ -346,7 +386,7 @@ object DiscoveryPlanner {
                 ?: continue
             links.add(PlannedLink(bookId, first))
         }
-        return DiscoveryPlan(links, ambiguous, unmatched, matches)
+        return DiscoveryPlan(links, ambiguous, unmatched, matches, matchedByTag, tagReads)
     }
 }
 

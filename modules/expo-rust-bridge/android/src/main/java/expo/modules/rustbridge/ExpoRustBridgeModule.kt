@@ -2979,6 +2979,8 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeProviderLogin(paramsJson: String): String
     @JvmStatic external fun nativeProviderSyncLibraryPage(paramsJson: String): String
     @JvmStatic external fun nativeRefreshClientProfiles(paramsJson: String): String
+    // Identity tags of one audio file (crate::tags), for the folder scan
+    @JvmStatic external fun nativeReadFileIdentity(paramsJson: String): String
     @JvmStatic external fun nativeProviderGetDownloadPlan(paramsJson: String): String
     @JvmStatic external fun nativeSyncPodcastEpisodes(paramsJson: String): String
     @JvmStatic external fun nativeGetBooks(paramsJson: String): String

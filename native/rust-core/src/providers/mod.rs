@@ -20,6 +20,7 @@ use crate::storage::Database;
 use crate::{LibationError, Result};
 
 pub mod audible;
+pub mod audiobooksdotcom;
 pub mod chirp;
 pub mod http;
 pub mod librisync;
@@ -35,6 +36,7 @@ pub enum ProviderId {
     Librivox,
     Librofm,
     Chirp,
+    Audiobooksdotcom,
     /// A LibriSync Server the phone is connected to (connected mode). Not a store:
     /// its "account" is hidden from store lists and its library is read live.
     Librisync,
@@ -48,6 +50,7 @@ impl ProviderId {
             ProviderId::Librivox => "librivox",
             ProviderId::Librofm => "librofm",
             ProviderId::Chirp => "chirp",
+            ProviderId::Audiobooksdotcom => "audiobooksdotcom",
             ProviderId::Librisync => "librisync",
         }
     }
@@ -60,6 +63,7 @@ impl ProviderId {
             "librivox" => Ok(ProviderId::Librivox),
             "librofm" => Ok(ProviderId::Librofm),
             "chirp" => Ok(ProviderId::Chirp),
+            "audiobooksdotcom" => Ok(ProviderId::Audiobooksdotcom),
             "librisync" => Ok(ProviderId::Librisync),
             other => Err(LibationError::InvalidInput(format!(
                 "Unknown provider id: {other}"
@@ -202,6 +206,7 @@ pub enum AnyProvider {
     Audible(audible::AudibleProvider),
     Librofm(librofm::LibrofmProvider),
     Chirp(chirp::ChirpProvider),
+    Audiobooksdotcom(audiobooksdotcom::AudiobooksdotcomProvider),
     Librisync(librisync::LibrisyncProvider),
     Librivox(librivox::LibrivoxProvider),
 }
@@ -214,6 +219,9 @@ impl AnyProvider {
             ProviderId::Audible => Ok(AnyProvider::Audible(audible::AudibleProvider)),
             ProviderId::Librofm => Ok(AnyProvider::Librofm(librofm::LibrofmProvider)),
             ProviderId::Chirp => Ok(AnyProvider::Chirp(chirp::ChirpProvider)),
+            ProviderId::Audiobooksdotcom => {
+                Ok(AnyProvider::Audiobooksdotcom(audiobooksdotcom::AudiobooksdotcomProvider))
+            }
             ProviderId::Librisync => Ok(AnyProvider::Librisync(librisync::LibrisyncProvider)),
             ProviderId::Librivox => Ok(AnyProvider::Librivox(librivox::LibrivoxProvider)),
         }
@@ -226,6 +234,7 @@ impl AnyProvider {
             AnyProvider::Audible(p) => p,
             AnyProvider::Librofm(p) => p,
             AnyProvider::Chirp(p) => p,
+            AnyProvider::Audiobooksdotcom(p) => p,
             AnyProvider::Librisync(p) => p,
             AnyProvider::Librivox(p) => p,
         }
@@ -243,6 +252,7 @@ mod tests {
             ProviderId::Librivox,
             ProviderId::Librofm,
             ProviderId::Chirp,
+            ProviderId::Audiobooksdotcom,
             ProviderId::Librisync,
         ] {
             assert_eq!(ProviderId::from_str(id.as_str()).unwrap(), id);
@@ -278,6 +288,7 @@ mod tests {
         assert!(AnyProvider::get(ProviderId::Audible).is_ok());
         assert!(AnyProvider::get(ProviderId::Librofm).is_ok());
         assert!(AnyProvider::get(ProviderId::Chirp).is_ok());
+        assert!(AnyProvider::get(ProviderId::Audiobooksdotcom).is_ok());
         assert!(AnyProvider::get(ProviderId::Librisync).is_ok());
         assert_eq!(
             AnyProvider::get(ProviderId::Librivox).unwrap().as_provider().id(),

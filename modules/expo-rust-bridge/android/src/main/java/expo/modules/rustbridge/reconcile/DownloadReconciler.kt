@@ -462,6 +462,10 @@ object DownloadReconciler {
 
     private class Tasks(val rows: List<TaskRow>, val titles: Map<String, String>)
 
+    /** Recorded downloads (book id → output path), as the scan verifies them; null if unreadable. */
+    internal fun savedDownloads(dbPath: String, errors: MutableList<String>): Map<String, String>? =
+        loadTasks(dbPath, errors)?.let { ReconcilePolicy.savedDownloads(it.rows) }
+
     private fun loadTasks(dbPath: String, errors: MutableList<String>): Tasks? {
         val params = JSONObject().apply { put("db_path", dbPath) }
         val response = JSONObject(ExpoRustBridgeModule.nativeListDownloadTasks(params.toString()))

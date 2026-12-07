@@ -4,6 +4,23 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## v0.0.37
+
+- New: Audiobooks.com. Sign in with your Audiobooks.com email and password to sync and
+  download the audiobooks you own, with chapters. LibriSync keeps a session, not your
+  password. Accounts that use Google, Apple or Amazon sign-in can't be added. Thanks to
+  William Tanksley for the first version.
+- New: downloaded books now say which store they came from and carry their ID in the
+  file, so LibriSync can recognise them even after you rename or move them.
+- Scan Download Folder now recognises books by those tags when the file names don't say
+  which book it is, including books LibriSync downloaded before this update.
+- New: Settings → Update Tags in Downloads adds the store and ID to M4B books you
+  downloaded earlier. Only the tags change, never the audio.
+- Fixed: books in a series were tagged "Book 1.0" instead of "Book 1".
+- Fixed: books copied into Audiobookshelf could show a series named after their store ID.
+- Connected to a LibriSync Server: Audiobooks.com books and accounts are labelled
+  correctly instead of as Audible.
+
 ## v0.0.36
 
 - New: connect the app to your own LibriSync Server, a self-hosted companion that syncs

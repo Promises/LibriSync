@@ -130,3 +130,67 @@ fn audio_md5(path: &Path) -> String {
     assert!(out.status.success(), "decode failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
+
+#[tokio::test]
+async fn retagging_a_downloaded_book_changes_only_its_tags() {
+    use rust_core::pipeline::{retag_book, BookMeta, MediaTools};
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("Animal Farm");
+    std::fs::create_dir(&book).unwrap();
+    let meta_file = dir.path().join("chapters.txt");
+    std::fs::write(&meta_file, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1500\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1500\nEND=3000\ntitle=Two\n").unwrap();
+    let m4b = book.join("Animal Farm.m4b");
+    // An M4B as an older build wrote it: the product id in grouping, no identity keys.
+    if !ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-i", meta_file.to_str().unwrap(),
+        "-map", "0:a", "-map_chapters", "1", "-c:a", "aac",
+        "-metadata", "title=Animal Farm", "-metadata", "grouping=chirp_224712", "-f", "ipod", m4b.to_str().unwrap(),
+    ]) {
+        eprintln!("ffmpeg not available; skipping");
+        return;
+    }
+    // Two chapter MP3s as an older server wrote them: asin/isbn-less, no identity keys.
+    for n in 1..=2 {
+        assert!(ffmpeg(&[
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=2", "-c:a", "libmp3lame", "-id3v2_version", "3",
+            "-metadata", &format!("title=Chapter {n}"), "-metadata", "album=Animal Farm",
+            book.join(format!("0{n} - Chapter {n}.mp3")).to_str().unwrap(),
+        ]));
+    }
+    let before: Vec<String> = ["Animal Farm.m4b", "01 - Chapter 1.mp3", "02 - Chapter 2.mp3"]
+        .iter()
+        .map(|f| audio_md5(&book.join(f)))
+        .collect();
+
+    let meta = BookMeta {
+        product_id: "chirp_224712".into(),
+        title: "Animal Farm".into(),
+        source: Some("chirp".into()),
+        ..Default::default()
+    };
+    // A leftover temp copy from an interrupted run is swept.
+    std::fs::write(book.join(".Animal Farm.m4b.librisync-retag"), b"half a copy").unwrap();
+    let tools = MediaTools::from_env();
+    let report = retag_book(&tools, &book, &meta, true).await;
+    assert_eq!((report.updated, report.current, report.skipped), (3, 0, 0), "{report:?}");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(report.sidecar_written);
+
+    let after: Vec<String> = ["Animal Farm.m4b", "01 - Chapter 1.mp3", "02 - Chapter 2.mp3"]
+        .iter()
+        .map(|f| audio_md5(&book.join(f)))
+        .collect();
+    assert_eq!(before, after, "not one sample changed");
+    let m4b_id = identity(&m4b);
+    assert_eq!(m4b_id.source.as_deref(), Some("chirp"));
+    assert_eq!(m4b_id.grouping, None, "the old grouping marker is gone");
+    assert_eq!(identity(&book.join("02 - Chapter 2.mp3")).id.as_deref(), Some("chirp_224712"));
+    let probe = Command::new("ffprobe").args(["-v", "error", "-show_chapters", "-of", "csv"]).arg(&m4b).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).lines().count(), 2, "chapters kept");
+    assert!(std::fs::read_to_string(book.join("metadata.opf")).unwrap().contains("<dc:tag>Chirp</dc:tag>"));
+    assert!(std::fs::read_dir(&book).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')), "no temp files left");
+
+    // A second run finds everything current and writes nothing.
+    let again = retag_book(&tools, &book, &meta, true).await;
+    assert_eq!((again.updated, again.current, again.sidecar_written), (0, 3, false), "{again:?}");
+}

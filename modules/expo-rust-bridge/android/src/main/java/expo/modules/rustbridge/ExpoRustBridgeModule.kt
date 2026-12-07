@@ -24,6 +24,7 @@ import android.content.Intent
 import expo.modules.kotlin.functions.Queues
 import expo.modules.rustbridge.reconcile.DownloadFolder
 import expo.modules.rustbridge.reconcile.DownloadReconciler
+import expo.modules.rustbridge.reconcile.TagUpdater
 import expo.modules.rustbridge.reconcile.UserClearedBooks
 import expo.modules.rustbridge.workers.WorkerScheduler
 import kotlinx.coroutines.Dispatchers
@@ -500,6 +501,31 @@ class ExpoRustBridgeModule : Module() {
       try {
         val context = appContext.reactContext ?: throw Exception("Context not available")
         mapOf("success" to true, "data" to mapOf("json" to DownloadReconciler.lastScanJson(context, summaryOnly)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /**
+     * Update the identity tags of downloaded M4B/M4A books in place ([TagUpdater]).
+     * Resolves the run's summary: `{ ranAt, durationMs, books, updated, current, skipped,
+     * unavailable, failed, errors }`.
+     */
+    AsyncFunction("updateDownloadTags") Coroutine { dbPath: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val summary = withContext(Dispatchers.IO) { TagUpdater.run(context, dbPath) }
+        mapOf("success" to true, "data" to mapOf("json" to summary.toJson().toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** The last tag update's summary JSON, or null if none ran. */
+    Function("getLastTagUpdate") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        mapOf("success" to true, "data" to mapOf("json" to TagUpdater.lastRunJson(context)))
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
       }
@@ -2982,6 +3008,7 @@ class ExpoRustBridgeModule : Module() {
     // Identity tags of one audio file (crate::tags), for the folder scan
     @JvmStatic external fun nativeReadFileIdentity(paramsJson: String): String
     @JvmStatic external fun nativeWriteFileIdentity(paramsJson: String): String
+    @JvmStatic external fun nativeRetagFile(paramsJson: String): String
     @JvmStatic external fun nativeProviderGetDownloadPlan(paramsJson: String): String
     @JvmStatic external fun nativeSyncPodcastEpisodes(paramsJson: String): String
     @JvmStatic external fun nativeGetBooks(paramsJson: String): String

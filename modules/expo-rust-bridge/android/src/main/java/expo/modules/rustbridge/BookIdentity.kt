@@ -51,10 +51,15 @@ object BookIdentity {
 
     /**
      * Write the tags into the M4B/M4A at [path] (in the app's cache, before it is copied to
-     * the user's folder). A failure is logged, not thrown: a good book isn't failed over
-     * its tags.
+     * the user's folder). A failure is logged, not thrown, and leaves the file as it was: a
+     * good book isn't failed over its tags.
+     *
+     * [rewrite]: write a checked copy and rename it over the file, keeping its layout — for
+     * a store's file, which nothing validates afterwards and which may be faststart.
+     * Otherwise the metadata is rewritten in place, for the app's own conversion output,
+     * which is validated afterwards.
      */
-    fun writeInto(path: String, metadata: Map<String, Any?>?) {
+    fun writeInto(path: String, metadata: Map<String, Any?>?, rewrite: Boolean = false) {
         val ids = of(metadata) ?: return
         val params = JSONObject()
             .put("path", path)
@@ -62,6 +67,7 @@ object BookIdentity {
             .put("id", ids.id)
             .put("asin", ids.asin ?: JSONObject.NULL)
             .put("isbn", ids.isbn ?: JSONObject.NULL)
+            .put("mode", if (rewrite) "rewrite" else "compact")
         val response = runCatching { JSONObject(ExpoRustBridgeModule.nativeWriteFileIdentity(params.toString())) }
             .getOrElse { Log.w(TAG, "Identity tags not written to $path: ${it.message}"); return }
         if (!response.optBoolean("success")) {

@@ -1075,19 +1075,23 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeWriteF
             asin: Option<String>,
             #[serde(default)]
             isbn: Option<String>,
+            /// "rewrite": a checked copy renamed over the file, keeping its layout (a
+            /// store's faststart M4B); otherwise compact, for the app's own conversion.
+            #[serde(default)]
+            mode: Option<String>,
         }
 
         match (move || -> crate::Result<String> {
             let p: Params = serde_json::from_str(&params_str_result?)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
             let tags = crate::tags::IdentityTags { source: p.source, id: p.id, asin: p.asin, isbn: p.isbn };
-            let written = crate::tags::write_m4b(
-                std::path::Path::new(&p.path),
-                &tags,
-                crate::tags::Placement::Compact,
-                true,
-            )
-            .map_err(|e| crate::LibationError::InvalidInput(format!("tags: {e}")))?;
+            let path = std::path::Path::new(&p.path);
+            let fail = |e: std::io::Error| crate::LibationError::InvalidInput(format!("tags: {e}"));
+            if p.mode.as_deref() == Some("rewrite") {
+                crate::tags::rewrite_m4b(path, &tags, true).map_err(fail)?;
+                return Ok(success_response(serde_json::json!({ "in_place": false })));
+            }
+            let written = crate::tags::write_m4b(path, &tags, crate::tags::Placement::Compact, true).map_err(fail)?;
             Ok(success_response(serde_json::json!({ "in_place": written == crate::tags::Written::InPlace })))
         })() {
             Ok(result) => result,

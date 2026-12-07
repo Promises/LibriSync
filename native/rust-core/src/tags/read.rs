@@ -22,6 +22,9 @@ pub struct FileIdentity {
     pub grouping: Option<String>,
     /// `LIBRISYNC_TAGS`: the tag format version.
     pub version: Option<String>,
+    /// `asin` came from an `AUDIBLE_ASIN` key, which a real `ASIN` key overrides.
+    #[serde(skip)]
+    pub(crate) asin_from_alias: bool,
 }
 
 impl FileIdentity {
@@ -47,10 +50,22 @@ impl FileIdentity {
         if value.is_empty() {
             return;
         }
-        let slot = match key.trim().to_ascii_lowercase().as_str() {
+        let key = key.trim().to_ascii_lowercase();
+        // Other tools write AUDIBLE_ASIN; a real ASIN (ours) wins whichever comes first.
+        if key == "asin" && self.asin_from_alias {
+            self.asin = Some(value.to_string());
+            self.asin_from_alias = false;
+            return;
+        }
+        if key == "audible_asin" && self.asin.is_none() {
+            self.asin = Some(value.to_string());
+            self.asin_from_alias = true;
+            return;
+        }
+        let slot = match key.as_str() {
             "librisync_source" => &mut self.source,
             "librisync_id" => &mut self.id,
-            "asin" | "audible_asin" => &mut self.asin,
+            "asin" => &mut self.asin,
             "isbn" => &mut self.isbn,
             "grouping" => &mut self.grouping,
             "librisync_tags" => &mut self.version,
@@ -224,19 +239,30 @@ mod id3 {
                 break; // padding
             }
             let id = [h[0], h[1], h[2], h[3]];
-            let size = if major == 4 { syncsafe(&h[4..8]) } else { u32::from_be_bytes([h[4], h[5], h[6], h[7]]) };
-            let body = off + 10;
+            // v2.4 sizes are sync-safe, but some writers (iTunes) put plain sizes there; a
+            // byte with its top bit set can't be sync-safe.
+            let plain = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+            let size = if major == 4 && h[4..8].iter().all(|b| b & 0x80 == 0) { syncsafe(&h[4..8]) } else { plain };
+            let mut body = off + 10;
             off = body + size as u64;
             if off > end {
                 break;
             }
             let wanted = matches!(&id, b"TXXX" | b"TIT1" | b"GRP1");
-            // Compressed or encrypted frames (v2.3/v2.4 format flags) aren't text we can read.
-            let encoded = if major == 4 { h[9] & 0x0f != 0 } else { h[9] & 0xc0 != 0 };
-            if !wanted || encoded || size == 0 || size > MAX_FRAME {
+            // Format flags. Compressed, encrypted or unsynchronised frames aren't text we
+            // can read; a grouping-identity byte and a data-length indicator precede the
+            // text and are skipped.
+            let flags = h[9];
+            let (encoded, prefix) = if major == 4 {
+                (flags & 0x0e != 0, (flags & 0x40 != 0) as u64 + 4 * (flags & 0x01 != 0) as u64)
+            } else {
+                (flags & 0xc0 != 0, (flags & 0x20 != 0) as u64)
+            };
+            if !wanted || encoded || size as u64 <= prefix || size > MAX_FRAME {
                 continue;
             }
-            let Some(frame) = read_exact_at(r, body, size as usize)? else { break };
+            body += prefix;
+            let Some(frame) = read_exact_at(r, body, (size as u64 - prefix) as usize)? else { break };
             let (encoding, text) = (frame[0], &frame[1..]);
             if &id == b"TXXX" {
                 let (description, value) = split_txxx(encoding, text);
@@ -260,8 +286,9 @@ mod id3 {
             Some((d, v)) => {
                 let value = &text[v..];
                 // UTF-16 values carry their own BOM; a value after a BOM'd description
-                // may omit it, so give it the description's.
-                let value = if encoding == 1 && !(value.starts_with(&[0xff, 0xfe]) || value.starts_with(&[0xfe, 0xff])) {
+                // may omit it, so give it the description's (only if it has one).
+                let has_bom = |b: &[u8]| b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]);
+                let value = if encoding == 1 && has_bom(text) && !has_bom(value) {
                     let mut with_bom = text[..2].to_vec();
                     with_bom.extend_from_slice(value);
                     decode(encoding, &with_bom)
@@ -391,6 +418,41 @@ mod tests {
         assert_eq!(id.source.as_deref(), Some("audiobooksdotcom"));
         assert_eq!(id.grouping.as_deref(), Some("audiobooksdotcom_207032"));
         assert_eq!(id.candidate_ids(), ["audiobooksdotcom_207032", "B00I2VWW5U"]);
+    }
+
+    #[test]
+    fn id3_frame_flags_and_plain_v24_sizes_are_handled() {
+        // v2.4 frame with a data-length indicator (flag 0x01): 4 bytes before the text.
+        let body = [vec![0, 0, 0, 20], b"\x00LIBRISYNC_ID\x00chirp_42".to_vec()].concat();
+        let n = body.len() as u32;
+        let mut frame = b"TXXX".to_vec();
+        frame.extend_from_slice(&[(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f]);
+        frame.extend_from_slice(&[0, 0x01]);
+        frame.extend_from_slice(&body);
+        let id = read_identity(&mut Cursor::new(id3_tag(4, &[frame]))).unwrap();
+        assert_eq!(id.id.as_deref(), Some("chirp_42"));
+
+        // v2.4 with a plain (non-sync-safe) size of 200 bytes: 0x00 0x00 0x00 0xC8.
+        let value = "x".repeat(200 - 1 - "asin".len() - 1);
+        let mut frame = b"TXXX".to_vec();
+        frame.extend_from_slice(&200u32.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[b"\x00asin\x00".as_slice(), value.as_bytes()].concat());
+        let id = read_identity(&mut Cursor::new(id3_tag(4, &[frame]))).unwrap();
+        assert_eq!(id.asin.as_deref(), Some(value.as_str()));
+    }
+
+    #[test]
+    fn a_real_asin_wins_over_audible_asin_in_any_order() {
+        for items in [
+            [freeform("AUDIBLE_ASIN", "B0OLD00000"), freeform("ASIN", "B0NEW00000")],
+            [freeform("ASIN", "B0NEW00000"), freeform("AUDIBLE_ASIN", "B0OLD00000")],
+        ] {
+            let id = read_identity(&mut Cursor::new(m4b(&items, true))).unwrap();
+            assert_eq!(id.asin.as_deref(), Some("B0NEW00000"));
+        }
+        let only_alias = read_identity(&mut Cursor::new(m4b(&[freeform("AUDIBLE_ASIN", "B0OLD00000")], true))).unwrap();
+        assert_eq!(only_alias.asin.as_deref(), Some("B0OLD00000"));
     }
 
     #[test]

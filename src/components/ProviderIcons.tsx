@@ -26,6 +26,11 @@ export function LibroFmIcon({ size, color }: ProviderIconProps) {
   return <MaterialCommunityIcons name="book-open-variant" size={size} color={color} />;
 }
 
+/** Audiobooks.com. Headphones — the open and closed books are taken. */
+export function AudiobooksdotcomIcon({ size, color }: ProviderIconProps) {
+  return <MaterialCommunityIcons name="headphones" size={size} color={color} />;
+}
+
 export function LibriVoxIcon({ size, color }: ProviderIconProps) {
   return <Ionicons name="book-outline" size={size} color={color} />;
 }

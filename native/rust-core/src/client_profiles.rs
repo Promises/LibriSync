@@ -6,8 +6,9 @@
 //! These strings now live in `client-profiles.json` at the root of the public repo,
 //! which the app fetches at most daily and stores in the `ClientProfiles` table.
 //!
-//! **Scope is deliberately narrow:** header *values* only, from an allowlist, each
-//! printable ASCII under a length cap. The file can never name a URL, a host, a
+//! **Scope is deliberately narrow:** identity *values* only (headers, plus the public
+//! API key a store's own app ships with), from an allowlist, each printable ASCII under
+//! a length cap. The file can never name a URL, a host, a
 //! device type or anything sent at Audible registration — so the worst a bad file can
 //! do is make requests fail, never send credentials somewhere. (Registration values are
 //! bound into each account at sign-in; changing them remotely would make requests
@@ -38,7 +39,7 @@ pub const PROFILES_URL: &str =
 const SCHEMA: u32 = 1;
 
 /// The date the compiled defaults below were last checked against the stores.
-pub const COMPILED_ISSUED: &str = "2026-11-21";
+pub const COMPILED_ISSUED: &str = "2026-12-07";
 
 /// How often the app checks for a new file in normal use.
 pub const DAILY: chrono::Duration = chrono::Duration::hours(24);
@@ -68,6 +69,13 @@ pub struct ClientProfiles {
     pub audible_api_user_agent: String,
     /// Audible content downloads (the CDN fetch of the licensed file).
     pub audible_download_user_agent: String,
+    /// Audiobooks.com API. The app sends a fixed string; not gated as of 2026-12-07.
+    pub audiobooksdotcom_user_agent: String,
+    /// Audiobooks.com `apiKey`, sent in every API request body. It is the key the
+    /// store's Android app ships with; without it every call fails with `(E:AD)`.
+    pub audiobooksdotcom_api_key: String,
+    /// Audiobooks.com `appVersion`, sent at sign-in.
+    pub audiobooksdotcom_app_version: String,
 }
 
 impl ClientProfiles {
@@ -83,6 +91,9 @@ impl ClientProfiles {
                 "Dalvik/2.1.0 (Linux; U; Android 14) com.audible.application 26.34.07 b:2090263407"
                     .into(),
             audible_download_user_agent: "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0".into(),
+            audiobooksdotcom_user_agent: "Audiobooks.com Android App".into(),
+            audiobooksdotcom_api_key: "345c61ff334b5b699649c2c60bb85371".into(),
+            audiobooksdotcom_app_version: "14.0.0".into(),
         }
     }
 }
@@ -102,6 +113,8 @@ struct RemoteFile {
     librofm: RemoteLibrofm,
     #[serde(default)]
     audible: RemoteAudible,
+    #[serde(default)]
+    audiobooksdotcom: RemoteAudiobooksdotcom,
 }
 
 #[derive(Deserialize, Default)]
@@ -119,6 +132,13 @@ struct RemoteLibrofm {
 struct RemoteAudible {
     api_user_agent: Option<String>,
     download_user_agent: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RemoteAudiobooksdotcom {
+    user_agent: Option<String>,
+    api_key: Option<String>,
+    app_version: Option<String>,
 }
 
 /// A header value we are willing to send: printable ASCII, no control characters.
@@ -182,6 +202,21 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
             "audible.download_user_agent",
             file.audible.download_user_agent,
             d.audible_download_user_agent,
+        )?,
+        audiobooksdotcom_user_agent: checked(
+            "audiobooksdotcom.user_agent",
+            file.audiobooksdotcom.user_agent,
+            d.audiobooksdotcom_user_agent,
+        )?,
+        audiobooksdotcom_api_key: checked(
+            "audiobooksdotcom.api_key",
+            file.audiobooksdotcom.api_key,
+            d.audiobooksdotcom_api_key,
+        )?,
+        audiobooksdotcom_app_version: checked(
+            "audiobooksdotcom.app_version",
+            file.audiobooksdotcom.app_version,
+            d.audiobooksdotcom_app_version,
         )?,
     })
 }

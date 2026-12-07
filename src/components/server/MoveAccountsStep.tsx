@@ -23,7 +23,7 @@ import { getMovedAccountIds, markAccountMoved } from '../../services/server/move
 import type { ProviderInfo } from '../../services/server/types';
 import { errorText, useServerClient } from './serverUi';
 
-const STORE_PROVIDERS = new Set<string>(['audible', 'librofm', 'chirp']);
+const STORE_PROVIDERS = new Set<string>(['audible', 'librofm', 'chirp', 'audiobooksdotcom']);
 
 /** `onServer`: the server already has an account with this id — nothing to move. */
 type RowState = 'pending' | 'moved' | 'skipped' | 'onServer';

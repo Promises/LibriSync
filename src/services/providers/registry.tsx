@@ -17,6 +17,7 @@ import LoginScreen from '../../screens/LoginScreen';
 import CredentialLoginScreen from '../../screens/CredentialLoginScreen';
 import {
   AudibleIcon,
+  AudiobooksdotcomIcon,
   ChirpIcon,
   LibriVoxIcon,
   LibroFmIcon,
@@ -34,6 +35,10 @@ import {
 } from './audible';
 import { SELECTED_LIBROFM_ACCOUNT_KEY, signOutLibroFm } from './librofm';
 import { SELECTED_CHIRP_ACCOUNT_KEY, signOutChirp } from './chirp';
+import {
+  SELECTED_AUDIOBOOKSDOTCOM_ACCOUNT_KEY,
+  signOutAudiobooksdotcom,
+} from './audiobooksdotcom';
 
 /** Every login screen shares this shape — see LoginScreen / CredentialLoginScreen. */
 export interface ProviderLoginProps {
@@ -205,8 +210,28 @@ const CHIRP: ProviderEntry = {
   signOutPrompt: storeSignOutPrompt,
 };
 
+const AUDIOBOOKSDOTCOM: ProviderEntry = {
+  id: 'audiobooksdotcom',
+  name: 'Audiobooks.com',
+  description: 'Sign in to sync and download your Audiobooks.com library. DRM-free.',
+  Icon: AudiobooksdotcomIcon,
+  tint: 'accent',
+  selectedAccountKey: SELECTED_AUDIOBOOKSDOTCOM_ACCOUNT_KEY,
+  // account_id is `audiobooksdotcom:<customer id>`; the email is the readable name.
+  formatName: (account) => account.account_name || account.account_id,
+  Login: credentialLogin(
+    'audiobooksdotcom',
+    'Audiobooks.com',
+    'Sign in to sync and download the Audiobooks.com audiobooks you own. DRM-free.',
+  ),
+  signOut: signOutAudiobooksdotcom,
+  downloadsThroughPlan: true,
+  signOutTitle: 'Sign Out',
+  signOutPrompt: storeSignOutPrompt,
+};
+
 /** Providers you hold an account with, in the order they appear in the picker. */
-export const ACCOUNT_PROVIDERS: ProviderEntry[] = [AUDIBLE, LIBROFM, CHIRP];
+export const ACCOUNT_PROVIDERS: ProviderEntry[] = [AUDIBLE, LIBROFM, CHIRP, AUDIOBOOKSDOTCOM];
 
 /**
  * The provider whose Rust `DownloadPlan` downloads a book from `source`, or null

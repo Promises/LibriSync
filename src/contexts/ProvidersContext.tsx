@@ -15,7 +15,13 @@ interface ProvidersContextValue {
   setProvider: (provider: StoreProviderId, enabled: boolean) => void;
 }
 
-const defaultProviders: EnabledProviders = { audible: true, librivox: true, librofm: true, chirp: true };
+const defaultProviders: EnabledProviders = {
+  audible: true,
+  librivox: true,
+  librofm: true,
+  chirp: true,
+  audiobooksdotcom: true,
+};
 
 const ProvidersContext = createContext<ProvidersContextValue>({
   providers: defaultProviders,

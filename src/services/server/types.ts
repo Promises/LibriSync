@@ -7,7 +7,7 @@
  */
 
 /** The stores a server can hold accounts for (`librivox` is the server's shelf of free books). */
-export type ServerProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
+export type ServerProviderId = 'audible' | 'librofm' | 'chirp' | 'audiobooksdotcom' | 'librivox';
 
 /** `{ total, page, pageSize, items }` — every paged list endpoint. `page` is 1-based. */
 export interface Page<T> {

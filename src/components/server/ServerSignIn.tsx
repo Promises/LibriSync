@@ -415,7 +415,7 @@ function CredentialsFlow({ provider, defaultEmail, onAdded }: ServerSignInProps)
     setError(null);
     try {
       const account = await api().credentialsLogin(
-        provider.id as 'librofm' | 'chirp',
+        provider.id as 'librofm' | 'chirp' | 'audiobooksdotcom',
         email.trim(),
         password,
       );
@@ -431,9 +431,10 @@ function CredentialsFlow({ provider, defaultEmail, onAdded }: ServerSignInProps)
   return (
     <View style={styles.flow}>
       <Text style={styles.lead}>Sign in with your {provider.name} email and password.</Text>
-      {provider.id === 'chirp' && (
+      {(provider.id === 'chirp' || provider.id === 'audiobooksdotcom') && (
         <Text style={styles.hint}>
-          Accounts created with Google or Apple sign-in have no password and cannot be added.
+          Accounts created with Google, Apple or Amazon sign-in have no password and cannot be
+          added.
         </Text>
       )}
       <Text style={styles.label}>Email</Text>

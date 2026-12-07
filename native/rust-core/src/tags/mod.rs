@@ -18,7 +18,22 @@ pub mod read;
 pub mod write;
 
 pub use read::{read_identity, FileIdentity};
-pub use write::{write_m4b, IdentityTags, Placement, Written, TAG_FORMAT_VERSION};
+pub use write::{rewrite_m4b, write_m4b, write_m4b_file, IdentityTags, Placement, Written, TAG_FORMAT_VERSION};
+
+/// Whether a file's tags (`found`) already say what [`IdentityTags`] would write, in the
+/// current format: then there is nothing to retag.
+pub fn is_current(found: &FileIdentity, tags: &IdentityTags) -> bool {
+    let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (_, None) => true,
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        (None, Some(_)) => false,
+    };
+    found.version.as_deref() == Some(TAG_FORMAT_VERSION.to_string().as_str())
+        && same(&found.source, &Some(tags.source.clone()))
+        && same(&found.id, &Some(tags.id.clone()))
+        && same(&found.asin, &tags.asin)
+        && same(&found.isbn, &tags.isbn)
+}
 
 /// `value` as a bare ISBN-13 if it is one (hyphens and spaces allowed, checksum valid).
 /// Stores label fields loosely; only a real ISBN goes into a file or the database.
@@ -33,6 +48,26 @@ pub fn isbn13(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_is_current_only_when_every_key_matches_in_this_format() {
+        use super::{is_current, FileIdentity, IdentityTags};
+        let tags = IdentityTags { source: "librofm".into(), id: "9781470380281".into(), asin: None, isbn: Some("9781470380281".into()) };
+        let mut found = FileIdentity {
+            source: Some("librofm".into()),
+            id: Some("9781470380281".into()),
+            isbn: Some("9781470380281".into()),
+            version: Some(super::TAG_FORMAT_VERSION.to_string()),
+            ..Default::default()
+        };
+        assert!(is_current(&found, &tags));
+        found.version = Some("0".into());
+        assert!(!is_current(&found, &tags), "older format");
+        found.version = Some(super::TAG_FORMAT_VERSION.to_string());
+        found.isbn = None;
+        assert!(!is_current(&found, &tags), "a key we'd add is missing");
+        assert!(!is_current(&FileIdentity::default(), &tags));
+    }
+
     #[test]
     fn isbn13_accepts_only_real_isbns() {
         assert_eq!(super::isbn13("9781470380281").as_deref(), Some("9781470380281"));

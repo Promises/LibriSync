@@ -1004,6 +1004,13 @@ class DownloadOrchestrator(
             updateTaskStatusInDb(taskId, "copying")
             progressCallback?.invoke(asin, "copying", 0.0, 0, 0, 0L)
 
+            // A store's file delivered as it is still gets the identity tags (BookIdentity),
+            // its own tags kept. M4B/M4A only: an MP3's tags sit before its audio, so it
+            // would have to be copied whole; it keeps the store's tags.
+            if (downloadPath.endsWith(".m4b", ignoreCase = true) || downloadPath.endsWith(".m4a", ignoreCase = true)) {
+                BookIdentity.writeInto(downloadPath, fetchBookMetadata(asin))
+            }
+
             val finalPath = copyPlainAudioToFinalDestination(asin, title, downloadPath, outputDirectory)
 
             // Remove the cache file once copied (matches the old LibriVox copy path).

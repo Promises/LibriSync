@@ -36,7 +36,10 @@ mod fsutil;
 mod progress;
 mod sidecars;
 mod sniff;
+mod tagging;
 mod tools;
+
+pub use tagging::{ensure_tagged, Tagged};
 
 use std::path::PathBuf;
 use std::sync::Arc;

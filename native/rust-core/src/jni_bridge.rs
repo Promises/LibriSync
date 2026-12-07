@@ -1001,6 +1001,58 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRefres
         .into_raw()
 }
 
+/// Read a file's identity tags (`tags::read_identity`) for the folder scan.
+/// Params: `{ "fd": <open file descriptor> }`. The descriptor stays the caller's: it is
+/// duplicated here and the duplicate closed when done. Returns the `FileIdentity` plus
+/// `ids`, its candidate product ids.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeReadFileIdentity(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            fd: i32,
+        }
+        #[derive(Serialize)]
+        struct Out {
+            #[serde(flatten)]
+            identity: crate::tags::FileIdentity,
+            ids: Vec<String>,
+        }
+
+        match (move || -> crate::Result<String> {
+            use std::os::fd::BorrowedFd;
+            let params: Params = serde_json::from_str(&params_str_result?)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+            if params.fd < 0 {
+                return Err(crate::LibationError::InvalidInput("fd must be an open descriptor".into()));
+            }
+            // SAFETY: the caller keeps `fd` open for the duration of this call; we only
+            // borrow it long enough to duplicate it, and own and close the duplicate.
+            let owned = unsafe { BorrowedFd::borrow_raw(params.fd) }
+                .try_clone_to_owned()
+                .map_err(|e| crate::LibationError::InvalidInput(format!("fd: {e}")))?;
+            let mut file = std::fs::File::from(owned);
+            let identity = crate::tags::read_identity(&mut file)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("read: {e}")))?;
+            let ids = identity.candidate_ids();
+            Ok(success_response(Out { identity, ids }))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Sync one page of a provider's owned library into the DB.
 /// Params: `{ "provider": .., "db_path": .., "account_json": .., "page": 1 }`
 /// Returns `SyncStats` (carries `has_more`). Generalizes nativeSyncLibraryPage.

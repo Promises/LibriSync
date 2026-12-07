@@ -281,7 +281,10 @@ object DownloadReconciler {
             DiscoveryPlanner.plan(
                 files, ReconcileMatcher(books.map { it.book }), linkedFileKeys, linkedFolders,
                 skipBookIds = present + unverifiable + busy + userCleared,
-            )
+                readIds = FileIdentityReader.reader(context),
+            ).also {
+                if (it.tagReads > 0) Log.i(TAG, "Read tags of ${it.tagReads} file(s); ${it.matchedByTag} matched a book")
+            }
         } else {
             DiscoveryPlan(emptyList(), emptyList(), emptyList())
         }

@@ -250,6 +250,7 @@ fn has_cover(probe: &Value) -> bool {
 fn meta(cover_url: Option<String>) -> BookMeta {
     BookMeta {
         product_id: "chirp_123".into(),
+        source: Some("chirp".into()),
         title: "The Test Book".into(),
         subtitle: None,
         authors: vec!["Ann Author".into()],
@@ -402,6 +403,10 @@ async fn joined_tracks_become_one_chaptered_m4b() {
     assert_eq!(tag(&probe, "album_artist"), Some("Ann Author"));
     assert_eq!(tag(&probe, "show"), Some("Test Saga"));
     assert_eq!(tag(&probe, "episode_id"), Some("2"));
+    // Identity tags, written after ffmpeg as freeform atoms.
+    assert_eq!(tag(&probe, "LIBRISYNC_SOURCE"), Some("chirp"));
+    assert_eq!(tag(&probe, "LIBRISYNC_ID"), Some("chirp_123"));
+    assert_eq!(tag(&probe, "LIBRISYNC_TAGS"), Some("1"));
     assert_eq!(tag(&probe, "date"), Some("2021"));
     assert_eq!(tag(&probe, "genre"), Some("Fiction"));
     assert!(has_cover(&probe));
@@ -447,6 +452,8 @@ async fn joined_tracks_as_mp3_per_chapter_replace_a_previous_m4b() {
         assert_eq!(tag(&probe, "album"), Some("The Test Book"));
         assert_eq!(tag(&probe, "artist"), Some("Ann Author"));
         assert_eq!(tag(&probe, "series"), Some("Test Saga"));
+        assert_eq!(tag(&probe, "LIBRISYNC_SOURCE"), Some("chirp"));
+        assert_eq!(tag(&probe, "LIBRISYNC_ID"), Some("chirp_123"));
         assert!(probe["chapters"].as_array().unwrap().is_empty(), "no per-file chapters");
         let secs: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
         assert!((1.8..2.3).contains(&secs), "chapter {} lasts {secs}s", i + 1);

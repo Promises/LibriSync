@@ -291,6 +291,7 @@ impl LibrisyncProvider {
             &queries::StoreBook {
                 source: source.as_str(),
                 product_id: &book.id,
+                isbn: None,
                 title: &book.title,
                 subtitle: book.subtitle.as_deref(),
                 authors: &book.authors,
@@ -1045,6 +1046,7 @@ mod tests {
             &queries::StoreBook {
                 source: "audible",
                 product_id: "B0TEST0001",
+                isbn: None,
                 title: "Synced On The Phone",
                 subtitle: None,
                 authors: &authors,

@@ -271,6 +271,7 @@ impl Provider for LibrofmProvider {
                 &queries::StoreBook {
                     source: ProviderId::Librofm.as_str(),
                     product_id: &b.isbn,
+                    isbn: Some(&b.isbn),
                     title: &b.title,
                     subtitle: None,
                     authors: &b.authors,

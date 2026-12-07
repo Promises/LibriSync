@@ -55,6 +55,10 @@ pub(crate) const WORK_PREFIX: &str = "librisync.";
 pub struct BookMeta {
     /// `Books.audible_product_id` (ASIN, `chirp_<id>`, ISBN).
     pub product_id: String,
+    /// `Books.source`: the store the book came from. With it, every output carries the
+    /// identity tags (`crate::tags`) and the OPF names the store.
+    #[serde(default)]
+    pub source: Option<String>,
     /// Book title (`title` and `album` tags, OPF `dc:title`).
     pub title: String,
     /// Appended to the M4B `comment` tag as Android did.
@@ -84,6 +88,19 @@ pub struct BookMeta {
     /// Cover image URL. Downloaded with the caller's client, embedded and written as
     /// `cover.<jpg|png|webp>`; a failed download is logged and skipped.
     pub cover_url: Option<String>,
+}
+
+impl BookMeta {
+    /// The identity tags for this book's files, when its store is known.
+    pub fn identity(&self) -> Option<crate::tags::IdentityTags> {
+        let source = self.source.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(crate::tags::IdentityTags {
+            source: source.to_string(),
+            id: self.product_id.clone(),
+            asin: self.asin.clone(),
+            isbn: self.isbn.clone(),
+        })
+    }
 }
 
 /// The user's output format.

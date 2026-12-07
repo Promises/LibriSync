@@ -49,3 +49,65 @@ fn ffmpeg_written_files_give_up_their_ids() {
     assert_eq!(id.isbn.as_deref(), Some("9781470380281"));
     assert_eq!(id.grouping.as_deref(), Some("audiobooksdotcom_207032"));
 }
+
+#[test]
+fn tags_written_into_a_real_m4b_keep_its_chapters_cover_and_audio() {
+    use rust_core::tags::{write_m4b, IdentityTags, Placement};
+    let dir = tempfile::tempdir().unwrap();
+    let meta = dir.path().join("chapters.txt");
+    std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n").unwrap();
+    let cover = dir.path().join("cover.jpg");
+    let book = dir.path().join("book.m4b");
+    if !ffmpeg(&["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", cover.to_str().unwrap()]) {
+        eprintln!("ffmpeg not available; skipping");
+        return;
+    }
+    let tags = IdentityTags { source: "librofm".into(), id: "9781470380281".into(), asin: None, isbn: Some("9781470380281".into()) };
+
+    for (faststart, placement) in [(false, Placement::Compact), (true, Placement::CrashSafe)] {
+        let mut args = vec![
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-i", meta.to_str().unwrap(), "-i", cover.to_str().unwrap(),
+            "-map", "0:a", "-map", "2:v", "-map_chapters", "1",
+            "-c:a", "aac", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+            "-metadata", "title=Red Rising", "-metadata", "grouping=9781470380281",
+        ];
+        if faststart {
+            args.extend(["-movflags", "+faststart"]);
+        }
+        args.extend(["-f", "ipod", book.to_str().unwrap()]);
+        assert!(ffmpeg(&args));
+        let decode_before = audio_md5(&book);
+
+        write_m4b(&book, &tags, placement, true).unwrap();
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_chapters", "-show_entries", "format_tags:stream=codec_name", "-of", "json"])
+            .arg(&book)
+            .output()
+            .unwrap();
+        assert!(probe.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&probe.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let tag = |k: &str| json["format"]["tags"][k].as_str().map(String::from);
+        assert_eq!(tag("LIBRISYNC_SOURCE").as_deref(), Some("librofm"), "faststart={faststart}");
+        assert_eq!(tag("ISBN").as_deref(), Some("9781470380281"));
+        assert_eq!(tag("title").as_deref(), Some("Red Rising"));
+        assert_eq!(tag("grouping"), None, "product-id grouping dropped");
+        assert_eq!(json["chapters"].as_array().unwrap().len(), 2, "chapters kept");
+        let codecs: Vec<&str> = json["streams"].as_array().unwrap().iter().filter_map(|s| s["codec_name"].as_str()).collect();
+        assert!(codecs.contains(&"mjpeg"), "cover kept: {codecs:?}");
+        assert_eq!(audio_md5(&book), decode_before, "decoded audio identical");
+    }
+}
+
+/// MD5 of the decoded audio: equal before and after means not one sample changed.
+fn audio_md5(path: &Path) -> String {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-f", "md5", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "decode failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}

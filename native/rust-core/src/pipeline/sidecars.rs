@@ -176,6 +176,15 @@ pub(crate) fn opf(meta: &BookMeta) -> String {
             xml_escape(&meta.product_id)
         ));
     }
+    // Which store the book is from: an Audiobookshelf tag people can see and filter on
+    // (ABS reads `dc:tag`), and LibriSync's own keys for re-identifying the files.
+    if let Some(source) = present(&meta.source) {
+        if let Ok(provider) = crate::providers::ProviderId::from_str(source) {
+            lines.push(format!("    <dc:tag>{}</dc:tag>", xml_escape(provider.display_name())));
+        }
+        lines.push(format!("    <meta name=\"librisync:source\" content=\"{}\"/>", xml_escape(source)));
+        lines.push(format!("    <meta name=\"librisync:id\" content=\"{}\"/>", xml_escape(&meta.product_id)));
+    }
     if let Some(series) = present(&meta.series) {
         lines.push(format!(
             "    <meta name=\"calibre:series\" content=\"{}\"/>",
@@ -243,6 +252,22 @@ mod tests {
             isbn: Some("9780000000001".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_opf_names_the_store_for_audiobookshelf_and_librisync() {
+        let m = BookMeta {
+            product_id: "audiobooksdotcom_207032".into(),
+            title: "Red Rising".into(),
+            source: Some("audiobooksdotcom".into()),
+            isbn: Some("9781470380281".into()),
+            ..Default::default()
+        };
+        let xml = opf(&m);
+        assert!(xml.contains("<dc:tag>Audiobooks.com</dc:tag>"), "{xml}");
+        assert!(xml.contains(r#"<meta name="librisync:source" content="audiobooksdotcom"/>"#));
+        assert!(xml.contains(r#"<meta name="librisync:id" content="audiobooksdotcom_207032"/>"#));
+        assert!(xml.contains(r#"opf:scheme="ISBN">9781470380281<"#), "real ISBN, not the internal id");
     }
 
     #[test]

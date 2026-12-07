@@ -154,6 +154,10 @@ fn mp3_common_tags(meta: &BookMeta) -> Tags {
         tags.push(("description", description));
     }
     tags.push(("genre", genre(meta)));
+    // The identity keys (crate::tags) as TXXX frames. ASIN/ISBN are already above.
+    if let Some(identity) = meta.identity() {
+        tags.extend(identity.pairs().into_iter().filter(|(k, _)| !matches!(*k, "ASIN" | "ISBN")));
+    }
     tags
 }
 
@@ -462,6 +466,7 @@ mod tests {
     fn meta() -> BookMeta {
         BookMeta {
             product_id: "B0TEST".into(),
+            source: None,
             title: "The \"Quoted\" Book".into(),
             subtitle: Some("A Subtitle".into()),
             authors: vec!["Ann Author".into(), "Bob Writer".into()],

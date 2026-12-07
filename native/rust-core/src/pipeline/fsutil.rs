@@ -190,6 +190,11 @@ impl Staging {
         temp
     }
 
+    /// Every `(temp, final)` pair staged so far.
+    pub(crate) fn staged(&self) -> &[(PathBuf, PathBuf)] {
+        &self.files
+    }
+
     /// Take over a temp file written elsewhere (ZIP extraction) for `final_path`.
     pub(crate) fn adopt(&mut self, temp: PathBuf, final_path: PathBuf) {
         self.files.push((temp, final_path));

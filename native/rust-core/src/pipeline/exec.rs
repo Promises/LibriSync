@@ -898,6 +898,9 @@ impl Executor<'_> {
         }
         self.check_cancel()?;
 
+        self.write_identity_tags().await;
+        self.check_cancel()?;
+
         std::mem::take(&mut self.sidecars).commit().await?;
         let audio_files = std::mem::take(&mut self.audio).commit().await?;
         remove_stale_outputs(&self.job.dest_dir, &self.file_stem, &audio_files).await?;
@@ -914,6 +917,39 @@ impl Executor<'_> {
             chapter_count: produced.chapter_count,
             format: self.job.format,
         })
+    }
+}
+
+impl Executor<'_> {
+    /// Write the identity tags into every staged M4B/M4A before it is moved into place
+    /// (MP3s get theirs from ffmpeg as `TXXX` frames; see `args`). Only when the plan
+    /// asks for tags: a plan without them (a LibriSync Server's already-tagged file)
+    /// delivers the file byte for byte. A failure leaves the file untagged and is
+    /// logged: a good book isn't failed over its tags.
+    async fn write_identity_tags(&self) {
+        if !self.apply_tags {
+            return;
+        }
+        let Some(identity) = self.job.meta.identity() else { return };
+        for (temp, final_path) in self.audio.staged() {
+            let is_mp4 = final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "m4b" | "m4a"));
+            if !is_mp4 {
+                continue;
+            }
+            let (path, tags) = (temp.clone(), identity.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                crate::tags::write_m4b(&path, &tags, crate::tags::Placement::Compact, true)
+            })
+            .await;
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
+                Err(e) => log::warn!("pipeline: identity tagging of {} panicked: {e}", final_path.display()),
+            }
+        }
     }
 }
 

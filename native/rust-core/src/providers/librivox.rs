@@ -669,6 +669,7 @@ pub async fn record_book(db: &Database, account_id: &str, book: &LibrivoxBook) -
         &queries::StoreBook {
             source: ProviderId::Librivox.as_str(),
             product_id: &product_id,
+            isbn: None,
             title: &book.title,
             subtitle: None,
             authors: &book.authors,

@@ -1008,7 +1008,7 @@ class DownloadOrchestrator(
             // its own tags kept. M4B/M4A only: an MP3's tags sit before its audio, so it
             // would have to be copied whole; it keeps the store's tags.
             if (downloadPath.endsWith(".m4b", ignoreCase = true) || downloadPath.endsWith(".m4a", ignoreCase = true)) {
-                BookIdentity.writeInto(downloadPath, fetchBookMetadata(asin))
+                BookIdentity.writeInto(downloadPath, fetchBookMetadata(asin), rewrite = true)
             }
 
             val finalPath = copyPlainAudioToFinalDestination(asin, title, downloadPath, outputDirectory)

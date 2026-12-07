@@ -127,8 +127,11 @@ pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement
         }
     }
     file.seek(SeekFrom::Start(end))?;
-    file.write_all(&new)?;
-    file.sync_all()?;
+    if let Err(e) = file.write_all(&new).and_then(|_| file.sync_all()) {
+        // A full disk mid-append: take the partial copy back off; the old moov is intact.
+        let _ = file.set_len(end);
+        return Err(e);
+    }
 
     // Before retiring the old moov, make sure the new one is really there: a complete,
     // last, top-level box holding exactly what was written.
@@ -193,6 +196,21 @@ pub fn rewrite_m4b(path: &Path, tags: &IdentityTags, drop_grouping: bool) -> io:
         let found = crate::tags::read_identity(&mut check)?;
         if !crate::tags::is_current(&found, tags) {
             return Err(io::Error::other("the rewritten file doesn't carry the new tags"));
+        }
+        // Every chunk must still point into the audio: the last guard against a table the
+        // shift missed.
+        let mdats: Vec<(u64, u64)> = checked
+            .boxes
+            .iter()
+            .filter(|b| &b.typ == b"mdat")
+            .map(|b| (b.offset + b.header, b.offset + b.size))
+            .collect();
+        let new_moov = checked.boxes.iter().find(|b| &b.typ == b"moov").expect("counted above");
+        let moov_bytes = read_back(&mut check, new_moov.offset, new_moov.size as usize)?;
+        for offset in chunk_offsets(&moov_bytes)? {
+            if !mdats.iter().any(|(start, end)| offset >= *start && offset < *end) {
+                return Err(io::Error::other(format!("a chunk offset ({offset}) doesn't point into the audio")));
+            }
         }
         let now = std::fs::metadata(path)?;
         if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
@@ -301,7 +319,7 @@ fn top_level(file: &mut File, len: u64) -> io::Result<Layout> {
             }
             s => (s, 8),
         };
-        if size < header || off + size > len {
+        if size < header || off.checked_add(size).is_none_or(|e| e > len) {
             let tail = Tail {
                 offset: off,
                 problem: format!("a box at {off} overruns the end of the file"),
@@ -323,7 +341,7 @@ fn children(buf: &[u8], start: usize, end: usize) -> io::Result<Vec<([u8; 4], us
     let mut off = start;
     while off + 8 <= end {
         let size = u32::from_be_bytes(buf[off..off + 4].try_into().expect("4 bytes")) as usize;
-        if size < 8 || off + size > end {
+        if size < 8 || off.checked_add(size).is_none_or(|e| e > end) {
             return Err(invalid("malformed box inside moov"));
         }
         out.push((buf[off + 4..off + 8].try_into().expect("4 bytes"), off, size));
@@ -332,9 +350,33 @@ fn children(buf: &[u8], start: usize, end: usize) -> io::Result<Vec<([u8; 4], us
     Ok(out)
 }
 
-/// Add `delta` to every chunk offset (`stco`/`co64` in each track) that points at or past
-/// `from`: the data that moves when the `moov` before it changes size.
-fn shift_chunk_offsets(moov: &mut [u8], from: u64, delta: i64) -> io::Result<()> {
+/// Every chunk offset in every track of `moov`.
+fn chunk_offsets(moov: &[u8]) -> io::Result<Vec<u64>> {
+    let mut out = Vec::new();
+    for (typ, off, size) in chunk_tables(moov)? {
+        let count_at = off + 12;
+        if count_at + 4 > off + size {
+            return Err(invalid("short chunk offset table"));
+        }
+        let count = u32::from_be_bytes(moov[count_at..count_at + 4].try_into().expect("4")) as usize;
+        let width = if &typ == b"co64" { 8 } else { 4 };
+        if count_at + 4 + count * width > off + size {
+            return Err(invalid("chunk offset table overruns its box"));
+        }
+        for i in 0..count {
+            let at = count_at + 4 + i * width;
+            out.push(if width == 8 {
+                u64::from_be_bytes(moov[at..at + 8].try_into().expect("8"))
+            } else {
+                u32::from_be_bytes(moov[at..at + 4].try_into().expect("4")) as u64
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The `stco`/`co64` boxes of every track: (type, offset, size) within `moov`.
+fn chunk_tables(moov: &[u8]) -> io::Result<Vec<([u8; 4], usize, usize)>> {
     let mut tables = Vec::new();
     for (t, o, s) in children(moov, 8, moov.len())? {
         if &t != b"trak" {
@@ -343,12 +385,17 @@ fn shift_chunk_offsets(moov: &mut [u8], from: u64, delta: i64) -> io::Result<()>
         let path = [b"mdia", b"minf", b"stbl"];
         let mut level = vec![(o, s)];
         for want in path {
-            level = level
-                .iter()
-                .flat_map(|(o, s)| children(moov, o + 8, o + s).unwrap_or_default())
-                .filter(|(t, _, _)| t == want)
-                .map(|(_, o, s)| (o, s))
-                .collect();
+            let mut next = Vec::new();
+            for (o, s) in &level {
+                // A box we can't parse could hide a chunk-offset table: refuse rather than
+                // leave its offsets unshifted.
+                for (t, co, cs) in children(moov, o + 8, o + s)? {
+                    if &t == want {
+                        next.push((co, cs));
+                    }
+                }
+            }
+            level = next;
         }
         for (o, s) in level {
             for (t, co, cs) in children(moov, o + 8, o + s)? {
@@ -358,7 +405,13 @@ fn shift_chunk_offsets(moov: &mut [u8], from: u64, delta: i64) -> io::Result<()>
             }
         }
     }
-    for (typ, off, size) in tables {
+    Ok(tables)
+}
+
+/// Add `delta` to every chunk offset (`stco`/`co64` in each track) that points at or past
+/// `from`: the data that moves when the `moov` before it changes size.
+fn shift_chunk_offsets(moov: &mut [u8], from: u64, delta: i64) -> io::Result<()> {
+    for (typ, off, size) in chunk_tables(moov)? {
         let count_at = off + 12;
         if count_at + 4 > off + size {
             return Err(invalid("short chunk offset table"));
@@ -674,6 +727,26 @@ mod tests {
         let after = std::fs::read(&path).unwrap();
         assert_eq!(after.windows(4).filter(|w| *w == b"moov").count(), 1, "the stale copy is gone");
         assert_eq!(read(&path).source.as_deref(), Some("audible"));
+    }
+
+    /// Second review, B1: a box in a track we can't parse (here a 64-bit size header) could
+    /// hide a chunk-offset table; the rewrite must refuse instead of leaving it unshifted.
+    #[test]
+    fn a_rewrite_refuses_a_track_it_cannot_fully_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.m4b");
+        let stco = atom(b"stco", &[&[0u8; 4][..], &1u32.to_be_bytes(), &700u32.to_be_bytes()].concat());
+        let mut largesize = 1u32.to_be_bytes().to_vec(); // size 1: a 64-bit size follows
+        largesize.extend_from_slice(b"hdlr");
+        largesize.extend_from_slice(&24u64.to_be_bytes());
+        largesize.extend_from_slice(&[0u8; 8]);
+        let mdia = atom(b"mdia", &[largesize, atom(b"minf", &atom(b"stbl", &stco))].concat());
+        let moov = atom(b"moov", &[atom(b"mvhd", &[1; 100]), atom(b"trak", &mdia)].concat());
+        let bytes = [atom(b"ftyp", b"M4B \0\0\0\0"), moov, atom(b"mdat", &[7; 2000])].concat();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(rewrite_m4b(&path, &tags(), false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "original untouched");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temp file left");
     }
 
     #[test]

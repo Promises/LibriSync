@@ -140,11 +140,13 @@ mod mp4 {
                 }
                 s => (s, 8),
             };
-            if size < header || off + size > end {
+            // Sizes come from whatever file is in the folder: never let them overflow.
+            let Some(box_end) = off.checked_add(size).filter(|e| *e <= end) else { break };
+            if size < header {
                 break;
             }
-            out.push(Atom { typ, body: off + header, end: off + size });
-            off += size;
+            out.push(Atom { typ, body: off + header, end: box_end });
+            off = box_end;
         }
         Ok(out)
     }
@@ -239,10 +241,20 @@ mod id3 {
                 break; // padding
             }
             let id = [h[0], h[1], h[2], h[3]];
-            // v2.4 sizes are sync-safe, but some writers (iTunes) put plain sizes there; a
-            // byte with its top bit set can't be sync-safe.
+            // v2.4 sizes are sync-safe, but some writers (iTunes) put plain sizes there. A
+            // byte with its top bit set can't be sync-safe; otherwise the reading that lands
+            // on a plausible next frame (or the end of the frames) wins.
             let plain = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
-            let size = if major == 4 && h[4..8].iter().all(|b| b & 0x80 == 0) { syncsafe(&h[4..8]) } else { plain };
+            let size = if major != 4 || h[4..8].iter().any(|b| b & 0x80 != 0) {
+                plain
+            } else {
+                let safe = syncsafe(&h[4..8]);
+                if safe != plain && !next_frame_ok(r, off + 10 + safe as u64, end)? && next_frame_ok(r, off + 10 + plain as u64, end)? {
+                    plain
+                } else {
+                    safe
+                }
+            };
             let mut body = off + 10;
             off = body + size as u64;
             if off > end {
@@ -272,6 +284,21 @@ mod id3 {
             }
         }
         Ok(identity)
+    }
+
+    /// Whether `at` is where a frame (four uppercase letters or digits), the padding, or the
+    /// end of the frames begins.
+    fn next_frame_ok<R: Read + Seek>(r: &mut R, at: u64, end: u64) -> io::Result<bool> {
+        if at > end {
+            return Ok(false);
+        }
+        if at + 4 > end {
+            return Ok(true);
+        }
+        Ok(match read_exact_at(r, at, 4)? {
+            Some(id) => id[0] == 0 || id.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+            None => true,
+        })
     }
 
     /// A TXXX body: description, terminator, value.
@@ -440,6 +467,22 @@ mod tests {
         frame.extend_from_slice(&[b"\x00asin\x00".as_slice(), value.as_bytes()].concat());
         let id = read_identity(&mut Cursor::new(id3_tag(4, &[frame]))).unwrap();
         assert_eq!(id.asin.as_deref(), Some(value.as_str()));
+
+        // A plain size whose bytes are all below 0x80 (300 = 00 00 01 2C), followed by a
+        // second frame that must still be found.
+        let value = "y".repeat(300 - 1 - "asin".len() - 1);
+        let mut first = b"TXXX".to_vec();
+        first.extend_from_slice(&300u32.to_be_bytes());
+        first.extend_from_slice(&[0, 0]);
+        first.extend_from_slice(&[b"\x00asin\x00".as_slice(), value.as_bytes()].concat());
+        let body = b"\x00LIBRISYNC_ID\x00chirp_42";
+        let mut second = b"TXXX".to_vec();
+        second.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        second.extend_from_slice(&[0, 0]);
+        second.extend_from_slice(body);
+        let id = read_identity(&mut Cursor::new(id3_tag(4, &[first, second]))).unwrap();
+        assert_eq!(id.asin.as_deref(), Some(value.as_str()));
+        assert_eq!(id.id.as_deref(), Some("chirp_42"));
     }
 
     #[test]

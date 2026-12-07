@@ -34,6 +34,7 @@ pub struct RetagReport {
 pub async fn retag_book(tools: &MediaTools, dir: &Path, meta: &BookMeta, write_sidecars: bool) -> RetagReport {
     let mut report = RetagReport::default();
     let Some(identity) = meta.identity() else { return report };
+    sweep_leftovers(dir).await;
 
     if write_sidecars {
         match write_opf(dir, meta).await {
@@ -60,6 +61,22 @@ pub async fn retag_book(tools: &MediaTools, dir: &Path, meta: &BookMeta, write_s
         }
     }
     report
+}
+
+/// Remove temp copies an interrupted retag left behind (`.<name>.librisync-retag`): each is
+/// as large as the book, and nothing else would ever delete it. Callers don't run a retag
+/// and a download in the same folder at once (the server skips books in the queue).
+async fn sweep_leftovers(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.ends_with(".librisync-retag") {
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => log::info!("retag: removed a leftover temp file {}", entry.path().display()),
+                Err(e) => log::warn!("retag: couldn't remove {}: {e}", entry.path().display()),
+            }
+        }
+    }
 }
 
 async fn list_audio(dir: &Path) -> std::io::Result<Vec<PathBuf>> {

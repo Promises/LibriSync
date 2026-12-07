@@ -168,6 +168,8 @@ async fn retagging_a_downloaded_book_changes_only_its_tags() {
         source: Some("chirp".into()),
         ..Default::default()
     };
+    // A leftover temp copy from an interrupted run is swept.
+    std::fs::write(book.join(".Animal Farm.m4b.librisync-retag"), b"half a copy").unwrap();
     let tools = MediaTools::from_env();
     let report = retag_book(&tools, &book, &meta, true).await;
     assert_eq!((report.updated, report.current, report.skipped), (3, 0, 0), "{report:?}");

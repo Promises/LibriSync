@@ -312,9 +312,9 @@ export class ServerClient {
     });
   }
 
-  /** Email + password stores (Libro.fm, Chirp). */
+  /** Email + password stores (Libro.fm, Chirp, Audiobooks.com). */
   credentialsLogin(
-    provider: Extract<ServerProviderId, 'librofm' | 'chirp'>,
+    provider: Extract<ServerProviderId, 'librofm' | 'chirp' | 'audiobooksdotcom'>,
     email: string,
     password: string,
   ): Promise<AccountView> {

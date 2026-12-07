@@ -138,7 +138,13 @@ export interface Locale {
  * `librisync` is a LibriSync Server the phone is connected to (connected mode), not a
  * store: its account is never shown in store lists — see {@link isStoreAccount}.
  */
-export type ProviderId = 'audible' | 'librivox' | 'librofm' | 'chirp' | 'librisync';
+export type ProviderId =
+  | 'audible'
+  | 'librivox'
+  | 'librofm'
+  | 'chirp'
+  | 'audiobooksdotcom'
+  | 'librisync';
 
 /** A real audiobook source — every {@link ProviderId} but the LibriSync Server. */
 export type StoreProviderId = Exclude<ProviderId, 'librisync'>;
@@ -2064,6 +2070,9 @@ export interface ClientProfiles {
   librofm_app_version: string;
   audible_api_user_agent: string;
   audible_download_user_agent: string;
+  audiobooksdotcom_user_agent: string;
+  audiobooksdotcom_api_key: string;
+  audiobooksdotcom_app_version: string;
 }
 
 export interface ClientProfilesRefresh {

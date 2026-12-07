@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "issued": "2026-11-21",
+  "issued": "2026-12-07",
   "chirp": {
     "user_agent": "Chirp/android/5.23.2"
   },
@@ -11,5 +11,10 @@
   "audible": {
     "api_user_agent": "Dalvik/2.1.0 (Linux; U; Android 14) com.audible.application 26.34.07 b:2090263407",
     "download_user_agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"
+  },
+  "audiobooksdotcom": {
+    "user_agent": "Audiobooks.com Android App",
+    "api_key": "345c61ff334b5b699649c2c60bb85371",
+    "app_version": "14.0.0"
   }
 }

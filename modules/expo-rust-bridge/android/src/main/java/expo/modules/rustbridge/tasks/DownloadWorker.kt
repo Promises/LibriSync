@@ -8,6 +8,7 @@ import androidx.documentfile.provider.DocumentFile
 import expo.modules.rustbridge.BookIdentity
 import expo.modules.rustbridge.ExpoRustBridgeModule
 import expo.modules.rustbridge.copyStreamWithProgress
+import expo.modules.rustbridge.SeriesTag
 import expo.modules.rustbridge.SpeedEta
 import expo.modules.rustbridge.ffmpegFailureMessage
 import expo.modules.rustbridge.validateAudioFile
@@ -500,14 +501,7 @@ class DownloadWorker(
                     }
 
                     // Series information (album tag)
-                    val seriesName = metadata["series_name"]?.toString()
-                    val seriesSequence = metadata["series_sequence"]
-                    if (seriesName != null) {
-                        val albumTag = if (seriesSequence != null) {
-                            "$seriesName, Book $seriesSequence"
-                        } else {
-                            seriesName
-                        }
+                    SeriesTag.album(metadata["series_name"], metadata["series_sequence"])?.let { albumTag ->
                         add("-metadata")
                         add("album=${escapeMetadata(albumTag)}")
                     }

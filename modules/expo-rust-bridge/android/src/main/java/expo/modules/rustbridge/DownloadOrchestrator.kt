@@ -1227,14 +1227,7 @@ class DownloadOrchestrator(
                     }
 
                     // Series information (album tag)
-                    val seriesName = metadata["series_name"]?.toString()
-                    val seriesSequence = metadata["series_sequence"]
-                    if (seriesName != null) {
-                        val albumTag = if (seriesSequence != null) {
-                            "$seriesName, Book $seriesSequence"
-                        } else {
-                            seriesName
-                        }
+                    SeriesTag.album(metadata["series_name"], metadata["series_sequence"])?.let { albumTag ->
                         add("-metadata")
                         add("album=${escapeMetadata(albumTag)}")
                     }

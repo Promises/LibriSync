@@ -55,6 +55,18 @@ impl ProviderId {
         }
     }
 
+    /// The store's name as people know it ("Libro.fm"), for tags and sidecars.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ProviderId::Audible => "Audible",
+            ProviderId::Librivox => "LibriVox",
+            ProviderId::Librofm => "Libro.fm",
+            ProviderId::Chirp => "Chirp",
+            ProviderId::Audiobooksdotcom => "Audiobooks.com",
+            ProviderId::Librisync => "LibriSync Server",
+        }
+    }
+
     /// Parse a provider id from its string form. Unknown ids are an error
     /// (callers default to `audible` at the DB layer, not here).
     pub fn from_str(s: &str) -> Result<Self> {

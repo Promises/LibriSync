@@ -553,6 +553,7 @@ impl Provider for ChirpProvider {
                 &queries::StoreBook {
                     source: ProviderId::Chirp.as_str(),
                     product_id: &product_id,
+                    isbn: None,
                     title: &title,
                     subtitle: book.sub_title.as_deref(),
                     authors: &authors,

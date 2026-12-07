@@ -1053,6 +1053,57 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeReadFi
         .into_raw()
 }
 
+/// Write identity tags (`tags::write_m4b`) into an M4B/M4A the app just produced, before
+/// it is copied to the user's folder. Params: `{ "path", "source", "id", "asin"?, "isbn"? }`.
+/// Rewrites only the `moov` box (compactly: the file is still in the app's cache), and
+/// drops a `©grp` holding the product id, which older builds wrote there.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeWriteFileIdentity(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            path: String,
+            source: String,
+            id: String,
+            #[serde(default)]
+            asin: Option<String>,
+            #[serde(default)]
+            isbn: Option<String>,
+            /// "rewrite": a checked copy renamed over the file, keeping its layout (a
+            /// store's faststart M4B); otherwise compact, for the app's own conversion.
+            #[serde(default)]
+            mode: Option<String>,
+        }
+
+        match (move || -> crate::Result<String> {
+            let p: Params = serde_json::from_str(&params_str_result?)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+            let tags = crate::tags::IdentityTags { source: p.source, id: p.id, asin: p.asin, isbn: p.isbn };
+            let path = std::path::Path::new(&p.path);
+            let fail = |e: std::io::Error| crate::LibationError::InvalidInput(format!("tags: {e}"));
+            if p.mode.as_deref() == Some("rewrite") {
+                crate::tags::rewrite_m4b(path, &tags, true).map_err(fail)?;
+                return Ok(success_response(serde_json::json!({ "in_place": false })));
+            }
+            let written = crate::tags::write_m4b(path, &tags, crate::tags::Placement::Compact, true).map_err(fail)?;
+            Ok(success_response(serde_json::json!({ "in_place": written == crate::tags::Written::InPlace })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Sync one page of a provider's owned library into the DB.
 /// Params: `{ "provider": .., "db_path": .., "account_json": .., "page": 1 }`
 /// Returns `SyncStats` (carries `has_more`). Generalizes nativeSyncLibraryPage.
@@ -1281,6 +1332,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                     serde_json::json!({
                         "id": book.book_id,
                         "audible_product_id": book.audible_product_id,
+                        "source": book.source,
+                        "isbn": book.isbn,
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,
@@ -1390,6 +1443,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                     let book_json = serde_json::json!({
                         "id": book.book_id,
                         "audible_product_id": book.audible_product_id,
+                        "source": book.source,
+                        "isbn": book.isbn,
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,
@@ -1662,6 +1717,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                     serde_json::json!({
                         "id": book.book_id,
                         "audible_product_id": book.audible_product_id,
+                        "source": book.source,
+                        "isbn": book.isbn,
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import expo.modules.rustbridge.BookIdentity
 import expo.modules.rustbridge.ExpoRustBridgeModule
 import expo.modules.rustbridge.copyStreamWithProgress
 import expo.modules.rustbridge.SeriesTag
@@ -519,11 +520,10 @@ class DownloadWorker(
                         add("language=${escapeMetadata(it.toString())}")
                     }
 
-                    // Audible ASIN (grouping tag - perfect for tracking IDs)
-                    metadata["audible_asin"]?.let {
-                        add("-metadata")
-                        add("grouping=${escapeMetadata(it.toString())}")
-                    }
+                    // Identity tags (BookIdentity): TXXX frames in MP3 output. M4B output
+                    // gets them after conversion; `grouping`, where they used to go, is
+                    // read by Audiobookshelf as the series.
+                    addAll(BookIdentity.ffmpegArgs(metadata))
 
                     // Genre (always Audiobook)
                     add("-metadata")
@@ -609,6 +609,9 @@ class DownloadWorker(
             }
 
             Log.d(TAG, "Conversion complete for $asin (with metadata + cover art)")
+            if (decryptedCachePath.endsWith(".m4b", ignoreCase = true) || decryptedCachePath.endsWith(".m4a", ignoreCase = true)) {
+                BookIdentity.writeInto(decryptedCachePath, metadata)
+            }
 
             // CRITICAL: Validate audio file for corruption
             Log.d(TAG, "Validating audio file integrity for $asin...")
@@ -1198,6 +1201,8 @@ class DownloadWorker(
                         "publisher" to book["publisher"],
                         "series_name" to book["series_name"],
                         "series_sequence" to book["series_sequence"],
+                        "source" to book["source"],
+                        "isbn" to book["isbn"],
                         "date_published" to book["release_date"],
                         "language" to book["language"],
                         "picture_large" to book["cover_url"],

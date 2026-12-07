@@ -379,6 +379,9 @@ impl Provider for AudiobooksdotcomProvider {
             }
 
             let product_id = format!("{PRODUCT_PREFIX}{book_id}");
+            // `synccastMediaName` is the audio edition's ISBN-13 (checked: 9781470380281
+            // for book 207032); taken only when it validates as one.
+            let isbn = Self::as_text(book.get("synccastMediaName")).and_then(|v| crate::tags::isbn13(&v));
             let title = Self::as_text(book.get("title")).unwrap_or_else(|| product_id.clone());
             let language = Self::as_text(book.get("language"))
                 .unwrap_or_else(|| "english".into())
@@ -397,6 +400,7 @@ impl Provider for AudiobooksdotcomProvider {
                 &queries::StoreBook {
                     source: ProviderId::Audiobooksdotcom.as_str(),
                     product_id: &product_id,
+                    isbn: isbn.as_deref(),
                     title: &title,
                     subtitle: None,
                     authors: &Self::names(book.get("authorArray")),

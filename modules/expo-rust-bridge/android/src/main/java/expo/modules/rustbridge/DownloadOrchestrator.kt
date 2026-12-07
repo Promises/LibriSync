@@ -1004,6 +1004,13 @@ class DownloadOrchestrator(
             updateTaskStatusInDb(taskId, "copying")
             progressCallback?.invoke(asin, "copying", 0.0, 0, 0, 0L)
 
+            // A store's file delivered as it is still gets the identity tags (BookIdentity),
+            // its own tags kept. M4B/M4A only: an MP3's tags sit before its audio, so it
+            // would have to be copied whole; it keeps the store's tags.
+            if (downloadPath.endsWith(".m4b", ignoreCase = true) || downloadPath.endsWith(".m4a", ignoreCase = true)) {
+                BookIdentity.writeInto(downloadPath, fetchBookMetadata(asin), rewrite = true)
+            }
+
             val finalPath = copyPlainAudioToFinalDestination(asin, title, downloadPath, outputDirectory)
 
             // Remove the cache file once copied (matches the old LibriVox copy path).
@@ -1239,11 +1246,10 @@ class DownloadOrchestrator(
                         add("language=${escapeMetadata(it.toString())}")
                     }
 
-                    // Audible ASIN (grouping tag - perfect for tracking IDs)
-                    metadata["audible_asin"]?.let {
-                        add("-metadata")
-                        add("grouping=${escapeMetadata(it.toString())}")
-                    }
+                    // Identity tags (BookIdentity): TXXX frames in MP3 output. M4B output
+                    // gets them after conversion; `grouping`, where they used to go, is
+                    // read by Audiobookshelf as the series.
+                    addAll(BookIdentity.ffmpegArgs(metadata))
 
                     // Genre (always Audiobook)
                     add("-metadata")
@@ -1329,6 +1335,9 @@ class DownloadOrchestrator(
             }
 
             Log.d(TAG, "Conversion complete for $asin (with metadata + cover art)")
+            if (decryptedCachePath.endsWith(".m4b", ignoreCase = true) || decryptedCachePath.endsWith(".m4a", ignoreCase = true)) {
+                BookIdentity.writeInto(decryptedCachePath, metadata)
+            }
 
             // The parts are the joined book now; free their space before validating and
             // copying, rather than holding two copies of the book until the very end.
@@ -1619,6 +1628,7 @@ class DownloadOrchestrator(
         artist: String?,
         number: Int,
         total: Int,
+        identity: List<String>,
     ) {
         output.delete()
         val startSec = chapter.startMs / 1000.0
@@ -1669,6 +1679,7 @@ class DownloadOrchestrator(
             add("track=$number/$total")
             add("-metadata")
             add("genre=Audiobook")
+            addAll(identity)
             add(output.absolutePath)
         }.toTypedArray()
 
@@ -1737,6 +1748,7 @@ class DownloadOrchestrator(
 
         val target = resolveBookTarget(asin, outputDirectory)
         val metadata = fetchBookMetadata(asin)
+        val identityArgs = BookIdentity.ffmpegArgs(metadata)
         val album = metadata?.get("title")?.toString() ?: title
         val artist = metadata?.get("authors")?.toString()
         val workDir = File(context.cacheDir, "audiobooks").apply { mkdirs() }
@@ -1755,7 +1767,7 @@ class DownloadOrchestrator(
 
                 encodeChapter(
                     asin, source, cacheFile, chapter, coverArtPath, probe.bitrateK,
-                    chapterTitle, album, artist, number, chapters.size
+                    chapterTitle, album, artist, number, chapters.size, identityArgs
                 )
 
                 val fileName = String.format(
@@ -2263,6 +2275,8 @@ class DownloadOrchestrator(
                         "publisher" to book["publisher"],
                         "series_name" to book["series_name"],
                         "series_sequence" to book["series_sequence"],
+                        "source" to book["source"],
+                        "isbn" to book["isbn"],
                         "date_published" to book["release_date"],
                         "language" to book["language"],
                         "picture_large" to book["cover_url"],

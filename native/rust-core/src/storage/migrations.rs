@@ -56,6 +56,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     run_migration(pool, 6, "book_accounts", create_book_accounts_table(pool)).await?;
     run_migration(pool, 7, "add_provider_column", add_provider_column(pool)).await?;
     run_migration(pool, 8, "client_profiles", create_client_profiles_table(pool)).await?;
+    run_migration(pool, 9, "add_isbn_column", add_isbn_column(pool)).await?;
 
     Ok(())
 }
@@ -628,6 +629,21 @@ CREATE INDEX IF NOT EXISTS idx_book_accounts_absent ON BookAccounts(account, abs
     )
     .await?;
 
+    Ok(())
+}
+
+/// The store's real ISBN-13 per book, written into downloaded files as an identity tag
+/// and used to recognise them. Libro.fm keys books by ISBN, so theirs is filled in here;
+/// other stores fill it on their next sync.
+async fn add_isbn_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('Books')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.contains(&"isbn".to_string()) {
+        pool.execute("ALTER TABLE Books ADD COLUMN isbn TEXT").await?;
+    }
+    pool.execute("UPDATE Books SET isbn = audible_product_id WHERE source = 'librofm' AND isbn IS NULL")
+        .await?;
     Ok(())
 }
 

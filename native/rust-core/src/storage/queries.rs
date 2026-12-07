@@ -178,6 +178,9 @@ pub struct BookWithRelations {
     // Source (audible, librivox)
     #[sqlx(default)]
     pub source: Option<String>,
+    /// The store's real ISBN-13, when known (`Books.isbn`).
+    #[sqlx(default)]
+    pub isbn: Option<String>,
 
     // Related data (comma-separated strings)
     pub authors_str: Option<String>,
@@ -311,6 +314,7 @@ pub async fn list_books_with_relations(
             b.created_at,
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
+            b.isbn as isbn,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -405,6 +409,7 @@ pub async fn find_book_with_relations_by_asin(
             b.created_at,
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
+            b.isbn as isbn,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -755,6 +760,7 @@ pub async fn list_books_with_filters(
             b.created_at,
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
+            b.isbn as isbn,
             book_authors.authors as authors_str,
             book_narrators.narrators as narrators_str,
             book_publishers.publisher,
@@ -1672,6 +1678,8 @@ pub struct StoreBook<'a> {
     /// The `Books.source` value — a [`crate::providers::ProviderId`] string.
     pub source: &'a str,
     pub product_id: &'a str,
+    /// The store's real ISBN-13, when it gives one (Libro.fm's product id is one).
+    pub isbn: Option<&'a str>,
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
     pub authors: &'a [String],
@@ -1709,6 +1717,14 @@ pub struct StoreSeries<'a> {
 pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Result<(i64, bool)> {
     if let Some(existing) = find_book_by_asin(pool, book.product_id).await? {
         link_book_account(pool, existing.book_id, book.account).await?;
+        // Books synced before the column existed get their ISBN on the next sync.
+        if let Some(isbn) = book.isbn {
+            sqlx::query("UPDATE Books SET isbn = ? WHERE book_id = ? AND isbn IS NULL")
+                .bind(isbn)
+                .bind(existing.book_id)
+                .execute(pool)
+                .await?;
+        }
         return Ok((existing.book_id, false));
     }
 
@@ -1719,8 +1735,8 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
             content_type, locale, picture_large, source,
             is_abridged, is_spatial, date_published, language,
             rating_overall, rating_performance, rating_story,
-            is_finished, is_downloadable, is_ayce
-        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, 0.0, 0.0, 0.0, 0, ?, 0)
+            is_finished, is_downloadable, is_ayce, isbn
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, 0.0, 0.0, 0.0, 0, ?, 0, ?)
         "#,
     )
     .bind(book.product_id)
@@ -1735,6 +1751,7 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
     .bind(book.date_published)
     .bind(book.language)
     .bind(book.is_downloadable)
+    .bind(book.isbn)
     .execute(pool)
     .await?;
 

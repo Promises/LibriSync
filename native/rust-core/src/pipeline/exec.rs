@@ -898,6 +898,9 @@ impl Executor<'_> {
         }
         self.check_cancel()?;
 
+        self.write_identity_tags().await;
+        self.check_cancel()?;
+
         std::mem::take(&mut self.sidecars).commit().await?;
         let audio_files = std::mem::take(&mut self.audio).commit().await?;
         remove_stale_outputs(&self.job.dest_dir, &self.file_stem, &audio_files).await?;
@@ -914,6 +917,25 @@ impl Executor<'_> {
             chapter_count: produced.chapter_count,
             format: self.job.format,
         })
+    }
+}
+
+impl Executor<'_> {
+    /// Make every staged audio file carry the current identity tags before it moves into
+    /// place (`tagging::ensure_tagged`: M4B by a checked copy that keeps the layout, MP3 by
+    /// a checked stream-copy remux). Whenever the book's store is known — including files
+    /// the plan delivers as they are (Libro.fm, ZIP-extracted MP3s): the store's own tags
+    /// are kept, ours are added. Files ffmpeg already tagged here are only read. A failure
+    /// leaves that file as it was, untagged, and is logged: the server's tag task retries
+    /// it, and a good book isn't failed over its tags.
+    async fn write_identity_tags(&self) {
+        let Some(identity) = self.job.meta.identity() else { return };
+        for (temp, final_path) in self.audio.staged() {
+            match super::tagging::ensure_tagged(self.tools, temp, &self.job.meta, &identity).await {
+                Ok(_) => {}
+                Err(e) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
+            }
+        }
     }
 }
 

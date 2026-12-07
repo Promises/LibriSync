@@ -1,346 +1,257 @@
 //! Audiobooks.com provider — a DRM-free MP3 audiobook store.
 //!
-//! Auth uses `/login` (`ci_session` + `formy_form_snack` cookies and `formy_form_token`
-//! CSRF field) followed by `POST /login/authenticate`. Authenticated sessions are cached
-//! in memory per account and only re-authenticated on `401`/`403`, a `/login` redirect, or
-//! an expired `streamURL` response so repeated syncs and downloads do not trip
-//! Audiobooks.com's per-IP login rate limit (`(ip)`).
+//! First contributed by William Tanksley (PR #49) as a scraper of the website. Rebuilt
+//! on the REST API the store's own Android app uses (`api.audiobooks.com/api/v2/`), so
+//! it stores a token instead of the password and reads JSON instead of HTML.
 //!
-//! Owned books are scraped from `/browse/library`, metadata comes from each book page's
-//! Schema.org JSON-LD, and `POST /book/streamURL/{id}` (with `formy_form_token`) returns
-//! the tokenized MP3 URL.
-
-use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+//! The protocol facts come from reading the app (com.audiobooks.androidapp 14.0.0) and
+//! were each re-verified against the live API on 2026-12-07; no code is taken from it.
+//!
+//! * Every call is a form-encoded `POST` carrying `apiKey` (the app's fixed key, from
+//!   [`client_profiles`]) and, once signed in, `token`. There are no headers to sign and
+//!   no cookies.
+//! * Responses are `{status, data, messages, tokenExpired}`, and **every failure is HTTP
+//!   200**: `status: "failure"` with the reason in `data.message`. An expired session is
+//!   `tokenExpired: true`; an unknown token is a message about a "(ihu)Token"; a missing
+//!   or wrong `apiKey` is `(E:AD)`.
+//! * Sign-in (`authenticate/login`) returns a token and the `customerId`. There is no
+//!   expiry, no refresh grant, and signing in again doesn't invalidate older tokens.
+//! * The library (`booklist/library`) pages by `offset`/`numberOfBooks` and gives a real
+//!   `totalBooks`. `books` is an object keyed by id — but an empty page sends `[]`.
+//!   Sending `customerId` asks for *someone else's* library ("This customer is private").
+//! * A book is one MP3 (`book/mediaurls/{id}` → `downloadUrl`), a plain GET with no
+//!   headers, ranges supported, signed with an expiry about 24 h out. Chapters come
+//!   separately (`book/tracklist/{id}`), as offsets into that one file in **ms**.
 
 use async_trait::async_trait;
-use regex::Regex;
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
-use tokio::sync::Mutex;
+use serde_json::{json, Value};
 
 use crate::api::library::SyncStats;
+use crate::client_profiles;
 use crate::storage::{queries, Database};
 use crate::{LibationError, Result};
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanOptions, Provider, ProviderId,
+    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
+    ProviderId,
 };
 
-const BASE: &str = "https://www.audiobooks.com";
-const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const API_BASE: &str = "https://api.audiobooks.com/api/v2/";
 
 /// Prefix for Audiobooks.com ids in `Books.audible_product_id`. Their ids are short
-/// integers and that column also holds ASINs, ISBNs, Chirp ids, and LibriVox ids, so an
+/// integers and that column also holds ASINs, ISBNs, Chirp ids and LibriVox ids, so an
 /// unprefixed id could collide with another source's book.
 const PRODUCT_PREFIX: &str = "audiobooksdotcom_";
 
-/// Prefix for `Accounts.account_id`. Libro.fm keys accounts by bare email, so a person
-/// with the same email at both stores would otherwise have one account overwrite the other.
+/// Prefix for `Accounts.account_id`, followed by the store's `customerId`: stable across
+/// email changes, and namespaced so it can't collide with another store's account.
 const ACCOUNT_PREFIX: &str = "audiobooksdotcom:";
 
-#[derive(Clone)]
-struct CachedSession {
-    client: Client,
-    token: String,
-}
-
-static SESSIONS: OnceLock<Mutex<HashMap<String, CachedSession>>> = OnceLock::new();
-
-fn sessions() -> &'static Mutex<HashMap<String, CachedSession>> {
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+/// The page size the app itself requests. Offsets advance by this, so a larger value
+/// the server silently capped would skip books; this one is known to be honoured.
+const PAGE_SIZE: i32 = 20;
 
 pub struct AudiobooksdotcomProvider;
 
-#[derive(Deserialize)]
-struct ApiEnvelope<T> {
-    status: Option<String>,
-    message: Option<String>,
-    data: Option<T>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamUrlData {
-    #[serde(default)]
-    stream_urls: Option<StreamUrls>,
-    #[serde(default)]
-    file_urls: Option<StreamUrls>,
-    #[serde(default)]
-    all_urls: Option<StreamUrls>,
-}
-
-#[derive(Deserialize)]
-struct StreamUrls {
-    mp3: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsonLdBook {
-    name: Option<String>,
-    author: Option<serde_json::Value>,
-    time_required: Option<String>,
-    date_published: Option<String>,
-    in_language: Option<String>,
-    image: Option<String>,
-    work_example: Option<JsonLdWorkExample>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsonLdWorkExample {
-    duration: Option<String>,
-    read_by: Option<serde_json::Value>,
-}
-
 impl AudiobooksdotcomProvider {
     fn client() -> Result<Client> {
-        http::build(http::builder(BROWSER_UA).cookie_store(true))
+        http::client(&client_profiles::current().audiobooksdotcom_user_agent)
     }
 
-    fn extract_token(html: &str) -> Result<String> {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r#"formy_form_token['"]?\s*(?:,\s*)?(?:value\s*:|=)\s*['"]?([0-9a-f]{32})['"]?"#,
-            )
-            .expect("valid regex")
-        });
-        RE.captures(html)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_string())
-            .ok_or_else(|| LibationError::ApiRequestFailed {
-                message: "Audiobooks.com page did not contain formy_form_token".into(),
+    /// POST one API call and return its `data`, or the failure it carries.
+    async fn call(path: &str, fields: &[(&str, &str)], token: Option<&str>) -> Result<Value> {
+        let api_key = client_profiles::current().audiobooksdotcom_api_key;
+        let mut form: Vec<(&str, &str)> = fields.to_vec();
+        form.push(("apiKey", &api_key));
+        if let Some(token) = token {
+            form.push(("token", token));
+        }
+
+        let resp = Self::client()?
+            .post(format!("{API_BASE}{path}"))
+            .form(&form)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let message = if status == StatusCode::TOO_MANY_REQUESTS {
+                format!("Audiobooks.com is rate-limiting requests ({status}); try again later")
+            } else {
+                format!("Audiobooks.com {path} failed ({status})")
+            };
+            return Err(LibationError::ApiRequestFailed {
+                message,
+                status_code: Some(status.as_u16()),
+                endpoint: Some(path.to_string()),
+            });
+        }
+        let body: Value = resp.json().await?;
+        Self::data_of(path, body)
+    }
+
+    /// Split a response envelope into its `data`, or a classified error.
+    fn data_of(path: &str, body: Value) -> Result<Value> {
+        if body.get("tokenExpired").and_then(Value::as_bool) == Some(true) {
+            return Err(Self::session_expired());
+        }
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        if body.get("status").and_then(Value::as_str) == Some("success") {
+            return Ok(data);
+        }
+
+        let message = data
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                let joined = body
+                    .get("messages")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                (!joined.is_empty()).then_some(joined)
+            })
+            .unwrap_or_else(|| "request failed".to_string());
+
+        // "A valid (ihu)Token attached to a customerId must be provided"
+        if message.contains("Token") {
+            return Err(Self::session_expired());
+        }
+        if message.contains("(E:AD)") {
+            return Err(LibationError::ApiRequestFailed {
+                message: "Audiobooks.com rejected LibriSync's app key. The store may have \
+                          changed its app; a LibriSync update is likely needed."
+                    .into(),
                 status_code: None,
-                endpoint: Some("/login".into()),
+                endpoint: Some(path.to_string()),
+            });
+        }
+        Err(LibationError::ApiRequestFailed {
+            message: format!("Audiobooks.com: {message}"),
+            status_code: None,
+            endpoint: Some(path.to_string()),
+        })
+    }
+
+    fn session_expired() -> LibationError {
+        LibationError::AuthenticationFailed {
+            message: "Audiobooks.com session expired. Sign in to Audiobooks.com again from \
+                      the Accounts tab."
+                .into(),
+            account_id: None,
+        }
+    }
+
+    /// A field from the credential blob, whether `creds` is the raw blob or a full
+    /// account (`{identity: {..}}`) — the bridge passes either.
+    fn cred<'a>(creds: &'a CredentialBlob, key: &str) -> Option<&'a str> {
+        creds
+            .get(key)
+            .or_else(|| creds.get("identity").and_then(|i| i.get(key)))
+            .and_then(Value::as_str)
+    }
+
+    fn token_of(creds: &CredentialBlob) -> Result<String> {
+        Self::cred(creds, "access_token")
+            .map(String::from)
+            .ok_or_else(|| LibationError::AuthenticationFailed {
+                message: "Missing Audiobooks.com access token. Sign in again.".into(),
+                account_id: None,
             })
     }
 
-    fn credentials_of(creds: &CredentialBlob) -> Result<(String, String, String)> {
-        let inner = creds.get("identity").unwrap_or(creds);
-        let email = inner
-            .get("email")
-            .or_else(|| inner.get("username"))
-            .or_else(|| creds.get("account_name"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| LibationError::AuthenticationFailed {
-                message: "Missing Audiobooks.com email".into(),
-                account_id: None,
-            })?
-            .to_string();
-        let password = inner
-            .get("password")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| LibationError::AuthenticationFailed {
-                message: "Missing Audiobooks.com password".into(),
-                account_id: Some(email.clone()),
-            })?
-            .to_string();
-        let account_id = inner
-            .get("account_id")
-            .or_else(|| creds.get("account_id"))
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| format!("{ACCOUNT_PREFIX}{email}"));
-        Ok((email, password, account_id))
+    fn account_of(creds: &CredentialBlob) -> Result<String> {
+        Self::cred(creds, "account_id").map(String::from).ok_or_else(|| {
+            LibationError::InvalidInput("Audiobooks.com account has no account_id".into())
+        })
     }
 
-    async fn authenticate(email: &str, password: &str) -> Result<(Client, String)> {
-        let client = Self::client()?;
-        let login_html = client.get(format!("{BASE}/login")).send().await?.text().await?;
-        let token = Self::extract_token(&login_html)?;
-
-        let resp = client
-            .post(format!("{BASE}/login/authenticate"))
-            .header("Origin", BASE)
-            .header("Referer", format!("{BASE}/login"))
-            .header("X-Requested-With", "XMLHttpRequest")
-            .form(&[
-                ("target", "/memberhome"),
-                ("ajax", "true"),
-                ("loginEmail", email),
-                ("loginPassword", password),
-                ("formy_form_token", token.as_str()),
-            ])
-            .send()
-            .await?;
-
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(LibationError::ApiRequestFailed {
-                message: format!("Audiobooks.com login rate-limited ({})", resp.status()),
-                status_code: Some(resp.status().as_u16()),
-                endpoint: Some("/login/authenticate".into()),
-            });
+    /// The API sends most numbers as strings ("207032", "0") and some as numbers.
+    fn as_text(v: Option<&Value>) -> Option<String> {
+        match v? {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
         }
-        if !resp.status().is_success() {
-            return Err(LibationError::AuthenticationFailed {
-                message: format!("Audiobooks.com login failed ({})", resp.status()),
-                account_id: Some(email.to_string()),
-            });
-        }
-
-        let env: ApiEnvelope<serde_json::Value> = resp.json().await?;
-        if env.status.as_deref() != Some("success") {
-            let msg = env
-                .message
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| "Invalid email or password".into());
-            if msg.contains("(ip)") || msg.to_ascii_lowercase().contains("customer service") {
-                return Err(LibationError::ApiRequestFailed {
-                    message: format!("Audiobooks.com login rate-limited: {msg}"),
-                    status_code: Some(429),
-                    endpoint: Some("/login/authenticate".into()),
-                });
-            }
-            return Err(LibationError::AuthenticationFailed {
-                message: format!("Audiobooks.com login rejected: {msg}"),
-                account_id: Some(email.to_string()),
-            });
-        }
-
-        Ok((client, token))
     }
 
-    async fn session_for(account_id: &str, email: &str, password: &str) -> Result<(Client, String)> {
-        if let Some(cached) = sessions().lock().await.get(account_id).cloned() {
-            return Ok((cached.client, cached.token));
-        }
-        let (client, token) = Self::authenticate(email, password).await?;
-        sessions().lock().await.insert(
-            account_id.to_string(),
-            CachedSession {
-                client: client.clone(),
-                token: token.clone(),
-            },
-        );
-        Ok((client, token))
+    fn as_u64(v: Option<&Value>) -> Option<u64> {
+        Self::as_text(v)?.parse().ok()
     }
 
-    async fn invalidate_session(account_id: &str) {
-        sessions().lock().await.remove(account_id);
+    fn names(v: Option<&Value>) -> Vec<String> {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// Extract `(book_id, detail_url)` pairs from `/browse/library` HTML, preserving order
-    /// and deduplicating by `book_id`.
-    fn parse_library_items(html: &str) -> Vec<(String, String)> {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r#"<a[^>]*\bdata-bookid="(\d+)"[^>]*\bhref="([^"]+)"|<a[^>]*\bhref="([^"]+/audiobook/[^"]+/(\d+))""#,
-            )
-            .expect("valid regex")
-        });
-        let mut seen = std::collections::HashSet::new();
-        let mut items = Vec::new();
-        for cap in RE.captures_iter(html) {
-            let (id, href) = if let (Some(id), Some(href)) = (cap.get(1), cap.get(2)) {
-                (id.as_str().to_string(), href.as_str().to_string())
-            } else if let (Some(href), Some(id)) = (cap.get(3), cap.get(4)) {
-                (id.as_str().to_string(), href.as_str().to_string())
-            } else {
-                continue;
-            };
-            if seen.insert(id.clone()) {
-                let full_url = if href.starts_with("http") {
-                    href
-                } else if href.starts_with('/') {
-                    format!("{BASE}{href}")
-                } else {
-                    format!("{BASE}/{href}")
-                };
-                items.push((id, full_url));
-            }
-        }
-        items
-    }
-
-    fn has_next_page(html: &str, current_page: i32) -> bool {
-        let next_page = current_page + 1;
-        let next_href = format!("/browse/library?page={next_page}");
-        if html.contains(&next_href) || html.contains(&format!("page={next_page}")) {
-            return true;
-        }
-        static NEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"<li[^>]*class="[^"]*\bpage-item\b[^"]*\bnext\b[^"]*"[^>]*>"#)
-                .expect("valid regex")
-        });
-        if let Some(m) = NEXT_RE.find(html) {
-            return !m.as_str().contains("disabled");
-        }
-        false
-    }
-
-    fn extract_names(val: Option<&serde_json::Value>) -> Vec<String> {
-        let Some(v) = val else { return Vec::new() };
-        match v {
-            serde_json::Value::Object(map) => map
-                .get("name")
-                .and_then(|n| n.as_str())
-                .map(|s| vec![s.trim().to_string()])
-                .unwrap_or_default(),
-            serde_json::Value::Array(arr) => arr
-                .iter()
-                .filter_map(|item| item.get("name").and_then(|n| n.as_str()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+    /// One library page's books. Non-empty pages are an object keyed by book id, in
+    /// listing order; an empty page is `[]`. Accept either shape for both.
+    fn page_books(data: &Value) -> Vec<Value> {
+        match data.get("books") {
+            Some(Value::Object(map)) => map.values().cloned().collect(),
+            Some(Value::Array(list)) => list.clone(),
             _ => Vec::new(),
         }
     }
 
-    /// Parse Schema.org durations like `"13H0M0S"` or `"PT13H45M10S"` into whole minutes.
-    fn parse_duration_minutes(raw: Option<&str>) -> i32 {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?").expect("valid regex")
-        });
-        let Some(s) = raw else { return 0 };
-        let s = s.trim_start_matches("PT");
-        let Some(cap) = RE.captures(s) else { return 0 };
-        let h: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let m: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let sec: i32 = cap.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        h * 60 + m + (sec / 60)
+    /// The chapter list, ordered by position. Tracks are offsets into the one MP3.
+    fn chapters_from_tracklist(data: &Value) -> Vec<PlanChapter> {
+        let mut tracks: Vec<(u64, u64, String)> = data
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let start = Self::as_u64(t.get("position"))?;
+                        let duration = Self::as_u64(t.get("duration")).unwrap_or(0);
+                        let title = Self::as_text(t.get("name"))
+                            .unwrap_or_else(|| format!("Chapter {}", i + 1));
+                        Some((start, duration, title))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        tracks.sort_by_key(|t| t.0);
+        tracks
+            .into_iter()
+            .map(|(start, duration, title)| PlanChapter {
+                title,
+                start_ms: start,
+                end_ms: start + duration,
+            })
+            .collect()
     }
 
-    fn parse_json_ld(detail_html: &str) -> Option<JsonLdBook> {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?s)<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>"#)
-                .expect("valid regex")
-        });
-        for cap in RE.captures_iter(detail_html) {
-            let raw = cap.get(1)?.as_str().trim();
-            if let Ok(book) = serde_json::from_str::<JsonLdBook>(raw) {
-                if book.name.is_some() {
-                    return Some(book);
-                }
-            }
+    fn plan(book_id: &str, url: String, chapters: Vec<PlanChapter>) -> DownloadPlan {
+        let path = url.split(['?', '#']).next().unwrap_or(&url).to_ascii_lowercase();
+        let extension = path.rsplit_once('.').map(|(_, e)| e).filter(|e| e.len() <= 4);
+        // With chapters, the one file is a one-part "join": both engines then write the
+        // chapter markers and tags, and honour the MP3-per-chapter setting. A plain
+        // single file would be copied as-is, chapters and format ignored.
+        let join_parts = !chapters.is_empty();
+        DownloadPlan {
+            parts: vec![DownloadPart::Plain {
+                url,
+                headers: Default::default(),
+                filename: format!("{book_id}.{}", extension.unwrap_or("mp3")),
+            }],
+            embed_metadata: true,
+            chapters,
+            join_parts,
+            licence_throttled: false,
         }
-        None
-    }
-
-    fn parse_og_description(detail_html: &str) -> String {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?s)<meta[^>]*property="og:description"[^>]*content="([^"]*)""#)
-                .expect("valid regex")
-        });
-        let Some(raw) = RE.captures(detail_html).and_then(|c| c.get(1)).map(|m| m.as_str()) else {
-            return String::new();
-        };
-        raw.replace("&lt;br /&gt;", "\n")
-            .replace("&lt;br/&gt;", "\n")
-            .replace("&lt;br&gt;", "\n")
-            .replace("&ldquo;", "\"")
-            .replace("&rdquo;", "\"")
-            .replace("&rsquo;", "'")
-            .replace("&lsquo;", "'")
-            .replace("&mdash;", "—")
-            .replace("&ndash;", "–")
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .trim()
-            .to_string()
     }
 }
 
@@ -354,30 +265,69 @@ impl Provider for AudiobooksdotcomProvider {
         let email = input
             .get("username")
             .or_else(|| input.get("email"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| LibationError::InvalidInput("email required".into()))?
-            .trim()
-            .to_string();
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| LibationError::InvalidInput("email required".into()))?;
         let password = input
             .get("password")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| LibationError::InvalidInput("password required".into()))?
-            .to_string();
+            .and_then(Value::as_str)
+            .ok_or_else(|| LibationError::InvalidInput("password required".into()))?;
 
-        let (client, token) = Self::authenticate(&email, &password).await?;
-        let account_id = format!("{ACCOUNT_PREFIX}{email}");
-        sessions().lock().await.insert(
-            account_id.clone(),
-            CachedSession { client, token },
-        );
-        Ok(serde_json::json!({
-            "account_id": account_id,
-            "email": email,
-            "password": password,
+        // The app sends "A-" + ANDROID_ID. Nothing ties requests to it afterwards, so a
+        // fresh random id per sign-in is enough; it's kept only for the record.
+        let device_id = format!("A-{}", hex::encode(rand::random::<[u8; 8]>()));
+        let app_version = client_profiles::current().audiobooksdotcom_app_version;
+        let data = Self::call(
+            "authenticate/login",
+            &[
+                ("emailAddress", email),
+                ("password", password),
+                ("alreadyHashed", "0"),
+                ("deviceId", &device_id),
+                ("deviceType", "LibriSync"),
+                ("appVersion", &app_version),
+                ("OSVersion", "LibriSync"),
+            ],
+            None,
+        )
+        .await
+        .map_err(|e| match e {
+            // A wrong password is an ordinary failure envelope; it is an auth failure.
+            LibationError::ApiRequestFailed { message, status_code: None, .. } => {
+                LibationError::AuthenticationFailed {
+                    message: message.replace("Audiobooks.com: ", "Audiobooks.com sign-in failed: "),
+                    account_id: Some(email.to_string()),
+                }
+            }
+            other => other,
+        })?;
+
+        let token = data
+            .pointer("/tokenInformation/token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty());
+        let customer_id = Self::as_text(data.get("customerId"));
+        let (Some(token), Some(customer_id)) = (token, customer_id) else {
+            return Err(LibationError::AuthenticationFailed {
+                message: "Audiobooks.com returned no session token".into(),
+                account_id: Some(email.to_string()),
+            });
+        };
+
+        // The password is deliberately not kept: the token is all later calls need.
+        Ok(json!({
+            "access_token": token,
+            "account_id": format!("{ACCOUNT_PREFIX}{customer_id}"),
+            "customer_id": customer_id,
+            "username": email,
+            "device_id": device_id,
         }))
     }
 
     async fn refresh(&self, _creds: &CredentialBlob) -> Result<Option<CredentialBlob>> {
+        // No refresh grant and no expiry on the token. Expiry surfaces as
+        // AuthenticationFailed asking the user to sign in again.
         Ok(None)
     }
 
@@ -387,96 +337,61 @@ impl Provider for AudiobooksdotcomProvider {
         creds: &CredentialBlob,
         page: i32,
     ) -> Result<SyncStats> {
-        let (email, password, account_id) = Self::credentials_of(creds)?;
-        let url = if page <= 1 {
-            format!("{BASE}/browse/library")
-        } else {
-            format!("{BASE}/browse/library?page={page}")
+        let token = Self::token_of(creds)?;
+        let account = Self::account_of(creds)?;
+
+        let offset = (page.max(1) - 1) * PAGE_SIZE;
+        let data = Self::call(
+            "booklist/library",
+            &[("offset", &offset.to_string()), ("numberOfBooks", &PAGE_SIZE.to_string())],
+            Some(&token),
+        )
+        .await?;
+        let books = Self::page_books(&data);
+        let total = Self::as_u64(data.get("totalBooks"));
+
+        let seen = offset as u64 + books.len() as u64;
+        let mut stats = SyncStats {
+            total_items: books.len() as i32,
+            total_library_count: total.map_or(0, |t| t as i32),
+            books_added: 0,
+            books_updated: 0,
+            books_absent: 0,
+            errors: Vec::new(),
+            items_failed: 0,
+            // An empty page always ends it. The total ends it too, but only as a second
+            // opinion: a library that grew mid-sync still gets its last page.
+            has_more: !books.is_empty() && total.is_none_or(|t| seen < t),
         };
 
-        let mut retried = false;
-        let (client, lib_html) = loop {
-            let (client, _) = Self::session_for(&account_id, &email, &password).await?;
-            let resp = client.get(&url).send().await?;
-            let final_path = resp.url().path().to_string();
-            let status = resp.status();
-            if !retried && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || final_path == "/login") {
-                retried = true;
-                Self::invalidate_session(&account_id).await;
+        // One item at a time, so one odd item costs that item and not the page.
+        for book in &books {
+            let Some(book_id) = Self::as_text(book.get("bookId")) else {
+                stats.items_failed += 1;
+                stats.errors.push("Audiobooks.com library entry without a bookId".into());
+                continue;
+            };
+            // The library can list titles the customer doesn't own (club or subscription
+            // listening); only purchased books are theirs to download.
+            if Self::as_u64(book.get("isPurchased")) == Some(0) {
+                log::info!("Audiobooks.com: skipping {book_id}, listed but not purchased");
                 continue;
             }
-            if !status.is_success() {
-                return Err(LibationError::ApiRequestFailed {
-                    message: format!("Audiobooks.com library failed ({status})"),
-                    status_code: Some(status.as_u16()),
-                    endpoint: Some("/browse/library".into()),
-                });
-            }
-            break (client, resp.text().await?);
-        };
-        let items = Self::parse_library_items(&lib_html);
-        let has_more = Self::has_next_page(&lib_html, page);
-
-        let mut added = 0i32;
-        let mut updated = 0i32;
-        let mut items_failed = 0i32;
-        let mut errors = Vec::new();
-        for (book_id, detail_url) in &items {
-            let detail_html = match client.get(detail_url).send().await {
-                Ok(r) if r.status().is_success() && r.url().path() != "/login" => {
-                    match r.text().await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            items_failed += 1;
-                            errors.push(format!("Audiobooks.com book {book_id} body read failed: {e}"));
-                            continue;
-                        }
-                    }
-                }
-                Ok(r) => {
-                    items_failed += 1;
-                    errors.push(format!(
-                        "Audiobooks.com book {book_id} detail failed ({}, {})",
-                        r.status(),
-                        r.url().path()
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    items_failed += 1;
-                    errors.push(format!("Audiobooks.com book {book_id} detail failed: {e}"));
-                    continue;
-                }
-            };
-            let ld = Self::parse_json_ld(&detail_html);
-            let title = ld
-                .as_ref()
-                .and_then(|b| b.name.clone())
-                .unwrap_or_else(|| format!("Audiobooks.com {book_id}"));
-            let authors = Self::extract_names(ld.as_ref().and_then(|b| b.author.as_ref()));
-            let narrators = Self::extract_names(
-                ld.as_ref()
-                    .and_then(|b| b.work_example.as_ref())
-                    .and_then(|w| w.read_by.as_ref()),
-            );
-            let length_in_minutes = Self::parse_duration_minutes(
-                ld.as_ref()
-                    .and_then(|b| b.time_required.as_deref())
-                    .or_else(|| {
-                        ld.as_ref()
-                            .and_then(|b| b.work_example.as_ref())
-                            .and_then(|w| w.duration.as_deref())
-                    }),
-            );
-            let cover_url = ld.as_ref().and_then(|b| b.image.clone());
-            let date_published = ld.as_ref().and_then(|b| b.date_published.clone());
-            let language = ld
-                .as_ref()
-                .and_then(|b| b.in_language.clone())
-                .unwrap_or_else(|| "english".into());
-            let description = Self::parse_og_description(&detail_html);
 
             let product_id = format!("{PRODUCT_PREFIX}{book_id}");
+            let title = Self::as_text(book.get("title")).unwrap_or_else(|| product_id.clone());
+            let language = Self::as_text(book.get("language"))
+                .unwrap_or_else(|| "english".into())
+                .to_ascii_lowercase();
+            let series_info = book.get("seriesInformation");
+            let series_id = Self::as_text(series_info.and_then(|s| s.get("seriesId")));
+            let series_name = Self::as_text(series_info.and_then(|s| s.get("seriesTitle")));
+            let series_order = Self::as_text(series_info.and_then(|s| s.get("seriesPosition")));
+            let series_key = series_id.map(|id| format!("{PRODUCT_PREFIX}series_{id}"));
+            let series = series_key.as_deref().zip(series_name.as_deref()).map(|(key, name)| {
+                queries::StoreSeries { series_key: key, name, order: series_order.as_deref() }
+            });
+
             let (_, inserted) = queries::insert_store_book(
                 db.pool(),
                 &queries::StoreBook {
@@ -484,38 +399,30 @@ impl Provider for AudiobooksdotcomProvider {
                     product_id: &product_id,
                     title: &title,
                     subtitle: None,
-                    authors: &authors,
-                    narrators: &narrators,
+                    authors: &Self::names(book.get("authorArray")),
+                    narrators: &Self::names(book.get("narratorArray")),
                     publisher: None,
-                    description: &description,
-                    length_in_minutes,
-                    cover_url: cover_url.as_deref(),
+                    description: &Self::as_text(book.get("synopsis")).unwrap_or_default(),
+                    length_in_minutes: (Self::as_u64(book.get("duration")).unwrap_or(0) / 60)
+                        as i32,
+                    cover_url: Self::as_text(book.get("coverUrl")).as_deref(),
                     language: &language,
-                    date_published: date_published.as_deref(),
-                    is_abridged: false,
+                    date_published: Self::as_text(book.get("publicationDate")).as_deref(),
+                    is_abridged: Self::as_u64(book.get("abridged")) == Some(1),
                     is_downloadable: true,
-                    series: None,
-                    account: &account_id,
+                    series,
+                    account: &account,
                 },
             )
             .await?;
             if inserted {
-                added += 1;
+                stats.books_added += 1;
             } else {
-                updated += 1;
+                stats.books_updated += 1;
             }
         }
 
-        Ok(SyncStats {
-            total_items: items.len() as i32,
-            total_library_count: 0,
-            books_added: added,
-            books_updated: updated,
-            books_absent: 0,
-            errors,
-            items_failed,
-            has_more,
-        })
+        Ok(stats)
     }
 
     async fn download_plan(
@@ -525,96 +432,43 @@ impl Provider for AudiobooksdotcomProvider {
         item_ref: &str,
         _options: &PlanOptions,
     ) -> Result<DownloadPlan> {
-        let (email, password, account_id) = Self::credentials_of(creds)?;
-        let raw_id = item_ref.strip_prefix(PRODUCT_PREFIX).unwrap_or(item_ref);
-        let endpoint = format!("/book/streamURL/{raw_id}");
+        // The output format (single file vs MP3 per chapter) is applied by the engine,
+        // so there are no per-download options.
+        let token = Self::token_of(creds)?;
+        let book_id = item_ref.strip_prefix(PRODUCT_PREFIX).unwrap_or(item_ref);
 
-        let mut retried = false;
-        let url = loop {
-            let (client, token) = Self::session_for(&account_id, &email, &password).await?;
-            let resp = client
-                .post(format!("{BASE}{endpoint}"))
-                .header("Origin", BASE)
-                .header("Referer", format!("{BASE}/book/stream/{raw_id}"))
-                .header("X-Requested-With", "XMLHttpRequest")
-                .form(&[("formy_form_token", token.as_str())])
-                .send()
-                .await?;
-            let final_path = resp.url().path().to_string();
-            let status = resp.status();
-            if !retried
-                && (status == StatusCode::UNAUTHORIZED
-                    || status == StatusCode::FORBIDDEN
-                    || final_path == "/login")
-            {
-                retried = true;
-                Self::invalidate_session(&account_id).await;
-                continue;
-            }
-            if !status.is_success() || final_path == "/login" {
-                if status == StatusCode::UNAUTHORIZED
-                    || status == StatusCode::FORBIDDEN
-                    || final_path == "/login"
-                {
-                    return Err(LibationError::AuthenticationFailed {
-                        message: format!("Audiobooks.com streamURL rejected session ({status})"),
-                        account_id: Some(account_id),
-                    });
+        let path = format!("book/mediaurls/{book_id}");
+        let urls = Self::call(&path, &[], Some(&token)).await?;
+        let url = Self::as_text(urls.get("downloadUrl"))
+            .or_else(|| Self::as_text(urls.get("mediaUrl")))
+            .ok_or_else(|| {
+                let reason = match Self::as_text(urls.get("issue")).as_deref() {
+                    Some("credits") => "this account doesn't own it".to_string(),
+                    _ => Self::as_text(urls.get("message"))
+                        .unwrap_or_else(|| "no download link was returned".into()),
+                };
+                LibationError::ApiRequestFailed {
+                    message: format!("Audiobooks.com book {book_id} can't be downloaded: {reason}"),
+                    status_code: None,
+                    endpoint: Some(path.clone()),
                 }
-                return Err(LibationError::ApiRequestFailed {
-                    message: format!("Audiobooks.com streamURL failed ({status})"),
-                    status_code: Some(status.as_u16()),
-                    endpoint: Some(endpoint),
-                });
-            }
+            })?
+            // The app upgrades http links before fetching; so do we.
+            .replacen("http://", "https://", 1);
 
-            let env: ApiEnvelope<StreamUrlData> = resp.json().await?;
-            let env_status = env.status.clone();
-            let env_message = env.message.clone();
-            let mp3_url = if env_status.as_deref() == Some("success") {
-                env.data.and_then(|data| {
-                    data.stream_urls
-                        .and_then(|u| u.mp3)
-                        .or_else(|| data.file_urls.and_then(|u| u.mp3))
-                        .or_else(|| data.all_urls.and_then(|u| u.mp3))
-                })
-            } else {
-                None
-            };
-
-            if let Some(url) = mp3_url {
-                break url;
+        // Chapters are a nicety: a book without a tracklist still downloads.
+        let chapters = match Self::call(&format!("book/tracklist/{book_id}"), &[], Some(&token))
+            .await
+        {
+            Ok(data) => Self::chapters_from_tracklist(&data),
+            Err(e @ LibationError::AuthenticationFailed { .. }) => return Err(e),
+            Err(e) => {
+                log::warn!("Audiobooks.com: no chapters for {book_id}: {e}");
+                Vec::new()
             }
-            if !retried {
-                // Audiobooks.com returns HTTP 200 {"status":"failure","message":"Error",...}
-                // when ci_session has expired, so invalidate and re-authenticate once.
-                retried = true;
-                Self::invalidate_session(&account_id).await;
-                continue;
-            }
-            let detail = match (env_status.as_deref(), env_message.as_deref()) {
-                (Some(s), Some(m)) if !m.is_empty() => format!("status={s}, message={m}"),
-                (Some(s), _) => format!("status={s}"),
-                _ => "no mp3 URL".to_string(),
-            };
-            return Err(LibationError::ApiRequestFailed {
-                message: format!("Audiobooks.com streamURL returned no mp3 URL ({detail})"),
-                status_code: None,
-                endpoint: Some(endpoint),
-            });
         };
 
-        Ok(DownloadPlan {
-            parts: vec![DownloadPart::Plain {
-                url,
-                headers: Default::default(),
-                filename: format!("{raw_id}.mp3"),
-            }],
-            embed_metadata: true,
-            chapters: Vec::new(),
-            join_parts: false,
-            licence_throttled: false,
-        })
+        Ok(Self::plan(book_id, url, chapters))
     }
 }
 
@@ -623,79 +477,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_duration_strings() {
-        assert_eq!(AudiobooksdotcomProvider::parse_duration_minutes(Some("13H0M0S")), 780);
-        assert_eq!(AudiobooksdotcomProvider::parse_duration_minutes(Some("PT2H30M45S")), 150);
-        assert_eq!(AudiobooksdotcomProvider::parse_duration_minutes(Some("45M0S")), 45);
-        assert_eq!(AudiobooksdotcomProvider::parse_duration_minutes(None), 0);
+    fn a_failure_envelope_is_classified() {
+        let expired = json!({"status":"failure","data":{},"messages":[],"tokenExpired":true});
+        assert!(matches!(
+            AudiobooksdotcomProvider::data_of("x", expired),
+            Err(LibationError::AuthenticationFailed { .. })
+        ));
+
+        let bad_token = json!({"status":"failure","data":{"message":
+            "A valid (ihu)Token attached to a customerId must be provided"},
+            "messages":[],"tokenExpired":false});
+        assert!(matches!(
+            AudiobooksdotcomProvider::data_of("x", bad_token),
+            Err(LibationError::AuthenticationFailed { .. })
+        ));
+
+        let no_key = json!({"status":"failure","data":{"message":
+            "This API call requires developer authentication. Please supply a valid apiKey. (E:AD)"},
+            "messages":[],"tokenExpired":false});
+        let err = AudiobooksdotcomProvider::data_of("x", no_key).unwrap_err();
+        assert!(err.to_string().contains("app key"), "{err}");
+
+        let ok = json!({"status":"success","data":{"a":1},"messages":[],"tokenExpired":false});
+        assert_eq!(AudiobooksdotcomProvider::data_of("x", ok).unwrap(), json!({"a":1}));
     }
 
     #[test]
-    fn extracts_formy_token() {
-        let html = r#"<script>var x = { name: 'formy_form_token', value: 'a750e748935267948e20a1e064ca8dc8' };</script>"#;
-        assert_eq!(
-            AudiobooksdotcomProvider::extract_token(html).unwrap(),
-            "a750e748935267948e20a1e064ca8dc8"
-        );
+    fn library_pages_come_as_an_object_or_an_empty_list() {
+        let page = json!({"totalBooks": 2, "books": {
+            "207032": {"bookId": "207032"}, "1": {"bookId": "1"}}});
+        assert_eq!(AudiobooksdotcomProvider::page_books(&page).len(), 2);
+        let empty = json!({"totalBooks": 1, "books": []});
+        assert!(AudiobooksdotcomProvider::page_books(&empty).is_empty());
     }
 
     #[test]
-    fn parses_library_items_deduped() {
-        let html = r#"
-            <a data-bookid="139393" href="https://www.audiobooks.com/audiobook/ask-and-the-answer/139393" class="no-decoration">
-            <a href="https://www.audiobooks.com/audiobook/ask-and-the-answer/139393">dup</a>
-            <a data-bookid="302441" href="/audiobook/other-book/302441">other</a>
-        "#;
-        let items = AudiobooksdotcomProvider::parse_library_items(html);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].0, "139393");
-        assert_eq!(items[1].0, "302441");
-        assert_eq!(items[1].1, "https://www.audiobooks.com/audiobook/other-book/302441");
+    fn tracklist_positions_are_milliseconds_into_the_one_file() {
+        // Shape and values as returned for book 207032 (16 h 12 m 24 s).
+        let data = json!([
+            {"name":"Prologue","trackNumber":"2","position":"15699","duration":"163447"},
+            {"name":"Introduction","trackNumber":"1","position":"0","duration":"15699"},
+            {"name":"","trackNumber":"3","position":"179146","duration":"171520"}
+        ]);
+        let chapters = AudiobooksdotcomProvider::chapters_from_tracklist(&data);
+        let titles: Vec<_> = chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Introduction", "Prologue", "Chapter 3"]);
+        assert_eq!((chapters[1].start_ms, chapters[1].end_ms), (15_699, 179_146));
     }
 
     #[test]
-    fn parses_json_ld_metadata() {
-        let html = r#"
-            <script type="application/ld+json">
-            {
-                "@type": "Audiobook",
-                "name": "The Ask and the Answer",
-                "author": {"@type": "Person", "name": "Patrick Ness"},
-                "timeRequired": "13H0M0S",
-                "datePublished": "2010-09-28",
-                "inLanguage": "en",
-                "image": "https://covers.audiobooks.com/images/covers/large/9781441888983.jpg",
-                "workExample": {
-                    "duration": "13H0M0S",
-                    "readBy": [{"@type": "Person", "name": "Angela Dawe"}, {"@type": "Person", "name": "Nick Podehl"}]
-                }
+    fn a_chaptered_book_is_a_one_part_join() {
+        let url = "https://stream.audiobooks.com/STREAM/9781470380281.mp3?token=1_abc".to_string();
+        let chapter = PlanChapter { title: "One".into(), start_ms: 0, end_ms: 1 };
+        let plan = AudiobooksdotcomProvider::plan("207032", url.clone(), vec![chapter]);
+        assert!(plan.join_parts);
+        assert_eq!(plan.parts.len(), 1);
+        match &plan.parts[0] {
+            DownloadPart::Plain { url: u, headers, filename } => {
+                assert_eq!(u, &url);
+                assert!(headers.is_empty());
+                assert_eq!(filename, "207032.mp3");
             }
-            </script>
-        "#;
-        let ld = AudiobooksdotcomProvider::parse_json_ld(html).unwrap();
-        assert_eq!(ld.name.as_deref(), Some("The Ask and the Answer"));
-        assert_eq!(AudiobooksdotcomProvider::extract_names(ld.author.as_ref()), vec!["Patrick Ness"]);
-        assert_eq!(
-            AudiobooksdotcomProvider::extract_names(ld.work_example.unwrap().read_by.as_ref()),
-            vec!["Angela Dawe", "Nick Podehl"]
-        );
+            other => panic!("expected a plain part, got {other:?}"),
+        }
+
+        let plain = AudiobooksdotcomProvider::plan("207032", url, Vec::new());
+        assert!(!plain.join_parts, "nothing to join chapters from");
     }
 
     #[test]
-    fn reads_wrapped_server_account_credentials() {
-        let wrapped = serde_json::json!({
-            "account_id": "audiobooksdotcom:user@example.com",
-            "account_name": "user@example.com",
-            "provider": "audiobooksdotcom",
-            "identity": {
-                "account_id": "audiobooksdotcom:user@example.com",
-                "email": "user@example.com",
-                "password": "secret"
-            }
-        });
-        let (email, password, account_id) = AudiobooksdotcomProvider::credentials_of(&wrapped).unwrap();
-        assert_eq!(email, "user@example.com");
-        assert_eq!(password, "secret");
-        assert_eq!(account_id, "audiobooksdotcom:user@example.com");
+    fn credentials_are_read_from_a_blob_or_a_wrapped_account() {
+        let blob = json!({"access_token": "t", "account_id": "audiobooksdotcom:13218818"});
+        let wrapped = json!({"account_id": "audiobooksdotcom:13218818", "identity": blob});
+        for creds in [&blob, &wrapped] {
+            assert_eq!(AudiobooksdotcomProvider::token_of(creds).unwrap(), "t");
+            assert_eq!(
+                AudiobooksdotcomProvider::account_of(creds).unwrap(),
+                "audiobooksdotcom:13218818"
+            );
+        }
+        assert!(AudiobooksdotcomProvider::token_of(&json!({"password": "x"})).is_err());
     }
 }

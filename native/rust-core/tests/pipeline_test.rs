@@ -485,6 +485,59 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
     assert_eq!(titles, vec!["Part 1", "Part 2"]);
 }
 
+/// Audiobooks.com's shape: the whole book is one MP3, and the store's chapters are
+/// offsets into it. A one-part join is how the plan gets those chapters honoured.
+fn one_file_with_store_chapters(server: &TestServer, scratch: &Path) -> DownloadPlan {
+    let bytes = tone(scratch, "book.mp3", 440, 6, 44_100, "libmp3lame", &[]);
+    DownloadPlan {
+        parts: vec![plain(server.add("book.mp3", bytes), "207032.mp3")],
+        embed_metadata: true,
+        chapters: vec![
+            PlanChapter { title: "Introduction".into(), start_ms: 0, end_ms: 1_000 },
+            PlanChapter { title: "Chapter 1".into(), start_ms: 1_000, end_ms: 3_500 },
+            PlanChapter { title: "Chapter 2".into(), start_ms: 3_500, end_ms: 6_000 },
+        ],
+        join_parts: true,
+        licence_throttled: false,
+    }
+}
+
+#[tokio::test]
+async fn one_mp3_with_store_chapters_becomes_a_chaptered_m4b() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let plan = one_file_with_store_chapters(&server, root.path());
+    let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
+    let dest = job.dest_dir.clone();
+    let out = run(job, &tools).await.expect("pipeline");
+
+    assert_eq!(names_in(&dest), vec!["The Test Book.m4b"]);
+    assert_eq!(out.chapter_count, 3);
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(probe["streams"][0]["codec_name"], "aac");
+    let chapters = probe["chapters"].as_array().unwrap();
+    let titles: Vec<&str> = chapters.iter().map(|c| c["tags"]["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, vec!["Introduction", "Chapter 1", "Chapter 2"], "the store's, not one per part");
+    let start: f64 = chapters[2]["start_time"].as_str().unwrap().parse().unwrap();
+    assert!((3.4..3.6).contains(&start), "third chapter starts at {start}s");
+}
+
+#[tokio::test]
+async fn one_mp3_with_store_chapters_splits_into_mp3_per_chapter() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let plan = one_file_with_store_chapters(&server, root.path());
+    let job = job(plan, meta(None), OutputFormat::Mp3, root.path(), false);
+    let dest = job.dest_dir.clone();
+    let out = run(job, &tools).await.expect("pipeline");
+
+    assert_eq!(names_in(&dest), vec!["01 - Introduction.mp3", "02 - Chapter 1.mp3", "03 - Chapter 2.mp3"]);
+    let secs: f64 = ffprobe(&out.audio_files[1])["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((2.3..2.8).contains(&secs), "chapter 1 lasts {secs}s");
+}
+
 #[tokio::test]
 async fn joined_mp3_tracks_become_an_m4b_timed_by_the_files() {
     let Some(tools) = tools_or_skip().await else { return };

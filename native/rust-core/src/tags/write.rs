@@ -71,8 +71,14 @@ pub enum Written {
 /// series. Other tags are left as they are.
 pub fn write_m4b(path: &Path, tags: &IdentityTags, placement: Placement, drop_grouping: bool) -> io::Result<Written> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    write_m4b_file(&mut file, tags, placement, drop_grouping)
+}
+
+/// [`write_m4b`] on a file already open for reading and writing (on Android, a
+/// descriptor from the storage framework for a file in the user's folder).
+pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement, drop_grouping: bool) -> io::Result<Written> {
     let len = file.seek(SeekFrom::End(0))?;
-    let top = top_level(&mut file, len)?;
+    let top = top_level(file, len)?;
     let moovs: Vec<&Box_> = top.iter().filter(|b| &b.typ == b"moov").collect();
     let moov = *moovs.first().ok_or_else(|| invalid("no moov box"))?;
     if moov.header != 8 {
@@ -108,7 +114,7 @@ pub fn write_m4b(path: &Path, tags: &IdentityTags, placement: Placement, drop_gr
     file.seek(SeekFrom::Start(end))?;
     file.write_all(&new)?;
     file.sync_all()?;
-    verify(&mut file, end, &new)?;
+    verify(file, end, &new)?;
     file.seek(SeekFrom::Start(moov.offset + 4))?;
     file.write_all(b"free")?;
     file.sync_all()?;

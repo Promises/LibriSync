@@ -1100,6 +1100,69 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeWriteF
         .into_raw()
 }
 
+/// Bring one already-downloaded file up to the current identity tags, in place.
+/// Params: `{ "fd": <descriptor open for read+write>, "source", "id", "asin"?, "isbn"? }`.
+/// Returns `{ "result": "updated" | "current" | "unsupported" }`. M4B/M4A only, written
+/// crash-safely (`Placement::CrashSafe`): the file stays valid if the app is killed
+/// mid-write, and a later run finishes the job. The descriptor stays the caller's.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRetagFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            fd: i32,
+            source: String,
+            id: String,
+            #[serde(default)]
+            asin: Option<String>,
+            #[serde(default)]
+            isbn: Option<String>,
+        }
+
+        match (move || -> crate::Result<String> {
+            use std::io::{Read, Seek, SeekFrom};
+            use std::os::fd::BorrowedFd;
+            let p: Params = serde_json::from_str(&params_str_result?)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+            if p.fd < 0 {
+                return Err(crate::LibationError::InvalidInput("fd must be an open descriptor".into()));
+            }
+            let io = |e: std::io::Error| crate::LibationError::InvalidInput(format!("retag: {e}"));
+            // SAFETY: as in nativeReadFileIdentity — the caller keeps `fd` open for the
+            // call; we own and close only our duplicate.
+            let owned = unsafe { BorrowedFd::borrow_raw(p.fd) }.try_clone_to_owned().map_err(io)?;
+            let mut file = std::fs::File::from(owned);
+            let tags = crate::tags::IdentityTags { source: p.source, id: p.id, asin: p.asin, isbn: p.isbn };
+
+            let mut head = [0u8; 8];
+            file.seek(SeekFrom::Start(0)).map_err(io)?;
+            let is_mp4 = file.read(&mut head).map_err(io)? == 8 && &head[4..8] == b"ftyp";
+            let result = if !is_mp4 {
+                "unsupported"
+            } else if crate::tags::is_current(&crate::tags::read_identity(&mut file).map_err(io)?, &tags) {
+                "current"
+            } else {
+                crate::tags::write_m4b_file(&mut file, &tags, crate::tags::Placement::CrashSafe, true).map_err(io)?;
+                "updated"
+            };
+            Ok(success_response(serde_json::json!({ "result": result })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Sync one page of a provider's owned library into the DB.
 /// Params: `{ "provider": .., "db_path": .., "account_json": .., "page": 1 }`
 /// Returns `SyncStats` (carries `has_more`). Generalizes nativeSyncLibraryPage.

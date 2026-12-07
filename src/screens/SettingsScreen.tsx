@@ -26,7 +26,7 @@ import {
   getDownloadReconcileLastRun,
   ExpoRustBridge,
 } from '../../modules/expo-rust-bridge';
-import type { DownloadScanSummary } from '../../modules/expo-rust-bridge';
+import type { DownloadScanSummary, TagUpdateSummary } from '../../modules/expo-rust-bridge';
 import { getDatabaseFiles, getDatabasePath } from '../utils/appPaths';
 import { useProviders } from '../contexts/ProvidersContext';
 import { BOOK_SOURCES } from '../services/providers/registry';
@@ -43,6 +43,7 @@ import {
   summarizeScan,
   type ReconcileTrigger,
 } from '../services/reconcile';
+import { describeTagUpdate, loadLastTagUpdate, runTagUpdate, summarizeTagUpdate } from '../services/tagUpdate';
 import { formatRelative } from '../components/server/serverUi';
 import { pickDirectory, pickDirectoryUri } from '../utils/pickDirectory';
 
@@ -78,6 +79,8 @@ export default function SettingsScreen({ navigation }: any) {
   const [scanning, setScanning] = useState(false);
   const [lastScanAt, setLastScanAt] = useState(0);
   const [lastScan, setLastScan] = useState<DownloadScanSummary | null>(null);
+  const [updatingTags, setUpdatingTags] = useState(false);
+  const [lastTagUpdate, setLastTagUpdate] = useState<TagUpdateSummary | null>(null);
 
   // Sync settings
   const [syncFrequency, setSyncFrequency] = useState<SyncFrequency>('manual');
@@ -202,6 +205,41 @@ export default function SettingsScreen({ navigation }: any) {
     loadLastScanSummary()
       .then(setLastScan)
       .catch((error) => console.warn('[Settings] Could not read the last folder scan:', error));
+    setLastTagUpdate(loadLastTagUpdate());
+  };
+
+  const updateTags = async () => {
+    setUpdatingTags(true);
+    try {
+      const summary = await runTagUpdate();
+      setLastTagUpdate(summary);
+      Alert.alert('Tags Updated', describeTagUpdate(summary));
+    } catch (error: any) {
+      console.error('[Settings] Tag update failed:', error);
+      Alert.alert('Tags Not Updated', error?.message || String(error));
+    } finally {
+      setUpdatingTags(false);
+    }
+  };
+
+  const confirmUpdateTags = () => {
+    Alert.alert(
+      'Update Tags in Downloads',
+      "Adds each book's store and ID to its downloaded M4B file, so a scan can recognise it even " +
+        "if the file is renamed or moved.\n\nOnly the file's tags change; the audio isn't rewritten. " +
+        'Backup or sync apps may upload the changed files again.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Update', onPress: updateTags },
+      ],
+    );
+  };
+
+  /** "Last run: 2 min ago · 3 updated · 55 already current". */
+  const formatLastTagUpdate = (): string => {
+    if (!lastTagUpdate) return 'Not run yet';
+    const when = formatRelative(new Date(lastTagUpdate.ranAt).toISOString(), Date.now());
+    return `Last run: ${when} · ${summarizeTagUpdate(lastTagUpdate)}`;
   };
 
   const openScanDetails = () => navigation.navigate('DownloadScan');
@@ -891,6 +929,32 @@ export default function SettingsScreen({ navigation }: any) {
                   <ActivityIndicator size="small" color={colors.accent} />
                 ) : (
                   <Text style={styles.buttonText}>Scan</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {Platform.OS === 'android' && (
+            <View style={styles.settingItem}>
+              <View style={styles.settingInfo}>
+                <Text style={styles.settingLabel}>Update Tags in Downloads</Text>
+                <Text style={styles.settingDescription}>
+                  Add each book's store and ID to its downloaded M4B files, so a scan can recognise
+                  them. Only the tags change.
+                </Text>
+                <Text style={styles.settingMeta}>{formatLastTagUpdate()}</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.button}
+                onPress={confirmUpdateTags}
+                disabled={isLoading || updatingTags || scanning || !downloadPath}
+                accessibilityRole="button"
+                accessibilityState={{ busy: updatingTags, disabled: isLoading || updatingTags || scanning || !downloadPath }}
+              >
+                {updatingTags ? (
+                  <ActivityIndicator size="small" color={colors.accent} />
+                ) : (
+                  <Text style={styles.buttonText}>Update</Text>
                 )}
               </TouchableOpacity>
             </View>

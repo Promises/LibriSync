@@ -34,9 +34,12 @@ mod exec;
 mod extract;
 mod fsutil;
 mod progress;
+mod retag;
 mod sidecars;
 mod sniff;
 mod tools;
+
+pub use retag::{retag_book, RetagReport};
 
 use std::path::PathBuf;
 use std::sync::Arc;

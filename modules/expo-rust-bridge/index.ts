@@ -491,6 +491,24 @@ export interface DownloadScanSummary {
  * run, including the daily one). Each list holds at most 2000 entries; `truncated` says
  * which were cut, and `counts` stay complete.
  */
+/** What an identity-tag update of the downloads did (`TagUpdater` on Android). */
+export interface TagUpdateSummary {
+  /** When it ran, epoch ms. */
+  ranAt: number;
+  durationMs: number;
+  /** Recorded downloads looked at. */
+  books: number;
+  updated: number;
+  /** Already carried the current tags. */
+  current: number;
+  /** MP3 (or other) downloads, which aren't updated. */
+  skipped: number;
+  /** Files that couldn't be opened: moved, deleted, or the folder unavailable. */
+  unavailable: number;
+  failed: number;
+  errors: string[];
+}
+
 export interface DownloadScan extends DownloadScanSummary {
   /** Books linked to a file found this scan. */
   linked: (ScanBook & ScanFile)[];
@@ -871,6 +889,12 @@ export interface ExpoRustBridgeModule {
 
   /** The last download folder scan as saved JSON (without its lists: `summaryOnly`); null when none. */
   getLastDownloadScan(summaryOnly: boolean): Promise<RustResponse<{ json: string | null }>>;
+
+  /** Update the identity tags of downloaded M4B/M4A books in place; resolves the summary as JSON. */
+  updateDownloadTags(dbPath: string): Promise<RustResponse<{ json: string }>>;
+
+  /** The last tag update's summary as JSON; null when none ran. */
+  getLastTagUpdate(): RustResponse<{ json: string | null }>;
 
   /** Android folder picker that needs no pre-registered launcher; null on cancel. */
   pickDirectoryNative(): Promise<string | null>;
@@ -2205,6 +2229,22 @@ async function getLastDownloadScan(): Promise<DownloadScan | null> {
   return json ? (JSON.parse(json) as DownloadScan) : null;
 }
 
+/**
+ * Update the identity tags (store and ids) of downloaded M4B/M4A books in place, so the
+ * folder scan can recognise them by their tags. Only each file's metadata block is
+ * rewritten; files already current are skipped. Android only.
+ */
+async function updateDownloadTags(dbPath: string): Promise<TagUpdateSummary> {
+  const { json } = unwrapResult(await NativeModule!.updateDownloadTags(dbPath));
+  return JSON.parse(json) as TagUpdateSummary;
+}
+
+/** The last tag update's summary, or null if none ran (or not Android). */
+function getLastTagUpdate(): TagUpdateSummary | null {
+  const { json } = unwrapResult(NativeModule!.getLastTagUpdate());
+  return json ? (JSON.parse(json) as TagUpdateSummary) : null;
+}
+
 /** When and how the last scan ran, with its counts but not its lists: cheap enough for Settings. */
 async function getLastDownloadScanSummary(): Promise<DownloadScanSummary | null> {
   const { json } = unwrapResult(await NativeModule!.getLastDownloadScan(true));
@@ -3143,6 +3183,8 @@ export {
   setDownloadDirectory,
   getDownloadDirectory,
   reconcileDownloads,
+  updateDownloadTags,
+  getLastTagUpdate,
   linkIfAlreadyPresent,
   recordServerBook,
   scheduleDownloadReconcile,

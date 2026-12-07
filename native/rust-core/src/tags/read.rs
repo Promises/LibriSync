@@ -245,9 +245,7 @@ mod id3 {
             // byte with its top bit set can't be sync-safe; otherwise the reading that lands
             // on a plausible next frame (or the end of the frames) wins.
             let plain = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
-            let size = if major != 4 {
-                plain
-            } else if h[4..8].iter().any(|b| b & 0x80 != 0) {
+            let size = if major != 4 || h[4..8].iter().any(|b| b & 0x80 != 0) {
                 plain
             } else {
                 let safe = syncsafe(&h[4..8]);

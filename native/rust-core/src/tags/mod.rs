@@ -18,7 +18,7 @@ pub mod read;
 pub mod write;
 
 pub use read::{read_identity, FileIdentity};
-pub use write::{write_m4b, write_m4b_file, IdentityTags, Placement, Written, TAG_FORMAT_VERSION};
+pub use write::{rewrite_m4b, write_m4b, write_m4b_file, IdentityTags, Placement, Written, TAG_FORMAT_VERSION};
 
 /// Whether a file's tags (`found`) already say what [`IdentityTags`] would write, in the
 /// current format: then there is nothing to retag.

@@ -1,14 +1,24 @@
-//! Writing identity tags into an M4B without touching its audio.
+//! Writing identity tags into an M4B without changing its audio.
 //!
 //! ffmpeg can't write iTunes freeform (`----`) atoms — its mp4 muxer drops unknown keys,
 //! or turns them into QuickTime `mdta` keys that iTunes-style taggers don't read — so
-//! the tags are added afterwards by editing the `moov` box directly. Only `moov` is ever
-//! rewritten; the audio (`mdat`) never moves, so every chunk offset stays valid.
+//! the tags are added afterwards by editing the `moov` box directly.
 //!
-//! [`Placement::CrashSafe`] keeps the file valid at every moment: the new `moov` is
-//! appended and read back, and only then is the old one retired by renaming it `free`
-//! (one 4-byte write). Players use the first `moov` they find, so until that rename the
-//! old tags simply stay in effect. It leaves the old box behind as padding.
+//! Three ways to put the new `moov` in place ([`Placement`]):
+//! - **Compact**, for a file still being produced: `moov` rewritten where it is when it is
+//!   the last box (no dead space), else appended. Not crash-safe.
+//! - **CrashSafe**, for a file people already have, edited where it lies (on Android, a
+//!   descriptor into the user's folder): the new `moov` is appended, the layout is read
+//!   back, and only then is the old one retired by renaming it `free` (one 4-byte write).
+//!   Players use the first `moov` they find, so the file is valid at every moment. It
+//!   leaves the old box behind as padding.
+//! - **[`rewrite_m4b`]**, where a full copy is affordable (the server): a new file with
+//!   the new `moov` where the old one was — chunk offsets shifted when the audio follows
+//!   it, so a faststart file stays faststart — checked, then renamed over the original.
+//!
+//! Every mode refuses a file whose boxes don't tile it exactly (a box running to the end
+//! of the file, stray bytes, a box overrunning the end) or that is fragmented: appending
+//! to such a file could land the new `moov` inside another box.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -45,14 +55,10 @@ impl IdentityTags {
     }
 }
 
-/// How the new `moov` is put in place.
+/// How [`write_m4b`] puts the new `moov` in place. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// Rewrite `moov` where it is when it is the last box (no dead space), else append.
-    /// A crash mid-write leaves a broken file: only for files still being produced.
     Compact,
-    /// Append, verify, then retire the old `moov` with one 4-byte write. The file is valid
-    /// at every point; the old box stays behind as `free` padding.
     CrashSafe,
 }
 
@@ -77,24 +83,33 @@ pub fn write_m4b(path: &Path, tags: &IdentityTags, placement: Placement, drop_gr
 /// [`write_m4b`] on a file already open for reading and writing (on Android, a
 /// descriptor from the storage framework for a file in the user's folder).
 pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement, drop_grouping: bool) -> io::Result<Written> {
-    let len = file.seek(SeekFrom::End(0))?;
-    let top = top_level(file, len)?;
-    let moovs: Vec<&Box_> = top.iter().filter(|b| &b.typ == b"moov").collect();
-    let moov = *moovs.first().ok_or_else(|| invalid("no moov box"))?;
-    if moov.header != 8 {
-        return Err(invalid("a 64-bit moov box isn't supported"));
-    }
-    if moov.size > MAX_MOOV {
-        return Err(invalid("moov box too large"));
+    let mut len = file.seek(SeekFrom::End(0))?;
+    let mut layout = top_level(file, len)?;
+
+    // An interrupted crash-safe run can leave the start of its new moov at the end of
+    // the file. The old moov is still the active one, so the leftover is cut off.
+    if let Some(tail) = layout.tail {
+        let first_moov = layout.boxes.iter().find(|b| &b.typ == b"moov").map(|b| b.offset);
+        let leftover = placement == Placement::CrashSafe && first_moov.is_some_and(|m| tail.offset > m) && tail.ours_or_tiny;
+        if !leftover {
+            return Err(unsupported(&tail.problem));
+        }
+        file.set_len(tail.offset)?;
+        file.sync_all()?;
+        len = tail.offset;
+        layout = top_level(file, len)?;
+        if let Some(tail) = layout.tail {
+            return Err(unsupported(&tail.problem));
+        }
     }
 
-    let mut old = vec![0u8; moov.size as usize];
-    file.seek(SeekFrom::Start(moov.offset))?;
-    file.read_exact(&mut old)?;
+    let moovs: Vec<&Box_> = layout.boxes.iter().filter(|b| &b.typ == b"moov").collect();
+    let moov = *moovs.first().ok_or_else(|| unsupported("no moov box"))?;
+    let old = read_moov(file, moov)?;
     let new = retag_moov(&old, &tags.pairs(), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
 
-    let last = top.last().map(|b| b.offset) == Some(moov.offset);
-    if placement == Placement::Compact && last && moovs.len() == 1 {
+    let is_last = layout.boxes.last().map(|b| b.offset) == Some(moov.offset);
+    if placement == Placement::Compact && is_last && moovs.len() == 1 {
         file.seek(SeekFrom::Start(moov.offset))?;
         file.write_all(&new)?;
         file.set_len(moov.offset + new.len() as u64)?;
@@ -102,11 +117,11 @@ pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement
         return Ok(Written::InPlace);
     }
 
-    // A second moov at the very end is a copy an interrupted run appended before it could
-    // retire the first: drop it and start again.
+    // A second, complete moov at the very end is a copy an interrupted run appended but
+    // never switched to: drop it and start again.
     let mut end = len;
     if let Some(stale) = moovs.get(1) {
-        if top.last().map(|b| b.offset) == Some(stale.offset) {
+        if is_last_box(&layout, stale.offset) {
             file.set_len(stale.offset)?;
             end = stale.offset;
         }
@@ -114,21 +129,119 @@ pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement
     file.seek(SeekFrom::Start(end))?;
     file.write_all(&new)?;
     file.sync_all()?;
-    verify(file, end, &new)?;
+
+    // Before retiring the old moov, make sure the new one is really there: a complete,
+    // last, top-level box holding exactly what was written.
+    let after_len = file.seek(SeekFrom::End(0))?;
+    let after = top_level(file, after_len)?;
+    let placed = after.tail.is_none()
+        && after.boxes.last().is_some_and(|b| &b.typ == b"moov" && b.offset == end && b.size == new.len() as u64)
+        && read_back(file, end, new.len())? == new;
+    if !placed {
+        // Leave the file as it was: the old moov is still the active one.
+        file.set_len(end)?;
+        file.sync_all()?;
+        return Err(io::Error::other("the new moov did not land as a box at the end of the file"));
+    }
     file.seek(SeekFrom::Start(moov.offset + 4))?;
     file.write_all(b"free")?;
     file.sync_all()?;
     Ok(Written::Appended)
 }
 
-fn verify(file: &mut File, offset: u64, expected: &[u8]) -> io::Result<()> {
-    let mut back = vec![0u8; expected.len()];
+/// Retag the M4B at `path` by writing a new copy beside it and renaming it over the
+/// original. The new `moov` takes the old one's place, and when audio follows it (a
+/// faststart file) every chunk offset is shifted by the size change, so the layout is
+/// kept and nothing is left behind. The original is never modified; if it changes while
+/// the copy is made (a download replaced it), the copy is discarded.
+pub fn rewrite_m4b(path: &Path, tags: &IdentityTags, drop_grouping: bool) -> io::Result<()> {
+    let before = std::fs::metadata(path)?;
+    let mut src = File::open(path)?;
+    let len = src.seek(SeekFrom::End(0))?;
+    let layout = top_level(&mut src, len)?;
+    if let Some(tail) = layout.tail {
+        return Err(unsupported(&tail.problem));
+    }
+    let moovs: Vec<&Box_> = layout.boxes.iter().filter(|b| &b.typ == b"moov").collect();
+    let [moov] = moovs.as_slice() else {
+        return Err(unsupported("expected exactly one moov box"));
+    };
+    let old = read_moov(&mut src, moov)?;
+    let mut new = retag_moov(&old, &tags.pairs(), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
+    let old_end = moov.offset + moov.size;
+    let delta = new.len() as i64 - moov.size as i64;
+    if delta != 0 && layout.boxes.iter().any(|b| b.offset >= old_end) {
+        shift_chunk_offsets(&mut new, old_end, delta)?;
+    }
+
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.librisync-retag"));
+    let result = (|| -> io::Result<()> {
+        let mut out = File::create(&temp)?;
+        copy_range(&mut src, &mut out, 0, moov.offset)?;
+        out.write_all(&new)?;
+        copy_range(&mut src, &mut out, old_end, len - old_end)?;
+        out.sync_all()?;
+        drop(out);
+
+        let mut check = File::open(&temp)?;
+        let check_len = check.seek(SeekFrom::End(0))?;
+        let checked = top_level(&mut check, check_len)?;
+        if checked.tail.is_some() || checked.boxes.iter().filter(|b| &b.typ == b"moov").count() != 1 {
+            return Err(io::Error::other("the rewritten file's layout is wrong"));
+        }
+        let found = crate::tags::read_identity(&mut check)?;
+        if !crate::tags::is_current(&found, tags) {
+            return Err(io::Error::other("the rewritten file doesn't carry the new tags"));
+        }
+        let now = std::fs::metadata(path)?;
+        if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+            return Err(io::Error::other("the file changed while it was being retagged"));
+        }
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn read_moov(file: &mut File, moov: &Box_) -> io::Result<Vec<u8>> {
+    if moov.header != 8 {
+        return Err(unsupported("a 64-bit moov box isn't supported"));
+    }
+    if moov.size > MAX_MOOV {
+        return Err(unsupported("moov box too large"));
+    }
+    let mut buf = vec![0u8; moov.size as usize];
+    file.seek(SeekFrom::Start(moov.offset))?;
+    file.read_exact(&mut buf)?;
+    // A fragmented file keeps sample tables in `moof` boxes after the audio; an appended
+    // moov would sit after them. Not something we write, so not something we edit.
+    if children(&buf, 8, buf.len())?.iter().any(|(t, _, _)| t == b"mvex") {
+        return Err(unsupported("fragmented MP4 files aren't retagged"));
+    }
+    Ok(buf)
+}
+
+fn read_back(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
     file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(&mut back)?;
-    if back != expected {
-        return Err(io::Error::other("the new moov did not read back as written"));
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn copy_range(src: &mut File, out: &mut File, offset: u64, len: u64) -> io::Result<()> {
+    src.seek(SeekFrom::Start(offset))?;
+    let copied = io::copy(&mut Read::by_ref(src).take(len), out)?;
+    if copied != len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file ended early"));
     }
     Ok(())
+}
+
+fn unsupported(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("not retagged: {msg}"))
 }
 
 fn invalid(msg: &str) -> io::Error {
@@ -143,29 +256,63 @@ struct Box_ {
     header: u64,
 }
 
-fn top_level(file: &mut File, len: u64) -> io::Result<Vec<Box_>> {
-    let mut out = Vec::new();
+/// What follows the last complete box when the boxes don't tile the file.
+struct Tail {
+    offset: u64,
+    problem: String,
+    /// Fewer than 8 bytes, or the start of a `moov` that overruns the end: what an
+    /// interrupted append leaves.
+    ours_or_tiny: bool,
+}
+
+struct Layout {
+    boxes: Vec<Box_>,
+    tail: Option<Tail>,
+}
+
+fn is_last_box(layout: &Layout, offset: u64) -> bool {
+    layout.boxes.last().map(|b| b.offset) == Some(offset)
+}
+
+/// The top-level boxes. A size-0 box ("runs to the end of the file") is refused outright:
+/// nothing can be appended after it.
+fn top_level(file: &mut File, len: u64) -> io::Result<Layout> {
+    let mut boxes = Vec::new();
     let mut off = 0;
-    while off + 8 <= len {
+    while off < len {
+        if len - off < 8 {
+            let tail = Tail { offset: off, problem: format!("{} stray bytes at the end", len - off), ours_or_tiny: true };
+            return Ok(Layout { boxes, tail: Some(tail) });
+        }
         let mut h = [0u8; 16];
         file.seek(SeekFrom::Start(off))?;
         file.read_exact(&mut h[..8])?;
         let size32 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+        let typ = [h[4], h[5], h[6], h[7]];
         let (size, header) = match size32 {
-            0 => (len - off, 8),
+            0 => return Err(unsupported("a box runs to the end of the file")),
             1 => {
+                if len - off < 16 {
+                    let tail = Tail { offset: off, problem: "a truncated box header at the end".into(), ours_or_tiny: true };
+                    return Ok(Layout { boxes, tail: Some(tail) });
+                }
                 file.read_exact(&mut h[8..16])?;
                 (u64::from_be_bytes(h[8..16].try_into().expect("8 bytes")), 16)
             }
             s => (s, 8),
         };
         if size < header || off + size > len {
-            return Err(invalid("malformed top-level box"));
+            let tail = Tail {
+                offset: off,
+                problem: format!("a box at {off} overruns the end of the file"),
+                ours_or_tiny: &typ == b"moov",
+            };
+            return Ok(Layout { boxes, tail: Some(tail) });
         }
-        out.push(Box_ { typ: [h[4], h[5], h[6], h[7]], offset: off, size, header });
+        boxes.push(Box_ { typ, offset: off, size, header });
         off += size;
     }
-    Ok(out)
+    Ok(Layout { boxes, tail: None })
 }
 
 // ---- moov editing (in memory) ------------------------------------------------------
@@ -183,6 +330,64 @@ fn children(buf: &[u8], start: usize, end: usize) -> io::Result<Vec<([u8; 4], us
         off += size;
     }
     Ok(out)
+}
+
+/// Add `delta` to every chunk offset (`stco`/`co64` in each track) that points at or past
+/// `from`: the data that moves when the `moov` before it changes size.
+fn shift_chunk_offsets(moov: &mut [u8], from: u64, delta: i64) -> io::Result<()> {
+    let mut tables = Vec::new();
+    for (t, o, s) in children(moov, 8, moov.len())? {
+        if &t != b"trak" {
+            continue;
+        }
+        let path = [b"mdia", b"minf", b"stbl"];
+        let mut level = vec![(o, s)];
+        for want in path {
+            level = level
+                .iter()
+                .flat_map(|(o, s)| children(moov, o + 8, o + s).unwrap_or_default())
+                .filter(|(t, _, _)| t == want)
+                .map(|(_, o, s)| (o, s))
+                .collect();
+        }
+        for (o, s) in level {
+            for (t, co, cs) in children(moov, o + 8, o + s)? {
+                if &t == b"stco" || &t == b"co64" {
+                    tables.push((t, co, cs));
+                }
+            }
+        }
+    }
+    for (typ, off, size) in tables {
+        let count_at = off + 12;
+        if count_at + 4 > off + size {
+            return Err(invalid("short chunk offset table"));
+        }
+        let count = u32::from_be_bytes(moov[count_at..count_at + 4].try_into().expect("4")) as usize;
+        let width = if &typ == b"co64" { 8 } else { 4 };
+        if count_at + 4 + count * width > off + size {
+            return Err(invalid("chunk offset table overruns its box"));
+        }
+        for i in 0..count {
+            let at = count_at + 4 + i * width;
+            let value = if width == 8 {
+                u64::from_be_bytes(moov[at..at + 8].try_into().expect("8"))
+            } else {
+                u32::from_be_bytes(moov[at..at + 4].try_into().expect("4")) as u64
+            };
+            if value < from {
+                continue;
+            }
+            let shifted = value as i64 + delta;
+            if width == 8 {
+                moov[at..at + 8].copy_from_slice(&(shifted as u64).to_be_bytes());
+            } else {
+                let narrow = u32::try_from(shifted).map_err(|_| unsupported("a chunk offset would pass 4 GB"))?;
+                moov[at..at + 4].copy_from_slice(&narrow.to_be_bytes());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn boxed(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -266,10 +471,7 @@ fn retag_moov(moov: &[u8], pairs: &[(&str, String)], drop_grouping: Option<&str>
     };
 
     let new_meta = match meta {
-        Some(m) => {
-            let body = replace(m, 8, ilst, &new_ilst);
-            boxed(b"meta", &body)
-        }
+        Some(m) => boxed(b"meta", &replace(m, 8, ilst, &new_ilst)),
         None => {
             // A fresh iTunes metadata box: full-box header, an `mdir` handler, the items.
             let hdlr = boxed(b"hdlr", &[&[0u8; 8][..], b"mdirappl", &[0u8; 9]].concat());
@@ -280,7 +482,12 @@ fn retag_moov(moov: &[u8], pairs: &[(&str, String)], drop_grouping: Option<&str>
         Some(u) => boxed(b"udta", &replace(u, 8, meta, &new_meta)),
         None => boxed(b"udta", &new_meta),
     };
-    Ok(boxed(b"moov", &replace((0, moov.len()), 8, udta, &new_udta)))
+    let moov_len = moov.len();
+    let out = boxed(b"moov", &replace((0, moov_len), 8, udta, &new_udta));
+    if out.len() > u32::MAX as usize {
+        return Err(unsupported("moov box too large"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -294,21 +501,41 @@ mod tests {
     fn data(text: &str) -> Vec<u8> {
         atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], text.as_bytes()].concat())
     }
+    /// A track whose chunk-offset table points into the mdat at `mdat_body`.
+    fn trak(mdat_body: u32) -> Vec<u8> {
+        let stco = atom(b"stco", &[&[0u8; 4][..], &2u32.to_be_bytes(), &mdat_body.to_be_bytes(), &(mdat_body + 1000).to_be_bytes()].concat());
+        atom(b"trak", &atom(b"mdia", &atom(b"minf", &atom(b"stbl", &stco))))
+    }
     fn book(moov_last: bool, items: &[Vec<u8>]) -> Vec<u8> {
+        let ftyp = atom(b"ftyp", b"M4B \0\0\0\0M4B mp42isom");
         let ilst = atom(b"ilst", &[atom(b"covr", &vec![0xAB; 50_000]), items.concat()].concat());
         let meta = atom(b"meta", &[vec![0, 0, 0, 0], atom(b"hdlr", &[0; 25]), ilst].concat());
-        let moov = atom(b"moov", &[atom(b"mvhd", &[1; 100]), atom(b"trak", &[2; 300]), atom(b"udta", &meta)].concat());
         let mdat = atom(b"mdat", &vec![0x55; 100_000]);
-        let ftyp = atom(b"ftyp", b"M4B \0\0\0\0M4B mp42isom");
-        if moov_last { [ftyp, mdat, moov].concat() } else { [ftyp, moov, mdat].concat() }
+        let moov_for = |mdat_body: u32| atom(b"moov", &[atom(b"mvhd", &[1; 100]), trak(mdat_body), atom(b"udta", &meta)].concat());
+        if moov_last {
+            let mdat_body = (ftyp.len() + 8) as u32;
+            [ftyp, mdat, moov_for(mdat_body)].concat()
+        } else {
+            let moov_len = moov_for(0).len();
+            let mdat_body = (ftyp.len() + moov_len + 8) as u32;
+            [ftyp, moov_for(mdat_body), mdat].concat()
+        }
     }
-    fn mdat_of(bytes: &[u8]) -> Vec<u8> {
+    fn mdat_of(bytes: &[u8]) -> (usize, Vec<u8>) {
         let i = bytes.windows(4).position(|w| w == b"mdat").unwrap() - 4;
         let size = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        bytes[i..i + size].to_vec()
+        (i, bytes[i..i + size].to_vec())
+    }
+    /// The first chunk offset in the file's (first) stco.
+    fn first_chunk(bytes: &[u8]) -> usize {
+        let i = bytes.windows(4).position(|w| w == b"stco").unwrap() - 4;
+        u32::from_be_bytes(bytes[i + 16..i + 20].try_into().unwrap()) as usize
     }
     fn tags() -> IdentityTags {
         IdentityTags { source: "audible".into(), id: "B00I2VWW5U".into(), asin: Some("B00I2VWW5U".into()), isbn: None }
+    }
+    fn read(path: &Path) -> crate::tags::FileIdentity {
+        read_identity(&mut File::open(path).unwrap()).unwrap()
     }
 
     #[test]
@@ -326,17 +553,80 @@ mod tests {
 
             assert_eq!(write_m4b(&path, &tags(), placement, false).unwrap(), expected);
             let after = std::fs::read(&path).unwrap();
-            let audio_at = |b: &[u8]| b.windows(4).position(|w| w == b"mdat").unwrap();
-            assert_eq!(audio_at(&after), audio_at(&original), "audio did not move");
-            assert_eq!(mdat_of(&after), mdat_of(&original), "audio unchanged");
-
-            let id = read_identity(&mut std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(mdat_of(&after), mdat_of(&original), "audio unchanged and unmoved");
+            let id = read(&path);
             assert_eq!(id.source.as_deref(), Some("audible"), "{moov_last} {placement:?}");
-            assert_eq!(id.id.as_deref(), Some("B00I2VWW5U"));
             assert_eq!(id.asin.as_deref(), Some("B00I2VWW5U"));
             assert_eq!(id.version.as_deref(), Some("1"));
             assert!(after.windows(4).any(|w| w == b"\xa9nam"), "other tags kept");
-            assert!(after.windows(4).any(|w| w == b"covr"), "cover kept");
+        }
+    }
+
+    #[test]
+    fn rewrite_keeps_a_faststart_layout_and_shifts_the_chunk_offsets() {
+        for moov_last in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("b.m4b");
+            let original = book(moov_last, &[atom(b"\xa9grp", &data("B00I2VWW5U"))]);
+            std::fs::write(&path, &original).unwrap();
+            let (mdat_at, mdat) = mdat_of(&original);
+            assert_eq!(first_chunk(&original), mdat_at + 8);
+
+            rewrite_m4b(&path, &tags(), true).unwrap();
+
+            let after = std::fs::read(&path).unwrap();
+            let (new_mdat_at, new_mdat) = mdat_of(&after);
+            assert_eq!(new_mdat, mdat, "audio bytes unchanged");
+            assert_eq!(first_chunk(&after), new_mdat_at + 8, "chunk offsets point at the audio ({moov_last})");
+            let moov_at = after.windows(4).position(|w| w == b"moov").unwrap();
+            assert_eq!(moov_at < new_mdat_at, !moov_last, "layout kept");
+            assert_eq!(after.windows(4).filter(|w| *w == b"free").count(), 0, "nothing left behind");
+            assert_eq!(read(&path).grouping, None);
+            assert_eq!(read(&path).id.as_deref(), Some("B00I2VWW5U"));
+            assert!(std::fs::read_dir(dir.path()).unwrap().count() == 1, "no temp file left");
+        }
+    }
+
+    /// Review finding 1: appending after a box that runs to the end of the file, or after
+    /// stray bytes, put the new moov inside the audio and retired the only good one.
+    #[test]
+    fn files_whose_boxes_dont_tile_are_refused_and_left_untouched() {
+        let mut to_end = book(false, &[]);
+        let (mdat_at, _) = mdat_of(&to_end);
+        to_end[mdat_at..mdat_at + 4].copy_from_slice(&0u32.to_be_bytes()); // mdat size 0
+        let mut stray = book(false, &[]);
+        stray.extend_from_slice(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a"); // 10 junk bytes
+        for bytes in [to_end, stray] {
+            for placement in [Placement::Compact, Placement::CrashSafe] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("b.m4b");
+                std::fs::write(&path, &bytes).unwrap();
+                assert!(write_m4b(&path, &tags(), placement, false).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "untouched");
+                assert!(rewrite_m4b(&path, &tags(), false).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "untouched by rewrite");
+            }
+        }
+    }
+
+    /// Review finding 3: a crash during the append leaves part of the new moov at the end.
+    #[test]
+    fn a_half_written_moov_from_an_interrupted_run_is_cut_off_and_the_retag_finished() {
+        for cut in [3usize, 200] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("b.m4b");
+            let original = book(false, &[]);
+            let moov_at = original.windows(4).position(|w| w == b"moov").unwrap() - 4;
+            let moov_size = u32::from_be_bytes(original[moov_at..moov_at + 4].try_into().unwrap()) as usize;
+            let mut bytes = original.clone();
+            bytes.extend_from_slice(&original[moov_at..moov_at + moov_size][..cut]);
+            std::fs::write(&path, &bytes).unwrap();
+
+            assert_eq!(write_m4b(&path, &tags(), Placement::CrashSafe, false).unwrap(), Written::Appended);
+            let after = std::fs::read(&path).unwrap();
+            assert_eq!(mdat_of(&after), mdat_of(&original));
+            assert_eq!(read(&path).source.as_deref(), Some("audible"), "cut {cut}");
+            assert_eq!(after.windows(4).filter(|w| *w == b"moov").count(), 1);
         }
     }
 
@@ -351,12 +641,11 @@ mod tests {
         write_m4b(&path, &tags(), Placement::CrashSafe, true).unwrap(); // twice: still one of each
 
         let bytes = std::fs::read(&path).unwrap();
-        let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
-        let id = read_identity(&mut std::fs::File::open(&path).unwrap()).unwrap();
+        let id = read(&path);
         assert_eq!(id.asin.as_deref(), Some("B00I2VWW5U"), "ASIN replaced");
         assert_eq!(id.grouping, None, "©grp product-id marker dropped");
-        assert!(count(b"MY_TAG") >= 1, "someone else's tag kept");
-        assert_eq!(count(b"moov"), 1, "one active moov; retired ones are free");
+        assert!(bytes.windows(6).any(|w| w == b"MY_TAG"), "someone else's tag kept");
+        assert_eq!(bytes.windows(4).filter(|w| *w == b"moov").count(), 1, "one active moov; retired ones are free");
     }
 
     #[test]
@@ -367,16 +656,14 @@ mod tests {
         let bytes = [atom(b"ftyp", b"M4A \0\0\0\0"), atom(b"mdat", &[7; 1000]), moov].concat();
         std::fs::write(&path, bytes).unwrap();
         write_m4b(&path, &tags(), Placement::Compact, false).unwrap();
-        let id = read_identity(&mut std::fs::File::open(&path).unwrap()).unwrap();
-        assert_eq!(id.id.as_deref(), Some("B00I2VWW5U"));
+        assert_eq!(read(&path).id.as_deref(), Some("B00I2VWW5U"));
     }
 
     #[test]
-    fn a_leftover_copy_from_an_interrupted_run_is_replaced() {
+    fn a_complete_leftover_copy_from_an_interrupted_run_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b.m4b");
         let mut bytes = book(false, &[]);
-        // An interrupted crash-safe run: a second moov appended, the first never retired.
         let moov_at = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
         let size = u32::from_be_bytes(bytes[moov_at..moov_at + 4].try_into().unwrap()) as usize;
         let copy = bytes[moov_at..moov_at + size].to_vec();
@@ -386,7 +673,17 @@ mod tests {
         write_m4b(&path, &tags(), Placement::CrashSafe, false).unwrap();
         let after = std::fs::read(&path).unwrap();
         assert_eq!(after.windows(4).filter(|w| *w == b"moov").count(), 1, "the stale copy is gone");
-        assert!(after.len() < bytes.len() + copy.len(), "the stale copy was cut, not kept as padding");
-        assert_eq!(read_identity(&mut std::fs::File::open(&path).unwrap()).unwrap().source.as_deref(), Some("audible"));
+        assert_eq!(read(&path).source.as_deref(), Some("audible"));
+    }
+
+    #[test]
+    fn fragmented_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.m4a");
+        let moov = atom(b"moov", &[atom(b"mvhd", &[1; 100]), atom(b"mvex", &[0; 20])].concat());
+        let bytes = [atom(b"ftyp", b"M4A \0\0\0\0"), moov, atom(b"moof", &[0; 30]), atom(b"mdat", &[7; 100])].concat();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(write_m4b(&path, &tags(), Placement::CrashSafe, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

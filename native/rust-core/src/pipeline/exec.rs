@@ -921,33 +921,19 @@ impl Executor<'_> {
 }
 
 impl Executor<'_> {
-    /// Write the identity tags into every staged M4B/M4A before it is moved into place
-    /// (MP3s get theirs from ffmpeg as `TXXX` frames; see `args`). Only when the plan
-    /// asks for tags: a plan without them (a LibriSync Server's already-tagged file)
-    /// delivers the file byte for byte. A failure leaves the file untagged and is
-    /// logged: a good book isn't failed over its tags.
+    /// Make every staged audio file carry the current identity tags before it moves into
+    /// place (`tagging::ensure_tagged`: M4B by a checked copy that keeps the layout, MP3 by
+    /// a checked stream-copy remux). Whenever the book's store is known — including files
+    /// the plan delivers as they are (Libro.fm, ZIP-extracted MP3s): the store's own tags
+    /// are kept, ours are added. Files ffmpeg already tagged here are only read. A failure
+    /// leaves that file as it was, untagged, and is logged: the server's tag task retries
+    /// it, and a good book isn't failed over its tags.
     async fn write_identity_tags(&self) {
-        if !self.apply_tags {
-            return;
-        }
         let Some(identity) = self.job.meta.identity() else { return };
         for (temp, final_path) in self.audio.staged() {
-            let is_mp4 = final_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "m4b" | "m4a"));
-            if !is_mp4 {
-                continue;
-            }
-            let (path, tags) = (temp.clone(), identity.clone());
-            let result = tokio::task::spawn_blocking(move || {
-                crate::tags::write_m4b(&path, &tags, crate::tags::Placement::Compact, true)
-            })
-            .await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
-                Err(e) => log::warn!("pipeline: identity tagging of {} panicked: {e}", final_path.display()),
+            match super::tagging::ensure_tagged(self.tools, temp, &self.job.meta, &identity).await {
+                Ok(_) => {}
+                Err(e) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
             }
         }
     }

@@ -52,7 +52,7 @@ fn ffmpeg_written_files_give_up_their_ids() {
 
 #[test]
 fn tags_written_into_a_real_m4b_keep_its_chapters_cover_and_audio() {
-    use rust_core::tags::{write_m4b, IdentityTags, Placement};
+    use rust_core::tags::{rewrite_m4b, write_m4b, IdentityTags, Placement};
     let dir = tempfile::tempdir().unwrap();
     let meta = dir.path().join("chapters.txt");
     std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n").unwrap();
@@ -64,7 +64,13 @@ fn tags_written_into_a_real_m4b_keep_its_chapters_cover_and_audio() {
     }
     let tags = IdentityTags { source: "librofm".into(), id: "9781470380281".into(), asin: None, isbn: Some("9781470380281".into()) };
 
-    for (faststart, placement) in [(false, Placement::Compact), (true, Placement::CrashSafe)] {
+    // (faststart, placement); None = rewrite_m4b, the server's copy-and-rename.
+    for (faststart, placement) in [
+        (false, Some(Placement::Compact)),
+        (true, Some(Placement::CrashSafe)),
+        (true, None),
+        (false, None),
+    ] {
         let mut args = vec![
             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
             "-i", meta.to_str().unwrap(), "-i", cover.to_str().unwrap(),
@@ -79,7 +85,20 @@ fn tags_written_into_a_real_m4b_keep_its_chapters_cover_and_audio() {
         assert!(ffmpeg(&args));
         let decode_before = audio_md5(&book);
 
-        write_m4b(&book, &tags, placement, true).unwrap();
+        match placement {
+            Some(p) => {
+                write_m4b(&book, &tags, p, true).unwrap();
+            }
+            None => {
+                let before = std::fs::metadata(&book).unwrap().len();
+                rewrite_m4b(&book, &tags, true).unwrap();
+                let bytes = std::fs::read(&book).unwrap();
+                let at = |t: &[u8]| bytes.windows(4).position(|w| w == t).unwrap();
+                assert_eq!(at(b"moov") < at(b"mdat"), faststart, "the rewrite keeps the layout");
+                let grown = bytes.len() as i64 - before as i64;
+                assert!(grown.abs() < 2_000, "only the tags changed size ({grown} bytes): no dead copy left");
+            }
+        }
 
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-show_chapters", "-show_entries", "format_tags:stream=codec_name", "-of", "json"])

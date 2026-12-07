@@ -9,6 +9,7 @@ import expo.modules.rustbridge.ExpoRustBridgeModule
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Settings → Storage → Update Tags: bring books downloaded before the identity tags
@@ -26,6 +27,9 @@ object TagUpdater {
     private const val TAG = "TagUpdater"
     private const val PREFS = "tag_updater"
     private const val KEY_LAST = "last_run"
+
+    /** One run at a time, process-wide: the Settings screen's busy state doesn't survive leaving it. */
+    private val running = AtomicBoolean(false)
 
     data class Summary(
         val ranAt: Long,
@@ -49,6 +53,17 @@ object TagUpdater {
     }
 
     fun run(context: Context, dbPath: String): Summary {
+        if (!running.compareAndSet(false, true)) {
+            throw IllegalStateException("Tags are already being updated")
+        }
+        try {
+            return runOnce(context, dbPath)
+        } finally {
+            running.set(false)
+        }
+    }
+
+    private fun runOnce(context: Context, dbPath: String): Summary {
         val started = System.currentTimeMillis()
         val errors = mutableListOf<String>()
         val saved = DownloadReconciler.savedDownloads(dbPath, errors)

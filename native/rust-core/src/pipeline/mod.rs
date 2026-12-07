@@ -37,9 +37,11 @@ mod progress;
 mod retag;
 mod sidecars;
 mod sniff;
+mod tagging;
 mod tools;
 
 pub use retag::{retag_book, RetagReport};
+pub use tagging::{ensure_tagged, Tagged};
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -198,16 +198,16 @@ class DownloadMatchingTest {
     // ---- identity tags --------------------------------------------------------------
 
     @Test
-    fun tagsPlaceFilesTheNamesCannotAndAreReadOncePerFolder() {
+    fun tagsPlaceFilesTheNamesCannot() {
         val files = listOf(
             file("Unknown/Track 01.mp3"),
             file("Unknown/Track 02.mp3"),
-            file("Unknown/Track 03.mp3"),
             file("Andy Weir/Project Hail Mary/Project Hail Mary.m4b"), // two books share this title
         )
         val reads = mutableListOf<String>()
         val tags = mapOf(
             "Track 01.mp3" to listOf("chirp_42"),
+            "Track 02.mp3" to listOf("chirp_42"),
             "Project Hail Mary.m4b" to listOf("9781234567897"),
         )
         val plan = DiscoveryPlanner.plan(files, matcher, emptySet(), emptyMap(), emptySet()) {
@@ -215,10 +215,21 @@ class DownloadMatchingTest {
         }
         assertEquals(setOf("chirp_42", "9781234567897"), plan.links.map { it.bookId }.toSet())
         assertEquals("Track 01.mp3", plan.links.first { it.bookId == "chirp_42" }.file.name)
-        assertEquals(listOf("Track 01.mp3", "Project Hail Mary.m4b"), reads)
-        assertEquals(4, plan.matchedByTag)
+        assertEquals(listOf("Track 01.mp3", "Track 02.mp3", "Project Hail Mary.m4b"), reads)
+        assertEquals(3, plan.matchedByTag)
         assertTrue(plan.ambiguous.isEmpty())
         assertEquals(0, plan.unmatchedFiles)
+    }
+
+    /** Review finding: one file's tags must never speak for another file in its folder. */
+    @Test
+    fun twoBooksInOneFolderAreEachLinkedToTheirOwnFile() {
+        // The folder listing returns b before a; names place neither.
+        val files = listOf(file("Shelf/b.m4b"), file("Shelf/a.m4b"))
+        val tags = mapOf("b.m4b" to listOf("B000000002"), "a.m4b" to listOf("B000000003"))
+        val plan = DiscoveryPlanner.plan(files, matcher, emptySet(), emptyMap(), emptySet()) { tags[it.name].orEmpty() }
+        val linked = plan.links.associate { it.bookId to it.file.name }
+        assertEquals(mapOf("B000000002" to "b.m4b", "B000000003" to "a.m4b"), linked)
     }
 
     @Test

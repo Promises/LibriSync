@@ -247,6 +247,12 @@ fn has_cover(probe: &Value) -> bool {
         .any(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] == 1)
 }
 
+/// A book whose store isn't known, so nothing adds identity tags: for the tests that
+/// check the delivered file byte for byte (download resume and splicing).
+fn untagged_meta() -> BookMeta {
+    BookMeta { source: None, ..meta(None) }
+}
+
 fn meta(cover_url: Option<String>) -> BookMeta {
     BookMeta {
         product_id: "chirp_123".into(),
@@ -334,6 +340,34 @@ async fn check_reports_a_version() {
     let missing = MediaTools { ffmpeg: "/nonexistent/ffmpeg".into(), ffprobe: tools.ffprobe.clone() };
     let err = missing.check().await.unwrap_err();
     assert_eq!(err.kind, FailureKind::Ffmpeg);
+}
+
+/// Review finding 5: a store's file delivered as it is (`embed_metadata: false`, as
+/// Libro.fm's packaged M4B) still gets the identity tags, its own tags and faststart
+/// layout kept.
+#[tokio::test]
+async fn a_store_file_delivered_as_is_still_gets_the_identity_tags() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let book = tone(root.path(), "store.m4b", 440, 3, 44_100, "aac", &["-metadata", "title=Store Title", "-movflags", "+faststart", "-f", "ipod"]);
+    let plan = DownloadPlan {
+        parts: vec![plain(server.add("store.m4b", book), "9781470380281.m4b")],
+        embed_metadata: false,
+        chapters: vec![],
+        join_parts: false,
+        licence_throttled: false,
+    };
+    let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
+    let out = run(job, &tools).await.expect("pipeline");
+
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(tag(&probe, "title"), Some("Store Title"), "the store's own tags kept");
+    assert_eq!(tag(&probe, "LIBRISYNC_SOURCE"), Some("chirp"));
+    assert_eq!(tag(&probe, "LIBRISYNC_ID"), Some("chirp_123"));
+    let bytes = std::fs::read(&out.audio_files[0]).unwrap();
+    let at = |t: &[u8]| bytes.windows(4).position(|w| w == t).unwrap();
+    assert!(at(b"moov") < at(b"mdat"), "still faststart");
 }
 
 #[tokio::test]
@@ -646,7 +680,7 @@ async fn cancelled_partial_download(
             trigger.cancel();
         }
     });
-    let job = job(plan, meta(None), OutputFormat::M4b, root, false);
+    let job = job(plan, untagged_meta(), OutputFormat::M4b, root, false);
     let work = job.work_dir.clone();
     let err = pipeline::run(job, tools, &reqwest::Client::new(), progress, cancel)
         .await
@@ -680,7 +714,7 @@ async fn cancelled_download_resumes_with_a_range_request() {
     assert!(partial_size > 0 && partial_size < original.len() as u64);
 
     server.set_mode(Mode::Normal);
-    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+    let out = run(job(plan, untagged_meta(), OutputFormat::M4b, root.path(), false), &tools)
         .await
         .expect("resumed run");
     let resumed = server
@@ -704,7 +738,7 @@ async fn a_server_that_ignores_range_restarts_the_download() {
     cancelled_partial_download(&tools, &server, plan.clone(), root.path()).await;
 
     server.set_mode(Mode::IgnoreRange);
-    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+    let out = run(job(plan, untagged_meta(), OutputFormat::M4b, root.path(), false), &tools)
         .await
         .expect("restarted run");
     let last = server.hits().last().cloned().unwrap();
@@ -733,7 +767,7 @@ async fn replace_object_behind_partial(mode: Mode) -> Option<(Vec<Hit>, Vec<u8>,
     let other = tone(root.path(), "other-src.m4b", 880, 30, 44_100, "aac", &["-f", "ipod"]);
     server.add("big.m4b", other.clone());
     server.set_mode(mode);
-    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+    let out = run(job(plan, untagged_meta(), OutputFormat::M4b, root.path(), false), &tools)
         .await
         .expect("run against the replaced object");
     let produced = std::fs::read(&out.audio_files[0]).unwrap();

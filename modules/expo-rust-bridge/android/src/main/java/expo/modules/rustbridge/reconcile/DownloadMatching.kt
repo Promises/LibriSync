@@ -284,7 +284,7 @@ data class DiscoveryPlan(
     val matches: Map<String, List<MatchFile>> = emptyMap(),
     /** Files the names couldn't place that their identity tags matched. */
     val matchedByTag: Int = 0,
-    /** Tag reads done (at most one per folder, capped by [DiscoveryPlanner.MAX_TAG_READS]). */
+    /** Tag reads done (one per file the names couldn't place, capped by [DiscoveryPlanner.MAX_TAG_READS]). */
     val tagReads: Int = 0,
 ) {
     val unmatchedFiles: Int get() = unmatched.size
@@ -302,9 +302,11 @@ object DiscoveryPlanner {
 
     /**
      * Reading a file's tags opens it, so a scan reads at most this many. Names settle most
-     * files; tags are only asked for the ones names can't, and once per folder.
+     * files; tags are only asked for the ones names can't. Every such file is read on its
+     * own: a folder can hold several books (`{author}/{series}/{title}` layouts, files the
+     * user moved), so one file's tags never speak for another's.
      */
-    const val MAX_TAG_READS = 300
+    const val MAX_TAG_READS = 1000
 
     /**
      * Decide which unlinked files to link to which books.
@@ -332,22 +334,12 @@ object DiscoveryPlanner {
         readIds: ((MatchFile) -> List<String>)? = null,
     ): DiscoveryPlan {
         val ambiguous = mutableListOf<AmbiguousFile>()
-        // A folder's tags name one book (an MP3-per-chapter book's chapters all carry its
-        // id), so one read answers for the folder. Root files are separate books.
-        val tagBookByFolder = HashMap<String, String?>()
         var tagReads = 0
         var matchedByTag = 0
         fun tagMatch(file: MatchFile): FileMatch.Match? {
-            if (readIds == null) return null
-            val cached = file.folderPath.isNotEmpty() && file.folderPath in tagBookByFolder
-            val bookId = if (cached) {
-                tagBookByFolder[file.folderPath]
-            } else {
-                if (tagReads >= MAX_TAG_READS) return null
-                tagReads++
-                matcher.matchIds(runCatching { readIds(file) }.getOrDefault(emptyList()))
-                    .also { if (file.folderPath.isNotEmpty()) tagBookByFolder[file.folderPath] = it }
-            }
+            if (readIds == null || tagReads >= MAX_TAG_READS) return null
+            tagReads++
+            val bookId = matcher.matchIds(runCatching { readIds(file) }.getOrDefault(emptyList()))
             return bookId?.let { matchedByTag++; FileMatch.Match(it, ReconcileMatcher.ID_SCORE) }
         }
         val byBook = LinkedHashMap<String, MutableList<Pair<MatchFile, Int>>>()

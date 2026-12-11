@@ -46,7 +46,6 @@ class DownloadOrchestrator(
         // Audible refuses licences for a while once it decides an account is asking too
         // often ("CustomerThrottled"). Retrying into that refusal is what prolongs it, so
         // record the refusal and stop asking until this much time has passed.
-        private const val PREF_LICENSE_THROTTLED_UNTIL = "license_throttled_until"
         private const val LICENSE_THROTTLE_COOLDOWN_MS = 60 * 60 * 1000L
         // Headroom on top of a book's own size before decrypting or joining it: FFmpeg's
         // output overshoots the input slightly (cover art, chapter track), and a phone at
@@ -81,8 +80,17 @@ class DownloadOrchestrator(
          */
         fun licenseCooldownRemainingMs(context: Context, accountId: String?): Long {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val until = prefs.getLong(throttleKeyFor(accountId), 0L)
-            return (until - System.currentTimeMillis()).coerceAtLeast(0L)
+            return (throttledUntil(prefs, accountId) - System.currentTimeMillis()).coerceAtLeast(0L)
+        }
+
+        /** Whole minutes left of a cooldown, rounded up, for messages. */
+        fun cooldownMinutes(remainingMs: Long): Long =
+            ((remainingMs + 59_999) / 60_000).coerceAtLeast(1)
+
+        /** The message shown while a cooldown is in effect. */
+        private fun throttleMessage(remainingMs: Long): String {
+            val minutes = cooldownMinutes(remainingMs)
+            return "Audible is throttling downloads for this account. Try again in about $minutes minute${if (minutes == 1L) "" else "s"}."
         }
 
         /**
@@ -94,9 +102,9 @@ class DownloadOrchestrator(
         fun clearLicenseThrottle(context: Context, accountId: String): Boolean {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             // A blank id is the shared key a cooldown falls back to without an account id.
-            val key = throttleKeyFor(accountId.takeIf { it.isNotBlank() })
-            val hadCooldown = prefs.getLong(key, 0L) > System.currentTimeMillis()
-            prefs.edit().remove(key).apply()
+            val id = accountId.takeIf { it.isNotBlank() }
+            val hadCooldown = throttledUntil(prefs, id) > System.currentTimeMillis()
+            removeThrottle(prefs, id)
             if (accountId.isBlank()) return hadCooldown
 
             val backoff = backoffPrefs(context)
@@ -161,8 +169,18 @@ class DownloadOrchestrator(
                 null
             }
 
-        private fun throttleKeyFor(accountId: String?): String =
-            if (accountId != null) "${PREF_LICENSE_THROTTLED_UNTIL}_$accountId" else PREF_LICENSE_THROTTLED_UNTIL
+        /** When [accountId]'s licence cooldown ends (epoch ms), 0 when none was recorded. */
+        private fun throttledUntil(prefs: SharedPreferences, accountId: String?): Long =
+            LicenceThrottleKey.candidates(accountId).maxOf { prefs.getLong(it, 0L) }
+
+        /** Forget [accountId]'s cooldown under every spelling it may be stored under. */
+        private fun removeThrottle(prefs: SharedPreferences, accountId: String?) {
+            val keys = LicenceThrottleKey.candidates(accountId).filter(prefs::contains)
+            if (keys.isEmpty()) return
+            val editor = prefs.edit()
+            keys.forEach { editor.remove(it) }
+            editor.apply()
+        }
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -242,6 +260,9 @@ class DownloadOrchestrator(
         outputDirectory: String,
         folderChecked: Boolean = false,
         automatic: Boolean = false,
+        // The size the licence announced for a single-part plan, 0 when unknown. Lets a
+        // re-pointed paused task prove its partial file is still the same object.
+        expectedTotalBytes: Long = 0L,
     ): String {
         if (plan.parts.isEmpty()) throw Exception("Empty download plan for $asin")
         if (plan.joinParts && plan.parts.any { it !is DownloadPart.PlainPart }) {
@@ -253,7 +274,8 @@ class DownloadOrchestrator(
         // Downloading it again: no longer a book the user marked not downloaded.
         UserClearedBooks.remove(context, asin)
         if (plan.chapters.isNotEmpty()) planChapters[asin] = plan.chapters
-        return enqueuePlanPart(asin, title, plan, 0, outputDirectory, automatic)
+        val firstPartBytes = if (plan.parts.size == 1) expectedTotalBytes else 0L
+        return enqueuePlanPart(asin, title, plan, 0, outputDirectory, automatic, firstPartBytes)
     }
 
     /**
@@ -364,18 +386,44 @@ class DownloadOrchestrator(
             message.contains("storage quota", ignoreCase = true)
 
     /**
-     * The message for a failed licence request. An entitlement refusal of an Audible Plus
-     * catalogue title (`is_ayce`) says so (upstream b694e319): the membership may have lapsed,
-     * and heavy Plus use can make Audible refuse Plus titles for a day or two.
+     * The message for a failed licence request (see [LicenceFailureText]). [notEntitled] is
+     * the envelope's `not_entitled` flag (LicenseDenied { not_entitled } in Rust), so this
+     * doesn't depend on the refusal's wording.
      */
-    private fun explainLicenceFailure(asin: String, notEntitled: Boolean, error: String): String {
-        val raw = "License request failed: $error"
-        // [notEntitled] is the envelope's `not_entitled` flag (LicenseDenied { not_entitled }
-        // in Rust), so this doesn't depend on the refusal's wording.
-        if (!notEntitled || !isAudiblePlusTitle(asin)) return raw
-        return "Audible refused the licence for this Audible Plus title. Check that your " +
-            "membership is active and that the title plays in the Audible app. Heavy Plus " +
-            "use can also make Audible refuse Plus titles for a day or two; try again later."
+    private fun explainLicenceFailure(
+        asin: String,
+        accountJson: String?,
+        errorCode: String?,
+        notEntitled: Boolean,
+        error: String,
+    ): String = LicenceFailureText.explain(
+        error = error,
+        errorCode = errorCode,
+        notEntitled = notEntitled,
+        plusTitle = notEntitled && isAudiblePlusTitle(asin),
+        hasAdditionalMarketplaces = errorCode == "license_denied" && hasAdditionalMarketplaces(accountJson),
+    )
+
+    /**
+     * Whether the account scans extra marketplaces. Read from the stored account (the JSON a
+     * download is given may predate the list), falling back to the given JSON.
+     */
+    private fun hasAdditionalMarketplaces(accountJson: String?): Boolean = try {
+        val given = accountJson?.let { JSONObject(it) }
+        val stored = accountIdOf(accountJson)?.let { accountId ->
+            val params = JSONObject().apply {
+                put("db_path", dbPath)
+                put("account_id", accountId)
+            }
+            val envelope = JSONObject(ExpoRustBridgeModule.nativeGetAccount(params.toString()))
+            envelope.optJSONObject("data")?.optString("account")
+                ?.takeIf { envelope.optBoolean("success") && it.isNotEmpty() && it != "null" }
+                ?.let { JSONObject(it) }
+        }
+        val account = stored ?: given
+        (account?.optJSONArray(MarketplaceScan.ADDITIONAL_MARKETPLACES)?.length() ?: 0) > 0
+    } catch (e: Exception) {
+        false
     }
 
     /** Whether [asin] is an Audible Plus catalogue title (`Books.is_ayce`); false when unknown. */
@@ -450,6 +498,7 @@ class DownloadOrchestrator(
         index: Int,
         outputDirectory: String,
         automatic: Boolean = false,
+        expectedTotalBytes: Long = 0L,
     ): String = withContext(Dispatchers.IO) {
         val part = plan.parts[index]
         val isLastPart = index == plan.parts.lastIndex
@@ -510,6 +559,10 @@ class DownloadOrchestrator(
         // manager only keeps the two from writing at the same time. Reuse the existing one.
         var existing = findActiveTaskForFile(encryptedPath)
         var existingId = existing?.optString("task_id")?.takeIf { it.isNotEmpty() }
+        // A stale paused task re-pointed at this request's URL, headers and keys.
+        var repointed = false
+        // Rust discarded the re-pointed task's partial file: it starts again from byte 0.
+        var restarted = false
         if (existing != null && existingId != null) {
             val status = existing.optString("status")
             val action = DuplicateRequest.withFreshSource(status, monitoringJobs[asin]?.isActive == true, automatic)
@@ -525,21 +578,38 @@ class DownloadOrchestrator(
                 }
                 DuplicateRequest.Action.REPLACE -> {
                     // A paused task from before a restart: its URL may have expired since,
-                    // and resuming it would fail where this request's fresh one works. The
-                    // Rust manager can't re-point a task at a new URL, so the stale task (and
-                    // its partial file) goes, and the part starts again from this request.
-                    replaceStaleTask(asin, existingId)
-                    existing = null
-                    existingId = null
+                    // and resuming it would fail where this request's fresh one works.
+                    // Re-point it at this request's URL and headers, and store this licence's
+                    // keys. Rust keeps the partial file only when it can prove it is the same
+                    // object, and otherwise discards it so the task restarts from byte 0.
+                    val repoint = repointStaleTask(existingId, part.url, part.headers, expectedTotalBytes)
+                    if (repoint.updated &&
+                        storeConversionKeysInDb(existingId, aaxcKey, aaxcIv, outputDirectory)
+                    ) {
+                        repointed = true
+                        restarted = repoint.restarted
+                    } else {
+                        // It started or finished in the meantime, or this licence's keys
+                        // couldn't be stored: a task fetching the new URL's bytes with the
+                        // old keys would decrypt to garbage. Fall back to a fresh task.
+                        if (repoint.updated) {
+                            Log.w(TAG, "Re-pointed task $existingId of $asin but couldn't store the " +
+                                "new licence's keys; replacing it so bytes and keys can't disagree")
+                        }
+                        replaceStaleTask(asin, existingId)
+                        existing = null
+                        existingId = null
+                    }
                 }
                 DuplicateRequest.Action.ADOPT, DuplicateRequest.Action.PROCEED -> Unit
             }
         }
 
         // Decrypt with the keys stored for the bytes the task holds. For an adopted task
-        // those came with its own licence, not this request's.
+        // those came with its own licence, not this request's; a re-pointed task now holds
+        // this request's.
         val storedKey = existing?.optString("aaxc_key")?.takeIf { it.isNotEmpty() && it != "null" }
-        val adoptKeys = existingId != null && storedKey != null
+        val adoptKeys = !repointed && existingId != null && storedKey != null
         val keyForTask = if (adoptKeys) storedKey.orEmpty() else aaxcKey
         val ivForTask = if (adoptKeys) {
             existing?.optString("aaxc_iv")?.takeIf { it != "null" }.orEmpty()
@@ -570,9 +640,17 @@ class DownloadOrchestrator(
             val newId = (parsedEnqueue["data"] as? Map<*, *>)?.get("task_id") as? String
                 ?: throw Exception("No task ID")
 
-            // Persist keys (AAXC) + output dir for the finalize/retry steps.
+            // Persist keys (AAXC) + output dir for the finalize/retry steps. A failure is
+            // logged there; this session still decrypts with the keys it holds in memory.
             storeConversionKeysInDb(newId, aaxcKey, aaxcIv, outputDirectory)
             newId
+        }
+
+        // The re-pointed task is still paused; the user asked for the book, so carry on.
+        // Before monitoring starts, so it doesn't open on a paused task. A failed resume
+        // leaves it paused and watched: Resume in the notification tries again.
+        if (repointed && !manuallyResumeDownload(asin, taskId)) {
+            Log.w(TAG, "Re-pointed task $taskId of $asin did not resume; it stays paused")
         }
 
         // A new task, or an active one nothing is watching (left from before a restart).
@@ -585,7 +663,8 @@ class DownloadOrchestrator(
             outputDirectory = outputDirectory,
             aaxcKey = keyForTask,
             aaxcIv = ivForTask,
-            totalBytes = existing?.optLong("total_bytes", 0L) ?: 0L,
+            // A restarted task's recorded size belonged to the discarded partial.
+            totalBytes = if (restarted) expectedTotalBytes else existing?.optLong("total_bytes", 0L) ?: 0L,
             plainAudio = plainAudio,
             isFinalPart = isLastPart,
             joinedParts = joinedParts,
@@ -653,13 +732,49 @@ class DownloadOrchestrator(
         null
     }
 
+    /** What [repointStaleTask] did: whether the task took the new source, and whether its partial was discarded. */
+    private data class Repoint(val updated: Boolean, val restarted: Boolean)
+
+    /**
+     * Point a stale paused task at a fresh [url] and [headers]. Rust keeps the partial file
+     * only when it can prove it is the same object ([expectedTotalBytes], the licence's
+     * size, 0 when unknown, is part of that proof) and otherwise discards it, so the task
+     * restarts from byte 0. Not updated when the task is no longer paused (or the call
+     * failed), so the caller falls back to [replaceStaleTask].
+     */
+    private fun repointStaleTask(
+        taskId: String,
+        url: String,
+        headers: Map<String, String>,
+        expectedTotalBytes: Long,
+    ): Repoint = try {
+        val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("task_id", taskId)
+            put("download_url", url)
+            put("request_headers", JSONObject(headers))
+            if (expectedTotalBytes > 0) put("expected_total_bytes", expectedTotalBytes)
+        }
+        val parsed = parseJsonResponse(ExpoRustBridgeModule.nativeUpdateDownloadTaskSource(params.toString()))
+        val data = parsed["data"] as? Map<*, *>
+        val updated = parsed["success"] == true && data?.get("updated") == true
+        val restarted = updated && data?.get("restarted") == true
+        when {
+            restarted -> Log.w(TAG, "Re-pointed paused task $taskId at a fresh download URL; its partial " +
+                "file couldn't be proven to be the same object, so it restarts from 0")
+            updated -> Log.d(TAG, "Re-pointed paused task $taskId at a fresh download URL; keeping its partial file")
+            else -> Log.w(TAG, "Couldn't re-point task $taskId: ${parsed["error"] ?: "no longer paused"}")
+        }
+        Repoint(updated, restarted)
+    } catch (e: Exception) {
+        Log.w(TAG, "Couldn't re-point task $taskId: ${e.message}")
+        Repoint(updated = false, restarted = false)
+    }
+
     /**
      * Remove a stale task (and its partial file) so a fresh one can take its file. Throws
      * when it can't be removed: two tasks for one file is what [findActiveTaskForFile]
-     * exists to prevent.
-     *
-     * With a Rust call that re-points a task at a new URL and headers, this would keep the
-     * bytes instead (resume revalidates them against the `.meta` sidecar anyway).
+     * exists to prevent. Used only when [repointStaleTask] can't keep the task.
      */
     private fun replaceStaleTask(asin: String, taskId: String) {
         val params = JSONObject().apply {
@@ -859,7 +974,9 @@ class DownloadOrchestrator(
                 if (accountId != null) {
                     LicenceBackoff.classify(errorCode, error)?.let { recordRefusal(accountId, asin, it, error) }
                 }
-                throw Exception(explainLicenceFailure(asin, parsedLicense["not_entitled"] == true, error))
+                throw Exception(
+                    explainLicenceFailure(asin, accountJson, errorCode, parsedLicense["not_entitled"] == true, error)
+                )
             }
             clearLicenseThrottled(accountJson)
             if (accountId != null) clearRefusal(accountId, asin)
@@ -901,7 +1018,7 @@ class DownloadOrchestrator(
             }
             enqueuePlan(
                 asin, title, DownloadPlan(listOf(part), embedMetadata = true), outputDirectory,
-                folderChecked = true, automatic = automatic,
+                folderChecked = true, automatic = automatic, expectedTotalBytes = totalBytes,
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue book", e)
@@ -1055,31 +1172,21 @@ class DownloadOrchestrator(
     }
 
     /** Remaining cooldown in ms after Audible throttled this account's licences, or 0. */
-    private fun licenseCooldownRemainingMs(accountJson: String?): Long {
-        val until = prefs.getLong(throttleKey(accountJson), 0L)
-        val remaining = until - System.currentTimeMillis()
-        return if (remaining > 0) remaining else 0L
-    }
+    private fun licenseCooldownRemainingMs(accountJson: String?): Long =
+        licenseCooldownRemainingMs(context, accountIdOf(accountJson))
 
     /** Record that Audible just throttled this account, starting the cooldown. */
     private fun recordLicenseThrottled(accountJson: String?) {
         val until = System.currentTimeMillis() + LICENSE_THROTTLE_COOLDOWN_MS
-        prefs.edit().putLong(throttleKey(accountJson), until).apply()
+        val accountId = accountIdOf(accountJson)
+        // Under the normalised key only, so a legacy exact-case entry can't outlive it.
+        removeThrottle(prefs, accountId)
+        prefs.edit().putLong(LicenceThrottleKey.of(accountId), until).apply()
         Log.w(TAG, "Audible throttled licences; pausing download requests for ${LICENSE_THROTTLE_COOLDOWN_MS / 60000} minutes")
     }
 
     /** A cleared throttle: the last request went through, so stop holding books back. */
-    private fun clearLicenseThrottled(accountJson: String?) {
-        if (prefs.contains(throttleKey(accountJson))) {
-            prefs.edit().remove(throttleKey(accountJson)).apply()
-        }
-    }
-
-    /**
-     * Throttling is per Audible customer, so key the cooldown by account when the id is
-     * available and fall back to a shared key when it isn't.
-     */
-    private fun throttleKey(accountJson: String?): String = throttleKeyFor(accountIdOf(accountJson))
+    private fun clearLicenseThrottled(accountJson: String?) = removeThrottle(prefs, accountIdOf(accountJson))
 
     /** Hold [asin] back from auto-download after a refusal of [kind], doubling the wait. */
     private fun recordRefusal(accountId: String, asin: String, kind: RefusalKind, reason: String) {
@@ -1106,12 +1213,6 @@ class DownloadOrchestrator(
             prefs.edit().remove(key).apply()
             Log.d(TAG, "Cleared the licence refusal record for $asin")
         }
-    }
-
-    /** The message shown while a cooldown is in effect. */
-    private fun throttleMessage(remainingMs: Long): String {
-        val minutes = ((remainingMs + 59_999) / 60_000).coerceAtLeast(1)
-        return "Audible is throttling downloads for this account. Try again in about $minutes minute${if (minutes == 1L) "" else "s"}."
     }
 
     /**
@@ -2959,9 +3060,10 @@ class DownloadOrchestrator(
     }
 
     /**
-     * Store conversion keys in the database for retry capability
+     * Store conversion keys (and the output folder) on [taskId] for the finalize and retry
+     * steps. True when Rust stored them; a refusal or a failed call is logged and false.
      */
-    private fun storeConversionKeysInDb(taskId: String, aaxcKey: String, aaxcIv: String, outputDirectory: String) {
+    private fun storeConversionKeysInDb(taskId: String, aaxcKey: String, aaxcIv: String, outputDirectory: String): Boolean =
         try {
             val params = JSONObject().apply {
                 put("db_path", dbPath)
@@ -2970,12 +3072,18 @@ class DownloadOrchestrator(
                 put("aaxc_iv", aaxcIv)
                 put("output_directory", outputDirectory)
             }
-            ExpoRustBridgeModule.nativeStoreConversionKeys(params.toString())
-            Log.d(TAG, "Stored conversion keys for task $taskId")
+            val envelope = JSONObject(ExpoRustBridgeModule.nativeStoreConversionKeys(params.toString()))
+            if (envelope.optBoolean("success")) {
+                Log.d(TAG, "Stored conversion keys for task $taskId")
+                true
+            } else {
+                Log.e(TAG, "Failed to store conversion keys for task $taskId: ${envelope.optString("error")}")
+                false
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to store conversion keys: ${e.message}")
+            Log.e(TAG, "Failed to store conversion keys for task $taskId: ${e.message}")
+            false
         }
-    }
 
     /**
      * Find the task ID for an ASIN from the database

@@ -259,9 +259,11 @@ class ExpoRustBridgeModule : Module() {
      * @param dbPath The path to the SQLite database file
      * @param accountJson JSON string containing account info (access_token, locale, etc.)
      * @param page The page number to fetch (1-indexed)
+     * @param marketplace The store to scan, as a country code (`"uk"`): one of the account's
+     *   extra marketplaces. Null scans the account's home store.
      * @return Promise resolving to Map with sync results including has_more flag
      */
-    AsyncFunction("syncLibraryPage") { dbPath: String, accountJson: String, page: Int, importPlusTitles: Boolean? ->
+    AsyncFunction("syncLibraryPage") { dbPath: String, accountJson: String, page: Int, importPlusTitles: Boolean?, marketplace: String? ->
       try {
         // Audible-only. nativeSyncLibraryPage is the Audible sync with options (the generic
         // provider dispatcher has none); same token check, same result shape.
@@ -273,6 +275,7 @@ class ExpoRustBridgeModule : Module() {
           put("account_json", accountJson)
           put("page", page)
           put("import_plus_titles", importPlus)
+          if (!marketplace.isNullOrBlank()) put("marketplace", marketplace)
         }
         val result = nativeSyncLibraryPage(params.toString())
         val parsed = parseJsonResponse(result)
@@ -395,6 +398,53 @@ class ExpoRustBridgeModule : Module() {
         mapOf("success" to false, "error" to "Remove from library error: ${e.message}")
       }
     }
+
+    // ---- Extra Audible marketplaces (upstream 14.0.0 #1983) ----
+
+    // Ask the other stores of the account's kind whether they hold titles for this login.
+    // Returns {marketplaces: [{country_code, name, outcome, title_count, claimed_by, error}]}.
+    // Each ask is a library request, so it is refused during the account's licence cooldown
+    // (error_code `license_throttled`): Rust can't see that cooldown, it lives in prefs here.
+    AsyncFunction("probeMarketplaces") { dbPath: String, accountId: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val cooldown = DownloadOrchestrator.licenseCooldownRemainingMs(context, accountId)
+        if (cooldown > 0) {
+          val minutes = DownloadOrchestrator.cooldownMinutes(cooldown)
+          mapOf<String, Any?>(
+            "success" to false,
+            "error_code" to "license_throttled",
+            "error" to "Audible is limiting requests for this account, so other marketplaces " +
+              "can't be checked now. Try again in about $minutes minute${if (minutes == 1L) "" else "s"}.",
+          )
+        } else {
+          val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("account_id", accountId)
+          }
+          parseJsonResponse(nativeProbeMarketplaces(params.toString()))
+        }
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Marketplace check error: ${e.message}")
+      }
+    }
+
+    // Replace the account's extra stores. `codesJson`: a JSON array of country codes.
+    // Returns {additional_marketplaces} (canonical, home dropped); a store another account
+    // of the same login scans fails with error_code `marketplace_claimed`.
+    AsyncFunction("setAccountMarketplaces") { dbPath: String, accountId: String, codesJson: String ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+          put("marketplaces", JSONArray(codesJson))
+        }
+        parseJsonResponse(nativeSetAccountMarketplaces(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Save marketplaces error: ${e.message}")
+      }
+    }
+    // ---- end extra marketplaces ----
     // ---- end paged-sync / token / library-removal block ----
 
     // `optionsJson` carries provider-specific download settings, e.g. Libro.fm's
@@ -3146,6 +3196,9 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeMarkAbsentAfterSync(paramsJson: String): String
     @JvmStatic external fun nativeEnsureValidToken(paramsJson: String): String
     @JvmStatic external fun nativeRemoveFromAudibleLibrary(paramsJson: String): String
+    // Extra Audible marketplaces of an account
+    @JvmStatic external fun nativeProbeMarketplaces(paramsJson: String): String
+    @JvmStatic external fun nativeSetAccountMarketplaces(paramsJson: String): String
     // Multi-provider generic dispatchers (crate::providers)
     @JvmStatic external fun nativeProviderLogin(paramsJson: String): String
     @JvmStatic external fun nativeProviderSyncLibraryPage(paramsJson: String): String
@@ -3184,6 +3237,7 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeCancelDownload(paramsJson: String): String
     @JvmStatic external fun nativeUpdateDownloadTaskStatus(paramsJson: String): String
     @JvmStatic external fun nativeStoreConversionKeys(paramsJson: String): String
+    @JvmStatic external fun nativeUpdateDownloadTaskSource(paramsJson: String): String
 
     // Account functions
     @JvmStatic external fun nativeSaveAccount(paramsJson: String): String

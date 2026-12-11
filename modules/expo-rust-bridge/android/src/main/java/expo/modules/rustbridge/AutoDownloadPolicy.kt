@@ -276,8 +276,8 @@ object DuplicateRequest {
         ADOPT,
         /**
          * Not watched and paused, asked for by the user: its URL may have expired, so it is
-         * replaced by a task for the fresh licence's URL. Costs the partial download until
-         * the Rust manager can re-point a task at a new URL.
+         * re-pointed at the fresh licence's URL, headers and keys and resumed, keeping the
+         * partial download (a fresh task replaces it only if it can't be re-pointed).
          */
         REPLACE,
     }

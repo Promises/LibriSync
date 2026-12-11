@@ -8,9 +8,14 @@ Android Kotlin engine, the TS app) and, where noted, the server's `pipeline`.
 | Libation (`references/Libation`) | `2c882e8` v12.5.4, 2025-09-30 | **`449fcc0a`** v14.3.0-rc.3 (+version bump), 2026-12-04 |
 | AudibleApi (`references/AudibleApi`) | `7789bd4`, 2025-08-20 | **`33be801`** v14.1.4, 2026-12-04 |
 
-Triaged 2026-12-11 at `92f7543`; status re-verified 2026-12-11 at `931f95d` (every
-non-N/A row re-checked against the code; evidence now cites current lines). **Triaged is
-not the same as at parity**: the MISSING/PARTIAL rows are open work (see *Remaining*).
+Triaged 2026-12-11 at `92f7543`; status re-verified 2026-12-11 at `931f95d`, and again
+2026-12-11 at **`c88f112`** after an independent audit and the three commits that fixed
+what it found (every disputed row and every row those commits touch re-checked against the
+code; see *Independent audit*). **Triaged is not the same as at parity**: the
+MISSING/PARTIAL rows are open work (see *Remaining*). **The app and rust-core are not the
+running server**: the server's committed `main` still pins rust-core `1b27c56`; rows that
+say "server: pending pin bump" are done here and on the server's uncommitted branch
+`feat/core-parity-14x`, not in any released server.
 
 Next time: `git -C references/Libation log --no-merges 449fcc0a..origin/master` (and the
 same from `33be801` in AudibleApi) is the new range. Triage only that.
@@ -19,7 +24,8 @@ same from `33be801` in AudibleApi) is the new range. Triage only that.
 
 - **N/A** — doesn't apply to our architecture: desktop UI, .NET/EF/Serilog plumbing,
   installers, upgrader, docs site, CI, CLI-only, Lucene search, token-at-rest encryption of
-  desktop files, parallel process queue, PDFs (we don't download them), Widevine (deferred).
+  desktop files, parallel process queue, PDFs (PDF download not implemented — owner
+  decision pending), Widevine (deferred).
 - **HAVE** — we do the equivalent (evidence cited).
 - **MISSING** / **PARTIAL** — applies to us; open port work.
 - **DIVERGED** — deliberately different. The big ones: iPhone 4.60 registration instead of
@@ -33,17 +39,27 @@ same from `33be801` in AudibleApi) is the new range. Triage only that.
 
 | Batch | Commits | N/A | HAVE | MISSING | PARTIAL | DIVERGED | SUPERSEDED |
 |---|---|---|---|---|---|---|---|
-| AudibleUtilities | 82 | 57 | 20 | 0 | 2 | 3 | 0 |
+| AudibleUtilities | 82 | 55 | 23 | 0 | 1 | 3 | 0 |
 | AudibleApi | 81 | 64 | 10 | 0 | 0 | 6 | 1 |
-| AaxDecrypter / FileLiberator | 71 | 41 | 17 | 1 | 0 | 12 | 0 |
-| DtoImporter / DataLayer / ApplicationServices | 64 | 53 | 10 | 0 | 0 | 1 | 0 |
+| AaxDecrypter / FileLiberator | 71 | 41 | 18 | 0 | 1 | 11 | 0 |
+| DtoImporter / DataLayer / ApplicationServices | 64 | 52 | 10 | 0 | 1 | 1 | 0 |
 | FileManager / LibationFileManager | 125 | 98 | 9 | 0 | 0 | 17 | 1 |
 | AppScaffolding / LibationCli / repo infra | 171 | 169 | 2 | 0 | 0 | 0 | 0 |
-| Desktop UI / tests / docs paths only | 366 | 353 | 7 | 0 | 0 | 4 | 2 |
-| **Total** | **960** | **835** | **75** | **1** | **2** | **43** | **4** |
+| Desktop UI / tests / docs paths only | 366 | 352 | 9 | 0 | 0 | 3 | 2 |
+| **Total** | **960** | **831** | **81** | **0** | **3** | **41** | **4** |
 
-At `92f7543` the totals were 840 / 20 / 24 / 30 / 42 / 4. Counted mechanically from the
-per-commit tables; every sha in the range appears exactly once.
+At `92f7543` the totals were 840 / 20 / 24 / 30 / 42 / 4; at `931f95d` 835 / 75 / 1 / 2 /
+43 / 4. Counted mechanically from the per-commit tables against the batch lists; every sha
+in the range appears exactly once. HAVE means app + rust-core; for the server see the
+header note.
+
+Eight rows changed status at `c88f112`, all from the audit and its fixes: 8f56046a
+(N/A→HAVE, season import), e9e56182 (N/A→HAVE) and ad590326 (DIVERGED→HAVE, disk-full
+queue halt), 742e58d2 (N/A→HAVE, masked ids), 178b7ee1 (PARTIAL→HAVE, copyright),
+4bd7796f (MISSING→HAVE, asset-unavailable classification), 7dfdc068 (DIVERGED→PARTIAL,
+`AUDIBLE_ACR`/`AUDIBLE_LOCALE` in the pipeline only), a6d637c7 (N/A→PARTIAL, server ABS URL
+on the branch). About 50 more kept their status with new evidence (server caveats, the PDF
+reason, current lines).
 
 Batches were assigned by the first matching directory in the order above, so each commit
 appears exactly once. The "UI only" batch was still read for behaviour (process-queue logic,
@@ -52,6 +68,55 @@ tests that document core fixes).
 Five N/A rows changed on re-check, all because of later owner decisions, not triage errors:
 6ca78b04 (case-insensitive ids), 336a01db, d926b8b9, 9c51b695 (multi-marketplace) are now
 HAVE, and 4a138bb4 (SQLite CVE bump) is DIVERGED.
+
+## Independent audit (2026-12-11)
+
+An independent, read-only audit ([`.claude/upstream-audit.md`](../../.claude/upstream-audit.md),
+a local file, git-ignored and not in the repo) re-triaged the same range (Libation
+`2c882e8..449fcc0a`, AudibleApi `7789bd4..33be801`, 960 non-merge commits) from scratch at
+`931f95d` and the server's `main` (`a7e8858`, pinning rust-core `1b27c56`). It bucketed
+every commit by the directories it touches, had six parallel auditors give each sha a
+verdict with file:line evidence against Android Kotlin, rust-core, the pipeline and the
+server's `src/`, read each bucket's whole-range diff to catch behaviour that came in
+through merges, and re-read the code behind every Medium-or-higher finding; the ledger
+was read only after its findings were settled. Nothing was run live. It reported **27
+findings** (9 Medium, 4 Low–Medium, 14 Low; none Critical/High at app HEAD, finding 1 High
+for server users) and disputed 20-odd ledger rows. `b2af6a2` (rust-core), `ff7c527`
+(Android) and `c88f112` (app) fixed them; the server's share is on its uncommitted branch.
+
+| # | Finding (severity) | Status now |
+|---|---|---|
+| 1 | Server lags the core on nearly every ported fix; no absent marking or absent filter in sync/back-fill; `BookMeta.copyright` missing (Medium; High for server users) | **Server branch** `feat/core-parity-14x`, uncommitted: `scan_stores` + `begin_paged_sync`/`mark_absent_after_paged_sync` (`src/sync.rs:331-421`), absent and not-downloadable filters (`src/backfill.rs:34-36`, `src/sync.rs:625-626`), `copyright` (`src/books.rs:465`), migration-13 re-point (`src/db.rs`, `repoint_merged_accounts`), Marketplaces API. Core fixes reach it only at the pin bump. **Open until merged and released** |
+| 2 | Podcast season nodes imported as downloadable episodes (Medium) | Fixed `b2af6a2` |
+| 3 | Android: a throttle rescued by the AAX fallback is invisible (Medium) | Fixed `b2af6a2` (JNI carries `throttled_fallback`) + `ff7c527` (auto-download-only cooldown, one sign-in-again hint, cooldowns per Amazon customer). Activation bytes still not cached per account: **open** (Low) |
+| 4 | Android: full disk not caught before the licence, and doesn't stop the queue (Medium) | Fixed `ff7c527` |
+| 5 | Copyright invented and overriding the file's own (Medium) | Fixed `b2af6a2` (pipeline) + `ff7c527` (Android) |
+| 6 | Server: signing in again doesn't clear denials or the cooldown (Medium) | **Server branch** (`forget_licence_refusals`, `src/accounts.rs:455`, `src/login.rs:164`) |
+| 7 | `deregister_device` calls an endpoint no reference client uses (Medium) | Fixed `b2af6a2` (`POST /auth/deregister`, `deregister_all_existing_accounts: false`, `api/auth.rs:2641-2684`); **unverified live**; reaches the server at the pin bump |
+| 8 | Background workers serve only the first Audible account (Medium) | Fixed `ff7c527` |
+| 9 | Sable / `acr:null`: primary error lost, no deferral, no explanation (Medium-Low) | Fixed `b2af6a2` + `ff7c527`. Server: the branch's `classify` (`src/executor.rs:63-70`) maps `license_asset_unavailable` to `Other`, so no title backoff there: **open** |
+| 10 | Strict catalogue parsing drops episodes and blames Audible (Low–Medium) | Fixed `b2af6a2` |
+| 11 | PDF supplements never downloaded (Low–Medium) | **Open**: PDF download not implemented — owner decision pending |
+| 12 | Re-registering loses extra marketplaces; UI contradicts itself (Low–Medium) | Fixed `c88f112` (in-place Sign In Again; banner and licence text agree) |
+| 13 | No re-registration state for a 401 that survives a refresh (Low–Medium) | Fixed `ff7c527` (three runs in a row, by `http_status`) + `b2af6a2` (`http_status` in JNI envelopes) |
+| 14 | Short 206 costs a backoff; missing total accepted (Low) | Fixed `b2af6a2` (missing total still accepted when no size is known anywhere, i.e. non-Audible stores) |
+| 15 | Android cover file unchecked (Low) | Fixed `ff7c527` |
+| 16 | Sentinel episode numbers can wrap; no `sequence` fallback (Low) | Fixed `b2af6a2` |
+| 17 | Single-line / escaped PEM fails (Low) | Fixed `b2af6a2` |
+| 18 | Locale fail-closed incomplete (Low) | Fixed `b2af6a2` |
+| 19 | AAX fallback only on a 200 "Denied" (Low) | Fixed `b2af6a2` |
+| 20 | No `AUDIBLE_ACR` / `AUDIBLE_LOCALE` tags; MP3 lacks subtitle/language (Low) | Pipeline fixed `b2af6a2`; Android's Kotlin Audible path: **open** (closes with the `enqueueProviderBook` move) |
+| 21 | Supplement state drifts from f0d34409 (Low) | Fixed `b2af6a2` |
+| 22 | Full-sync `mark_absent_books` over-counts (Low) | Fixed `b2af6a2` |
+| 23 | Server ABS URL handling (Low) | **Server branch** (`normalize_abs_url`, `src/notify.rs:667`) |
+| 24 | Account ids and emails in logs and reports (Low) | Fixed `b2af6a2` (core logs) + `c88f112` (app sync report); **server branch** (`src/logging.rs:219`) |
+| 25 | Podcast file names have no length cap (Low) | Fixed `b2af6a2` |
+| 26 | Language / locale handling (Low) | Fixed `b2af6a2` (`Books.locale` is the store, language normalised, episode update keeps picture/date) |
+| 27 | Dead code with known-bad behaviour (Low) | Fixed: `file/scanner.rs`, `api/signin_cookies.rs`, `download/stream.rs` deleted (`b2af6a2`); `tasks/DownloadWorker.kt`, `prepareSignIn` deleted (`ff7c527`) |
+
+The audit's advice not to port AudibleApi's `getAllCodecsAsync` change from 9b89092 (at
+`33be801` it throws or never returns the codecs, so upstream's own AAX workaround is dead
+code) stands: our `aax_workaround_url` is unchanged.
 
 ## Port list
 
@@ -79,10 +144,12 @@ but the ledger's evidence described the code *before* them; they are counted her
   deliberately narrower); per-title refusal backoff in auto-download (824ff10d, 854cb280);
   disk quota counts as disk full (b9490966); Plus refusals explained (b694e319).
 - **Metadata and tags** (`1e1740f`, `4b310a3`): descriptions flattened from HTML at import
-  (bc72aad3, 272241be); `product_details` + `Books.copyright` in the pipeline (178b7ee1,
-  core and server only); version-matched content metadata and its chapters in the plan
-  (0fa5c4eb, 6d315bb, server only); chapters under 3 s merged before the MP3 split, both
-  engines (068f3731).
+  (bc72aad3, 272241be); `product_details` + `Books.copyright` (178b7ee1; the file's own
+  line wins, both engines since `b2af6a2`/`ff7c527`); version-matched content metadata and
+  its chapters in the plan (0fa5c4eb, 6d315bb; core plan only, not Android); chapters under
+  3 s merged before the MP3 split, both engines (068f3731).
+- **After the independent audit** (`b2af6a2`, `ff7c527`, `c88f112`): see the findings
+  table under *Independent audit*.
 - **Library sync and data** (`1e1740f`, `20b876e`, `8ebb3d3`): paged-sync absent marking by
   sync generation, only after a complete sync (94cf665b, 240454ef), plus the absent rule for
   future releases and Plus titles without an active plan; `IncludedUntil` as
@@ -101,42 +168,54 @@ but the ledger's evidence described the code *before* them; they are counted her
 
 ### Remaining
 
-- **Android copyright tag** (178b7ee1): `DownloadOrchestrator.kt:1834-1839` still writes a
-  made-up `©year publisher;(P)year publisher`, falling back to a hardcoded year `"2024"`
-  when the book has no date. `copyright` is already in the book JSON
-  (`jni_bridge.rs:1695`) but the metadata map (`DownloadOrchestrator.kt:~2893`) doesn't
-  carry it. Prefer it, and write nothing when neither is known, as `pipeline/args.rs:94-104`
-  does.
-- **Android version-matched chapters** (0fa5c4eb): Android's Audible download builds its own
-  AaxcPart in Kotlin, so it never fetches the licensed version's content metadata and keeps
-  the file's embedded chapters. Closes when Audible moves onto `enqueueProviderBook` (see
-  follow-ups).
-- **Widevine-only titles** (4bd7796f, deferred with Widevine): classify licence error
-  `000307` with `acr: null` as its own error code so the app says "not available in a
-  format LibriSync can download". Cheap; doesn't need Widevine.
+- **Android version-matched chapters and provenance tags** (0fa5c4eb, 7dfdc068): Android's
+  Audible download builds its own AaxcPart in Kotlin (`DownloadOrchestrator.enqueueBook`),
+  so it never fetches the licensed version's content metadata (keeps the file's embedded
+  chapters) and writes no `AUDIBLE_ACR` / `AUDIBLE_LOCALE`. Both close when Audible moves
+  onto `enqueueProviderBook` and the core plan.
+- **PDF supplements** (audit #11; 54485c08, e97c6825 and the other PDF rows): PDF download
+  not implemented — owner decision pending. If wanted: carry `pdf_url` from the
+  audiobook's own licence (no second licence request), save beside the book after a `%PDF`
+  check, record "no supplement" instead of retrying. `pdf_url`/`pdf_status` are already
+  synced correctly (f0d34409).
+- **The running server has none of this round** (audit #1): see *Known follow-ups* for the
+  pin-bump steps. Rows marked "server: pending pin bump" stay open for server users until
+  that release.
+- **Server: `license_asset_unavailable` isn't backed off** (4bd7796f, 824ff10d): the
+  branch's `classify` (`librisync-server/src/executor.rs:63-70`) maps it to `Other`, so an
+  `acr:null` title is retried at the ordinary pace. Map it to a title backoff (6 h → 7 d)
+  before the pin bump lands.
+- **Server ABS URL normalisation** (a6d637c7): on the branch only.
 
 ### Known follow-ups not from upstream
 
-- **Server, at its next rust-core pin bump:**
-  - `SyncStats` (`notes`, `marketplace`), `DownloadPlan` (`chapters_from`) and `BookMeta`
-    (`copyright`) gained fields: server struct literals need them or
-    `..Default::default()`.
-  - Migrations 10–15 run on the attached core DB. Migration 13 merges case-duplicate
-    accounts; the server must re-point its own tables (keyed by account id in `server.db`)
-    the same way.
-  - Sync loop: use `Provider::scan_stores` / `sync_library_page_in` so multi-marketplace
-    accounts scan every store, and bracket syncs with `begin_paged_sync` /
-    `mark_absent_after_paged_sync` (absent marking otherwise still never runs there).
-  - `BookMeta.copyright` should be filled from `Books.copyright`.
+- **Server pin bump** (branch `feat/core-parity-14x` in
+  `~/Documents/projects/librisync-server`, all uncommitted). The branch already has the
+  struct fields (`BookMeta.copyright`), the migration-13 re-point of `server.db`
+  (`repoint_merged_accounts`, `src/db.rs`), the multi-store sync loop bracketed by
+  `begin_paged_sync` / `mark_absent_after_paged_sync`, the absent and not-downloadable
+  filters in back-fill and new-book download, clearing refusals on re-registration,
+  the Marketplaces API and UI, masked log ids and ABS URL normalisation. Steps:
+  1. Commit and push this repo's core (`c88f112` or later) to `main`.
+  2. In the server, set the `rust-core` `rev` in `Cargo.toml` to that commit and **delete
+     the temporary `[patch."https://github.com/Promises/LibriSync"]` path override**.
+  3. `cargo update -p rust-core`, `cargo test`, web build; fix `classify` (above).
+  4. Commit the branch, PR, merge, tag `vX.Y.Z` there (never here).
+  5. Upgrade the deployments (back up `config/*.db` first: migrations 10–15 and the
+     case-merge run on first start).
 - **iOS:** `ios_bridge.rs` has no mirrors for any of the new functions (`ensureValidToken`,
   `beginPagedSync`, `markAbsentAfterSync`, `removeFromAudibleLibrary`,
-  `probeMarketplaces`, `setAccountMarketplaces`, …).
-- **Live verification still needed:** whether Audible sends `Total-Count` (page 1 of a sync
-  notes it either way); cross-store requests (library, licence) from the iPhone
-  registration; the Remove-Plus `DELETE`; and device testing of all of the above.
-- **Android Audible downloads** still build their own `AaxcPart` in Kotlin
-  (`DownloadOrchestrator.enqueueBook`) instead of going through `AnyProvider`'s plan, which
-  is why the two Android gaps under *Remaining* exist.
+  `probeMarketplaces`, `setAccountMarketplaces`, `throttled_fallback`, …).
+- **Live verification still needed:** `POST /auth/deregister` (audit #7; no caller in the
+  app, the server's remove/re-login paths use it); whether Audible sends `Total-Count`;
+  cross-store requests (library, licence) from the iPhone registration; the Remove-Plus
+  `DELETE`; and on a device: Sign In Again, the storage pre-flight and disk-full queue halt,
+  the rescued-throttle cooldown and hint, the three-runs 401 notice, multi-account worker
+  rotation, the cover checks and the copyright choice.
+- **Activation bytes are not cached per account** (audit #3, Low): every AAX fallback
+  fetches them again. Bounded now that a rescued throttle stops auto-download.
+- **Android Audible downloads** still build their own `AaxcPart` in Kotlin instead of going
+  through `AnyProvider`'s plan, which is why the Android gaps under *Remaining* exist.
 
 ### Deferred: Widevine (decided 2026-12-11 — not now, revisit later)
 Audible's third DRM scheme (DASH + Google Widevine), alongside AAX and AAXC. Upstream uses
@@ -152,9 +231,9 @@ profile cannot use Widevine" — ours is iPhone), and a port of
 kind of DRM removal than AAXC, so it's a Play-policy / Amazon-ToS decision before an
 engineering one.
 
-Cheap first step when picked up: detect Widevine-only titles (licence error `000307` with
-`acr: null`) as their own error code, so the app says "not available in a format LibriSync
-can download" instead of a generic licence failure (4bd7796f).
+The cheap first step is done (`b2af6a2`/`ff7c527`, 4bd7796f): Widevine-only and other
+`acr: null` titles are `license_asset_unavailable`, explained in the app and backed off
+6 h → 7 d by auto-download (server: not yet, see *Remaining*).
 
 ### G. Found while checking (pre-existing, not from an upstream commit in range)
 - FIXED (1e1740f): `prune_removed_episodes` (`api/library.rs:1375`) used to delete `Books`
@@ -173,11 +252,17 @@ can download" instead of a generic licence failure (4bd7796f).
 - MOSTLY FIXED: the local, git-ignored CLAUDE.md now says the client sends
   `x-amz-access-token`, but its "Library sync" section still says "we never read headers"
   and "consequences of having no total so far", which 20b876e made stale.
+- FIXED (`b2af6a2`, `ff7c527`): the pre-existing gaps the independent audit found outside
+  any upstream commit: `deregister_device` used an endpoint no reference client uses (#7),
+  background workers served only the primary Audible account (#8), language/locale
+  handling (#26), and dead code carrying already-fixed upstream bugs (#27). The
+  `client.rs` comment that called `A10KISP2GWF0E4` our registration type is corrected
+  (`api/client.rs:226`).
 
 ## Per-commit ledger
 
 Evidence paths are relative to `native/rust-core/src/` unless they start with `src/` (TS)
-or `modules/`. Kotlin files live under
+or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-server repo. Kotlin files live under
 `modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/`.
 
 
@@ -187,7 +272,7 @@ or `modules/`. Kotlin files live under
 |---|---|---|---|---|
 | f98adef9 | 2025-11-03 | Update Dependencies | N/A | NuGet version bumps only |
 | 7507044b | 2025-11-04 | Improve detection and logging of download capabilities | N/A | Checks Widevine support before use, plus Serilog logging. Our Widevine is a stub (`crypto/widevine.rs`, 210 lines, no CDM path) |
-| 0fa5c4eb | 2025-11-04 | Request metadata for the audiobook version being downloaded (#1261) | PARTIAL | Server pipeline HAVE (1e1740f): the plan asks for the licensed version's metadata (`providers/audible.rs:76-90`; `api/content.rs:222-245` `ContentVersion` sends `acr`/`drm_type`/`file_version`) and uses its chapters when `content_reference` matches (`providers/audible.rs:198`). Android MISSING: its Audible path builds its own AaxcPart in Kotlin and keeps the decrypted file's embedded chapters (see *Known follow-ups*) |
+| 0fa5c4eb | 2025-11-04 | Request metadata for the audiobook version being downloaded (#1261) | PARTIAL | Core HAVE (1e1740f): the plan asks for the licensed version's metadata (`providers/audible.rs:76`; `ContentVersion`, `api/content.rs:286`) and uses its chapters only when `content_reference` matches (`providers/audible.rs:216-217`). Android MISSING: its Audible path builds its own AaxcPart in Kotlin and keeps the file's embedded chapters (see *Remaining*). server: pending pin bump (branch feat/core-parity-14x) |
 | e8c911e6 | 2025-11-16 | Improve management and validation of Libation settings | N/A | Desktop settings/LibationFiles plumbing |
 | fde78f41 | 2025-11-20 | Update to .NET 10 | N/A | Framework/solution bump |
 | dfbc5ec9 | 2025-11-21 | Use the new `field` keyword where appropriate. | N/A | C# refactor, no behaviour change |
@@ -196,7 +281,7 @@ or `modules/`. Kotlin files live under
 | 368e6952 | 2025-12-02 | Allow users to shoose whether Libation imports Audible Plus titles. | HAVE | 20b876e/4b310a3/8ebb3d3: `import_plus_titles` sync option, default on (`api/library.rs:848-905`); Settings → Import Audible Plus Titles; `LibrarySyncWorker.kt:118,285` and `runPagedSync` pass it |
 | 0303db15 | 2025-12-06 | update audibleapi | N/A | AudibleApi version bump (AudibleApi changes are triaged in their own batch) |
 | e850465e | 2025-12-29 | Add more null safety | N/A | Nullable annotations, no behaviour change |
-| 09e610fe | 2025-12-31 | Sanitize contributor names (#1518) | HAVE | 1e1740f: null entries and blank-named people are dropped before import (`api/library.rs:91`, `:343-347`) |
+| 09e610fe | 2025-12-31 | Sanitize contributor names (#1518) | HAVE | 1e1740f: null entries and blank-named people are dropped before import (`api/library.rs:91`, `:343-347`). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 804bac5c | 2026-01-07 | Add LibraryBook.IsAudiblePlus property | HAVE | `Books.is_ayce` written on create and update (`api/library.rs:2406`, `:2442`) and per account (`BookAccounts.is_ayce`, migration 14, `:2296-2299`) |
 | 6f7cd4d5 | 2026-01-08 | Fix narrators with null ASINs not importing (#1545 ) | HAVE | `Person.asin` is `Option` (`api/library.rs:695`), and contributors are keyed by name |
 | 79e2bca8 | 2026-01-12 | Update dependencies | N/A | Version bump |
@@ -228,43 +313,43 @@ or `modules/`. Kotlin files live under
 | fcefc27a | 2026-08-03 | Warn loudly when auto-creating a last-resort portable master key | N/A | Token-at-rest encryption |
 | e0d49b57 | 2026-08-05 | Encrypt-fail plaintext fallback | N/A | Token-at-rest encryption, docs |
 | 065118cf | 2026-08-07 | Fail fast on invalid Settings.json enums and broken Serilog structure ... | N/A | Desktop settings and Serilog |
-| a01fece2 | 2026-08-10 | bugfix #1925: stop library scans from silently dropping titles | HAVE | Omitted catalogue ASINs are re-requested one by one (`api/library.rs:1672-1731`); those still missing go into `SyncStats.notes` (`EpisodeImport::missing_notes`, `:2044`), shown in the sync report, not `eprintln!` |
-| 8f56046a | 2026-08-10 | test: cover episode-to-series linking and the drop it performs | N/A | Refactor plus tests of link-then-prune. We don't prune: episodes are imported from each parent's relationships (`api/library.rs:1178-1215`) |
+| a01fece2 | 2026-08-10 | bugfix #1925: stop library scans from silently dropping titles | HAVE | b2af6a2: catalogue parsing lenient (`[blank title]` placeholder `api/content.rs:734-736`, lenient `runtime_length_min` `:767`); unreadable episodes reported with their ASIN (`api/library.rs:1838-1872`), omitted ASINs still re-requested one by one; all in `SyncStats`, not `eprintln!` |
+| 8f56046a | 2026-08-10 | test: cover episode-to-series linking and the drop it performs | HAVE | b2af6a2 (was N/A; audit #2): only `child` + `episode` relationships are imported (`episode_children`, `api/library.rs:905-915`); `import_episode` refuses a season (`:2259`); season rows older versions stored are deleted by the page import (`:1750-1753`, `delete_imported_season_rows` `:940`) |
 | 4e6bba54 | 2026-08-10 | bugfix #1925: show orphaned episodes as standalone rows | HAVE | 1e1740f: an episode whose parent isn't in Books is listed as a top-level row (`storage/queries.rs:681-684`) |
 | 90856b29 | 2026-08-12 | Add single-instance guard and make SQLite WAL/SHM cleanup data-safe | N/A | Desktop single instance and WAL deletion. The account-id case fix is in 6ca78b04 |
 | 6ca78b04 | 2026-08-12 | Use Dinah.Core EqualsInsensitive for account id comparison | HAVE | Ported by owner decision (20b876e; was N/A): account lookups compare `COLLATE NOCASE` (`storage/accounts.rs:31`, `:170`, `:393`, `:529`), saves keep the stored spelling, migration 13 merges existing case-duplicates per provider. Matters for email-keyed stores (Libro.fm) |
 | 0f4cfac3 | 2026-08-16 | Name the account and the real cause when auto-scan pauses for a login | HAVE | `workers/AccountSignIn.kt:97-109` names the account and the cause: "needs to sign in again" (expired) vs "needs to sign in" (no credentials) |
 | 9afcb098 | 2026-08-16 | Keep account addresses out of the auto-scan pause log line | N/A | Masking in desktop log files; our ids are Amazon user ids, not emails |
 | 337cb316 | 2026-08-17 | Adopt Dinah.Core 10.2.2.1 and AudibleApi 11.0.0.1 | N/A | .NET SecretString adoption, version bump |
-| 625c0f23 | 2026-08-17 | Keep the account out of the failure that reports it | N/A | Serilog exception-destructuring leak, .NET-specific |
-| 742e58d2 | 2026-08-17 | Mask the account on the paths that do not go through an exception | N/A | Log masking policy (Serilog) |
+| 625c0f23 | 2026-08-17 | Keep the account out of the failure that reports it | N/A | Serilog exception-destructuring leak, .NET-specific; the masking itself is 742e58d2's row |
+| 742e58d2 | 2026-08-17 | Mask the account on the paths that do not go through an exception | HAVE | b2af6a2/c88f112 (was N/A; audit #24): account ids masked in core logs (`text.rs:79` `mask_account_id`) and in the app's sync report (`src/services/diagnostics.ts:56`, same scheme plus a short tag). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (branch: `src/logging.rs:219` `mask_id`) |
 | 9ea66dda | 2026-08-17 | Point at AudibleApi 11.0.2.1 | N/A | Version bump |
 | e6e8ba73 | 2026-08-17 | Upgrade to Dinah.Core 10.2.4.1 and AudibleApi 11.0.3.1 | N/A | Version bump |
 | fc973d4f | 2026-08-18 | Keep MaskedLogEntry out of AccountsSettings.json | N/A | Desktop settings-file serialization |
 | 71e8d8ee | 2026-08-19 | Adopt Dinah.Core 10.2.5.1 and AudibleApi 11.0.4.1 | N/A | Version bump |
-| 178b7ee1 | 2026-08-26 | feat(metadata): carry the publisher's copyright line from the API to the tag | PARTIAL | Core + server pipeline HAVE (1e1740f): `product_details` requested (`api/library.rs:220`), `Books.copyright` (migration 10, `:403`), preferred and normalised (`pipeline/args.rs:88-104`). Android MISSING: `DownloadOrchestrator.kt:1834-1839` still writes the made-up `©year publisher` line, with a hardcoded `"2024"` when the date is missing |
+| 178b7ee1 | 2026-08-26 | feat(metadata): carry the publisher's copyright line from the API to the tag | HAVE | Was PARTIAL. Core (b2af6a2): the source file's own `cprt` wins, the store line (`Books.copyright`, `product_details` `api/library.rs:220`) only fills a gap, normalised, never synthesised (`pipeline/args.rs:101-107`). Android (ff7c527): same rule in `CopyrightTag.choose` (`CopyrightTag.kt:17`, used at `DownloadOrchestrator.kt:2011`); no more `"2024"`. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (branch fills `BookMeta.copyright`, `src/books.rs:465`) |
 | bc72aad3 | 2026-08-26 | refactor(metadata): flatten Audible's HTML at the API boundary, not on read | HAVE | 1e1740f: `text::html_to_plain_text` (`text.rs:32`) at import (`api/library.rs:553-560`, used at `:2372` and `:2496`; store books `storage/queries.rs:1846`), so both engines and the UI get plain text. Existing rows are rewritten by the next sync |
 | 0c0b72cd | 2026-08-26 | Update AudibleApi to 11.0.5.1 and Dinah.Core.WindowsDesktop to 10.2.6.1 | N/A | Version bump |
-| 72927943 | 2026-08-26 | Let one account scan more than one marketplace | HAVE | 1dee710/ec89d17/931f95d: `Accounts.additional_marketplaces` (migration 15); a sync scans the home store plus ticked stores as one unit (`providers/mod.rs:253-259`, `MarketplaceScan.kt`, `LibrarySyncWorker.kt:130`) |
+| 72927943 | 2026-08-26 | Let one account scan more than one marketplace | HAVE | 1dee710/ec89d17/931f95d: `Accounts.additional_marketplaces` (migration 15); a sync scans the home store plus ticked stores as one unit (`providers/mod.rs:270` `scan_stores`, `MarketplaceScan.kt`); background workers serve every Audible account, rotating the start (ff7c527, `workers/AccountRotation.kt:20`; `LibrarySyncWorker.kt:111`, `TokenRefreshWorker.kt:65`, `tasks/AutoDownloadWorker.kt:210`). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (branch: `src/sync.rs:331`, Marketplaces API) |
 | 5b2c620b | 2026-08-26 | Add the marketplaces dialog to the accounts grid | HAVE | 931f95d: `src/components/MarketplacesCard.tsx` (probe on request, tick list, warning) in the Audible account details (`AudibleAccountDetails.tsx:190`). The mkb79 part is N/A |
 | 5268e0c3 | 2026-08-26 | Drop the registered marketplace from the extras on the way out too | HAVE | `canonical_extras` (`storage/accounts.rs:463`) keeps canonical country codes and drops the home store on every write |
 | 7538491f | 2026-08-26 | update dependencies | N/A | Version bump |
 | 19a86748 | 2026-08-30 | Update dependencies | N/A | Version bump |
 | 09be09bd | 2026-08-30 | Cull dead code. Simplify | N/A | Refactor (HtmlText switches from HtmlAgilityPack to regex, same output). It is covered by the bc72aad3 port |
-| 74a028ac | 2026-09-02 | Show a dialog when Audible throttles a download license. | HAVE | `license_throttled` (`error.rs:472-489`) gets a user message and a 1-hour cooldown (`DownloadOrchestrator.kt:49`, `:91`, `:1180`) |
-| 67b476ea | 2026-09-03 | Do not use Audible's sentinel episode numbers as podcast series order. | HAVE | 1e1740f: `usable_episode_number` nulls values `<0` or `>=1e9` at import (`api/library.rs:567`, `:594`) |
+| 74a028ac | 2026-09-02 | Show a dialog when Audible throttles a download license. | HAVE | `license_throttled` (`error.rs:489`) gets a user message and a 1-hour cooldown (`DownloadOrchestrator.kt:49`, `:1391`); a throttle the AAX fallback rescued now posts one sign-in-again notice (ff7c527, `DownloadOrchestrator.kt:1418`, `AccountSignIn.notifyRegistrationThrottled`) |
+| 67b476ea | 2026-09-03 | Do not use Audible's sentinel episode numbers as podcast series order. | HAVE | 1e1740f + b2af6a2: `usable_episode_number` (`api/library.rs:567`) nulls sentinels, no `as i32` wrap (`api/content.rs:122` `i32::try_from`), falls back to the relationship's `sequence` (`api/library.rs:586`, `plausible_integer` `:602`). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | f4dee947 | 2026-09-04 | Add an experimental device-registration setting ... | DIVERGED | We register as iPhone with no switch (CLAUDE.md "Known Audible inconsistency"; verified earlier: iPhone 4.60, 40-char serial) |
 | 70909a40 | 2026-09-05 | Update Dependencies | N/A | Version bump plus desktop UI |
 | aa829df2 | 2026-09-08 | log accounts changes | N/A | Serilog lines on account add/remove |
 | d1477a76 | 2026-09-12 | Remove PrivateAssets, PublicAssets from protobuf ref | N/A | csproj |
 | 74836114 | 2026-10-26 | Improve import/export from/to mkb79/Audible | N/A | audible-cli file import/export, not offered |
 | 12307cdb | 2026-10-26 | Increment Version | N/A | Version bump |
-| 3e40e0f2 | 2026-11-12 | feat: first-class account re-registration lifecycle with automatic throttling recovery | DIVERGED | We flag obsolete registrations already: `isLegacyAudibleRegistration` (`src/services/providers/audible.ts:58`) plus `LegacyAccountBanner`. We don't switch to Android + Widevine on a throttle: the iPhone profile and a 1-hour cooldown are deliberate (CLAUDE.md "Download licences: denials, and the throttle") |
-| 4a70c41f | 2026-11-12 | feat(auth): upgrade AudibleApi to 14.1.3 and support Bearer tokens with graceful legacy fallback | DIVERGED | We send the access token (`x-amz-access-token`, `api/client.rs:368`) and sign only the 2 endpoints that need it, by design (CLAUDE.md "Audible auth"). Legacy accounts are detected (`src/services/providers/audible.ts:58`, and `AudibleAccountDetails` treats a missing adp_token as legacy). Upstream now presents ADP + bearer on every request; see the AudibleApi batch |
+| 3e40e0f2 | 2026-11-12 | feat: first-class account re-registration lifecycle with automatic throttling recovery | DIVERGED | No switch to Android + Widevine on a throttle: the iPhone 4.60 profile and the cooldown are deliberate. The rest of the lifecycle is ported: in-place Sign In Again keeps the account row, library, downloads and extra marketplaces (c88f112, `src/screens/AccountsScreen.tsx:231-232`, `src/services/providers/audible.ts:281`); a throttle rescued by the AAX fallback sets an auto-download-only cooldown and one sign-in-again hint (ff7c527, `DownloadOrchestrator.kt:1186`, `:1418`, `LicenceThrottleKey.kt:52`); legacy registrations flagged (`src/services/providers/audible.ts:58`) |
+| 4a70c41f | 2026-11-12 | feat(auth): upgrade AudibleApi to 14.1.3 and support Bearer tokens with graceful legacy fallback | DIVERGED | We send the access token (`x-amz-access-token`, `api/client.rs:1193`) and sign only the 2 endpoints that need it, by design (CLAUDE.md "Audible auth"). Legacy accounts detected (`src/services/providers/audible.ts:58`). A 401 that survives a refresh three background runs in a row posts the sign-in notice (ff7c527, `workers/SignInRejection.kt:67`, `LibrarySyncWorker.kt:210`) |
 | b88d7998 | 2026-11-15 | fix(auth): re-check disk state in InteractiveLoginGate and sync tokens | N/A | Concurrency of desktop interactive-login dialogs over a shared settings file |
 | e5236c71 | 2026-11-16 | fix(auth): sync IdentityTokens before clearing RequiresReRegistration | N/A | Same desktop login-gate state sync |
 | 3eb22065 | 2026-11-16 | refactor(auth): use AudibleApiStorage.GetAccountsSettingsPersister by default ... | N/A | Refactor |
-| fb8b53cf | 2026-11-18 | fix: clear LicenseDenied deferrals on account re-registration ... | HAVE | 8ebb3d3: an Audible sign-in clears the account's cooldown and its titles' denials (`src/services/providers/audible.ts:256` → `DownloadOrchestrator.kt:102`) |
+| fb8b53cf | 2026-11-18 | fix: clear LicenseDenied deferrals on account re-registration ... | HAVE | 8ebb3d3: an Audible sign-in clears the account's cooldown and its titles' denials (`src/services/providers/audible.ts:287` → `DownloadOrchestrator.kt:118`); cooldowns keyed per Amazon customer (ff7c527, `LicenceThrottleKey.kt:41`). App HAVE; server: pending pin bump (branch feat/core-parity-14x) (branch: `forget_licence_refusals`, `src/accounts.rs:455`, called from `src/login.rs:164`) |
 | f61c1ecd | 2026-11-18 | test: cover manual re-registration and throttled device recovery deferral clearing | N/A | Tests plus an internal hook for fb8b53cf |
 | 614342a9 | 2026-12-04 | Update dependencies | N/A | Version bump |
 
@@ -273,13 +358,13 @@ or `modules/`. Kotlin files live under
 | sha | date | subject | status | evidence / what to port |
 |---|---|---|---|---|
 | b8679eb | 2025-10-23 | Update Android device details | DIVERGED | Android OAuth params, map-md cookie, 20-byte serial. We register as iPhone app 4.60 on the iOS login surface (`api/auth.rs:1214-1220` `amzn_audible_ios_*`, `:1636-1668`). Serial size later changed by dcb57e8 |
-| 6d315bb | 2025-11-04 | Add support to specify file versions for content metadata | HAVE | 1e1740f: `get_content_metadata_for(asin, Some(ContentVersion))` sends `acr`/`drm_type`/`file_version` (`api/content.rs:222-245`). Its use (chapters) is tracked on 0fa5c4eb |
+| 6d315bb | 2025-11-04 | Add support to specify file versions for content metadata | HAVE | 1e1740f: `get_content_metadata_for(asin, Some(ContentVersion))` sends `acr`/`drm_type`/`file_version` (`api/content.rs:286`). Its use (chapters) is tracked on 0fa5c4eb. Core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 7166e40 | 2025-11-04 | Update DevOps | N/A | CI/nuspec |
 | 55f0056 | 2025-11-04 | incr ver | N/A | version bump |
 | 27eaf12 | 2025-11-20 | Update to .NET 10 | N/A | framework bump |
 | ffb65a4 | 2025-11-20 | incr ver: 10.0.0.1 | N/A | version bump |
 | aa19d9e | 2025-11-22 | Make OAuth return_to domain always www.audible.tld. | DIVERGED | At master this applies only to the Android surface (RegistrationOptions.cs:50). The iOS surface keeps `www.amazon.tld/ap/maplanding` (RegistrationOptions.cs:42), which ours matches (`api/auth.rs:1208`) |
-| 90f776a | 2025-11-23 | Add initial sign-in cookies | N/A | By design: WebView sign-in sets no frc/map-md cookies (LoginScreen.tsx:75, already verified) |
+| 90f776a | 2025-11-23 | Add initial sign-in cookies | N/A | By design: WebView sign-in sets no frc/map-md cookies. The unused port (`api/signin_cookies.rs`, `nativeSignInCookies`, `prepareSignIn`) was deleted in b2af6a2/ff7c527 |
 | 361a14f | 2025-11-23 | * Incr ver * dotnet sln migrate | N/A | sln→slnx |
 | ed49f69 | 2025-11-30 | Add better http request error loggging | N/A | .NET exception-to-JSON logging |
 | 99f00d3 | 2025-11-30 | Improve error logging in GetActivationBytesAsync | HAVE | 1e1740f: the short-blob error carries the HTTP status and length (`api/auth.rs:2558-2562`). `player_manuf` stays `Audible,iPhone` (`:2546`), matching our iPhone registration (that part DIVERGED) |
@@ -294,7 +379,7 @@ or `modules/`. Kotlin files live under
 | 01760f5 | 2026-04-15 | #66 - fix languages | N/A | `Locale.Language` is used only for the wishlist `locale=` and the Android sign-in cookie `DeviceLanguage`. We have neither, and our `Locale` has no language field (auth.rs:343-365) |
 | b4c3244 | 2026-04-15 | incr ver | N/A | version bump |
 | 3c97d1e | 2026-05-13 | add verbose logging to debug a ticket | N/A | Serilog verbose logging |
-| 3df222d | 2026-06-02 | Better handling of rare non-json/html responses | HAVE | 1e1740f: HTML bodies reported by `<title>` (`api/client.rs:1551`); 2xx error bodies treated as failures as RestMessageValidator does, except licence denials |
+| 3df222d | 2026-06-02 | Better handling of rare non-json/html responses | HAVE | 1e1740f: HTML bodies reported by `<title>` (`api/client.rs:1599` `html_title`); 2xx error bodies treated as failures as RestMessageValidator does, except licence denials. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 73af6a9 | 2026-07-24 | use NuGet trusted publishing instead of API key | N/A | CI |
 | 034d144 | 2026-07-25 | Add characterization tests for legacy plaintext Identity serialization | N/A | tests |
 | 016846c | 2026-07-25 | Add encrypted Identity token persistence with legacy and hybrid support | N/A | Desktop token-at-rest encryption |
@@ -305,7 +390,7 @@ or `modules/`. Kotlin files live under
 | 34a738b | 2026-08-01 | Redact identity token ToString output | N/A | .NET ToString redaction. Note: our Account, Identity and AccessToken `#[derive(Debug)]` without redaction (auth.rs:164,216,274), but no call site logs them |
 | 1dbd719 | 2026-08-01 | Throw typed exceptions for identity token encrypt/decrypt failures | N/A | Desktop token-at-rest encryption |
 | 2af7bcd | 2026-08-01 | incr ver | N/A | version bump |
-| 1f3e1f8 | 2026-08-02 | Resolve locales by country code; fail closed on unknown values | HAVE | `Locale::from_country_code` matches case-insensitively (`api/auth.rs:922`). Bridges fail closed with `Invalid locale` (`jni_bridge.rs:282`, `:436`). We have no pre-Amazon locales, so no tie-break is needed |
+| 1f3e1f8 | 2026-08-02 | Resolve locales by country code; fail closed on unknown values | HAVE | `Locale::canonical_code` matches case-insensitively (`api/auth.rs:897`); b2af6a2 (audit #18): `amazon_domain` and the auth URL's marketplace id derive from it and return an error on an unknown code instead of falling back to the US (`api/auth.rs:943`, `:981`) |
 | 808a0ea | 2026-08-05 | On identity encrypt failure, fall back to plaintext save | N/A | Desktop token-at-rest encryption |
 | 9bae728 | 2026-08-05 | Keep Encrypted conversion fail-closed when Protect is unavailable | N/A | Desktop token-at-rest encryption |
 | 50ac4cf | 2026-08-05 | update dependencies | N/A | deps |
@@ -330,7 +415,7 @@ or `modules/`. Kotlin files live under
 | ffe87f7 | 2026-08-26 | Update Dinah.Core to 10.2.6.1 | N/A | deps |
 | 1162255 | 2026-08-26 | Retrigger CI: Dinah.Core 10.2.6.1 is now on nuget.org | N/A | empty commit |
 | 0847314 | 2026-08-26 | Version AudibleApi at 11.0.5.1 | N/A | version bump |
-| 05e55be | 2026-08-26 | Let an Api read a marketplace its identity is not registered with | HAVE | 1dee710: `AudibleClient::for_store` / `for_book` (`api/client.rs:512-526`): library, catalogue, content, licence and CDS calls go to the book's store; refresh, registration and signed calls stay on the identity's home |
+| 05e55be | 2026-08-26 | Let an Api read a marketplace its identity is not registered with | HAVE | 1dee710: `AudibleClient::for_store` / `for_book` (`api/client.rs:516`, `:530`): library, catalogue, content, licence and CDS calls go to the book's store; refresh, registration and signed calls stay on the identity's home. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 2202b7a | 2026-08-26 | incr ver | N/A | version bump |
 | a2048c3 | 2026-08-30 | Remove huge, fragile, complex login flow | N/A | We never ported the scraped credentials/captcha/MFA flow. Sign-in is WebView OAuth plus device_code.rs |
 | f9b6466 | 2026-08-30 | Remove obsolete tests and demo | N/A | tests/demo |
@@ -344,14 +429,14 @@ or `modules/`. Kotlin files live under
 | 798a10c | 2026-09-05 | Increment to version 14.1 | N/A | version bump |
 | ecce4e5 | 2026-09-06 | comment about device registration | N/A | comment only |
 | 9329242 | 2026-09-07 | incr ver to 14.1.1.0 | N/A | version bump |
-| 9443976 | 2026-09-11 | Improve private key parsing | HAVE | `api/signing.rs:102` `parse_private_key` (PKCS#1/PKCS#8, armoured or bare) |
+| 9443976 | 2026-09-11 | Improve private key parsing | HAVE | `api/signing.rs:102` `parse_private_key` (PKCS#1/PKCS#8, armoured or bare); b2af6a2 (audit #17): escaped `\n` is un-escaped first (`:106`), then markers stripped by pattern, so single-line PEM parses (tests `:241-264`) |
 | 28352b5 | 2026-09-11 | Remove finalizer | N/A | .NET finalizer |
 | f6e8afe | 2026-09-11 | incr ver | N/A | version bump |
 | 95e1989 | 2026-09-12 | incl nuspec in slnx | N/A | solution file |
-| d723e27 | 2026-10-28 | Rethrow primary ApiErrorException when AAX download workaround fails | HAVE | `api/license.rs:832` `with_fallback_failure(error, &fallback)` keeps the primary error |
-| da6f39f | 2026-11-08 | feat: support Bearer access token alongside ADP request signing | DIVERGED | We send `x-amz-access-token` (`api/client.rs:368`) and sign only `/1.0/customer/information` and `/license/token` (`get_signed`, `:728-776`). Upstream's empty/`Atna\|` placeholder-token guard is now ported (`:1514-1517`, 1e1740f) |
+| d723e27 | 2026-10-28 | Rethrow primary ApiErrorException when AAX download workaround fails | HAVE | `with_fallback_failure` (`api/license.rs:886`) keeps the primary error when AAX fails too; b2af6a2 (audit #9/#19): the Mpeg retry keeps the meaningful error (`:1229-1260`), and a non-429 4xx without denial reasons also falls back to AAX (`:1300-1308`); an entitlement refusal never does (`:1281`) |
+| da6f39f | 2026-11-08 | feat: support Bearer access token alongside ADP request signing | DIVERGED | We send `x-amz-access-token` and sign only `/1.0/customer/information` and `/license/token`. Upstream's empty/`Atna\|` placeholder-token guard is ported (`api/client.rs:1193`, `:1561`, 1e1740f). App/core HAVE the guard; server: pending pin bump (branch feat/core-parity-14x) |
 | 51b1e04 | 2026-11-12 | increment version | N/A | version bump |
-| a17c263 | 2026-11-25 | fix(auth): preserve identity and serialize refresh on access token refresh failure | HAVE | 1e1740f: `refresh_tokens` implemented (`api/auth.rs:650`, was a stub), single-flight per device registration and re-checked under the lock (`refresh_lock`, `:1984-2097`); nothing deregisters on failure and the cause is kept |
+| a17c263 | 2026-11-25 | fix(auth): preserve identity and serialize refresh on access token refresh failure | HAVE | 1e1740f: `refresh_tokens` single-flight per device registration, re-checked under the lock (`refresh_lock`, `api/auth.rs:2019`, `:2119`); nothing deregisters on failure and the cause is kept. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 33be801 | 2026-12-04 | Increment Version | N/A | version bump |
 
 ### AaxDecrypter / FileLiberator (Libation)
@@ -373,7 +458,7 @@ or `modules/`. Kotlin files live under
 | 1615c6ef | 2025-12-16 | Update AAXClean | N/A | NuGet bump |
 | 1087ffb1 | 2025-12-18 | Add support for converting AC-4 files to mp3 | N/A | We never request spatial audio (`spatial: false`, codec `mp4a.40.2`, api/license.rs:213), so no AC-4 |
 | c6c36c74 | 2025-12-27 | Allow converting already downloaded AC-4 to mp3 | N/A | Same as 1087ffb1; no AC-4 files and no "convert existing to MP3" feature |
-| 7dfdc068 | 2025-12-27 | Add some more useful tags | DIVERGED | We write our own identity set (LIBRISYNC_SOURCE/ID/TAGS + ASIN/ISBN, tags/write.rs:46-53; CLAUDE.md "Identity tags"), not AUDIBLE_ACR/DRM_TYPE/LOCALE; MP3 gets TXXX via ffmpeg (pipeline/tagging.rs:69) |
+| 7dfdc068 | 2025-12-27 | Add some more useful tags | PARTIAL | Was DIVERGED (audit #20). Pipeline (b2af6a2) writes `AUDIBLE_ACR` / `AUDIBLE_LOCALE` from the licence beside our `LIBRISYNC_*` set (M4B `org.libation` atoms `pipeline/args.rs:180-181`, MP3 TXXX `:273-276`); `AUDIBLE_DRM_TYPE` not written (the output is DRM-free). Android's Kotlin Audible path writes neither (closes with the `enqueueProviderBook` move). server: pending pin bump (branch feat/core-parity-14x) |
 | bb8b4358 | 2025-12-30 | Improve Find Better Quality Audiobooks scanner | N/A | Desktop "find better quality" dialog; we have no such feature |
 | 6e562974 | 2026-01-05 | LogFriendly | N/A | Logging |
 | 54485ae1 | 2026-01-05 | LogFriendly | N/A | Logging |
@@ -396,39 +481,39 @@ or `modules/`. Kotlin files live under
 | 849f5f50 | 2026-05-01 | trying again to fix the intermittent cover image issue | N/A | Windows folder icon follow-up |
 | 4d1b78f7 | 2026-06-12 | #1865 - Add in-dialog "Apply to all" and "Remember in Settings" for bad-book errors. Also a testing section when run in debug (ie: from visual studio) | N/A | Desktop bad-book dialog |
 | b654a8b5 | 2026-06-12 | #1867 - Fix duplicate-ASIN crashes. New Hangover recovery | HAVE | Duplicate Books rows impossible: `audible_product_id TEXT NOT NULL UNIQUE` (`storage/migrations.rs:143`); Hangover repair tool N/A |
-| 4bd7796f | 2026-06-16 | #1872 : Suggest Widevine when ADRM licenserequest fails with Sable acr:null | MISSING | No Widevine, and no detection either (no `000307`/`acr:null` in src). Classify licenserequest Sable 000307 + `acr:null` as a distinct error code ("only available with Widevine, unsupported") so the UI says so and the server title-backoff treats it as a denial |
+| 4bd7796f | 2026-06-16 | #1872 : Suggest Widevine when ADRM licenserequest fails with Sable acr:null | HAVE | Was MISSING. b2af6a2/ff7c527 (audit #9): `acr:null` / no downloadable asset is `LicenseAssetUnavailable` → `license_asset_unavailable` (`error.rs:241`, `:508`; `api/license.rs:1295`); Android says so and backs the title off 6 h → 7 d (`LicenceFailureText.kt:51`, `AutoDownloadPolicy.kt:33`, `:67`). The Widevine suggestion itself is N/A (deferred). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x), and the branch's `classify` (`src/executor.rs:63-70`) still maps the new code to `Other`, so no title backoff there |
 | ad61618c | 2026-07-26 | Add Audiobookshelf auto-upload integration | DIVERGED | Server hands off by writing into the ABS library folder + ABS sidecars (pipeline/sidecars.rs) and triggering a scan (server: notify.rs:567-690), not multipart upload |
 | b5e87847 | 2026-07-26 | fix: Address review feedback - UI parity, soft-fail, token encryption, pagination, CLI wiring | DIVERGED | Follow-up to ad61618c's upload client; see ad61618c |
 | 0dfee1ff | 2026-07-31 | Update AAXClean.Codecs to 3.1.0 | N/A | xHE-AAC stss / edit-list fixes; we never request xHE-AAC (codec mp4a.40.2) and split via ffmpeg |
 | 4a5c81b5 | 2026-08-08 | Add CLI 'upload' verb to send already-liberated books to Audiobookshelf | DIVERGED | CLI backfill upload; our ABS hand-off is folder-based, so existing books are already in the library dir |
 | 9ac1f640 | 2026-08-10 | Fix Audiobookshelf CLI upload follow-ups | N/A | CLI upload follow-up |
 | 818510d1 | 2026-08-14 | feat(limit): add opt-in daily download limit core, history store and enforcement | HAVE | Server: rolling 24 h licence cap (server: pacing.rs:13,116). Android (4b310a3): opt-in rolling 24 h cap on auto-download licence requests (`AutoDownloadPolicy.kt:128-220`, checked at the request, `DownloadOrchestrator.kt:956-962`). Manual downloads don't count, by choice |
-| 824ff10d | 2026-08-16 | fix(download): stop asking Audible for a license it just refused | HAVE | Server: pacing.rs:155, executor.rs:66. Android (4b310a3): per-title `LicenceBackoff` (`AutoDownloadPolicy.kt:26-35`): denied 1 d→30 d, asset unavailable 6 h→7 d, service interruption 1 h→12 h; a manual request clears it (`:300`) |
+| 824ff10d | 2026-08-16 | fix(download): stop asking Audible for a license it just refused | HAVE | Server: `pacing.rs`, `executor.rs`. Android (4b310a3): per-title `LicenceBackoff` (`AutoDownloadPolicy.kt:26-35`): denied 1 d→30 d, asset unavailable 6 h→7 d (now actually classified, ff7c527, `:67`), service interruption 1 h→12 h; a manual request clears it |
 | 854cb280 | 2026-08-16 | test: cover the retry backoff, the store and the failure classifier | HAVE | Android backoff doubles a step at a time up to its cap, overflow-safe (`AutoDownloadPolicy.kt:40-45`), tested in `AutoDownloadPolicyTest.kt`; server pacing.rs:376-381 |
 | 17871549 | 2026-08-16 | refactor: keep the deferral gating and its messaging in one place each | N/A | Refactor of 824ff10d, no behaviour change |
-| 54485c08 | 2026-08-16 | fix(pdf): save a PDF with its book instead of loose in the Books directory | N/A | PDF |
-| 8fd3b918 | 2026-08-16 | fix(cli): do not fetch the PDF of a title Audible just refused | N/A | PDF + CLI |
+| 54485c08 | 2026-08-16 | fix(pdf): save a PDF with its book instead of loose in the Books directory | N/A | PDF download not implemented — owner decision pending (save a PDF with its book) |
+| 8fd3b918 | 2026-08-16 | fix(cli): do not fetch the PDF of a title Audible just refused | N/A | PDF download not implemented — owner decision pending (plus CLI) |
 | 6a6e1ce3 | 2026-08-16 | fix(metadata): keep a title's metadata when Audible's catalog has none | DIVERGED | We don't fetch the catalog product at download time; sidecars are built from the DB (pipeline/sidecars.rs, exec.rs:887-897) |
-| 537f53d8 | 2026-08-16 | fix(pdf): do not save a non-PDF response as a title's PDF | N/A | PDF (audio equivalent already exists: text/error-page sniffing in pipeline/sniff.rs -> InvalidPlan) |
-| e97c6825 | 2026-08-19 | fix(pdf): fetch a supplement from the license the audiobook download already has | N/A | PDF licence reuse + CLI PDF retry semantics |
+| 537f53d8 | 2026-08-16 | fix(pdf): do not save a non-PDF response as a title's PDF | N/A | PDF download not implemented — owner decision pending (the audio equivalent exists: error-page sniffing in `pipeline/sniff.rs`) |
+| e97c6825 | 2026-08-19 | fix(pdf): fetch a supplement from the license the audiobook download already has | N/A | PDF download not implemented — owner decision pending (a PDF would reuse the audiobook's licence `pdf_url` (dropped today by `DownloadLicense`)) |
 | f870612f | 2026-08-24 | Rename the 'Not Downloaded' status label to 'Download Pending' | N/A | UI label |
 | 272241be | 2026-08-26 | fix(metadata): flatten Audible's HTML description before writing it to a tag | HAVE | Descriptions are plain text from import (bc72aad3 row), so both engines' `description`/`comment` tags, `desc.txt` and the OPF get text |
 | 5ff1a4f8 | 2026-08-26 | fix(metadata): replace Audible's placeholder 01-Jan-2000 release date | HAVE | Both engines write the catalogue year when known: `pipeline/args.rs:150`, `:191`; `DownloadOrchestrator.kt:1849-1853` (year only, not rldt) |
 | 5503a9d7 | 2026-08-30 | Allow the download to resume from the last flushed position when TLS corruption occurs, just like it already does for premature connection closures. | HAVE | 20cd5a6: both engines share `pipeline::download::fetch_resumable` (Android: `download/persistent_manager.rs:691`); any stream error reconnects with a new `Range` (`pipeline/download.rs:335`) |
-| 4cd78478 | 2026-08-30 | avoid infinite retry loops | HAVE | Shared `RetryPolicy` (`pipeline/download.rs:53-75`): gives up after `max_attempts` with no bytes gained, backoff capped; used by both engines since 20cd5a6 |
-| 336a01db | 2026-09-02 | Request download licenses from the marketplace the book was scanned from, not only the account's home store. | HAVE | 1dee710 (was N/A while we scanned only the home store): `BookAccounts.marketplace` (migration 15) and `AudibleClient::for_book` (`api/client.rs:526`; `jni_bridge.rs:166-171`, `providers/audible.rs:335`) request the licence from the book's store |
+| 4cd78478 | 2026-08-30 | avoid infinite retry loops | HAVE | Shared `RetryPolicy` (`pipeline/download.rs:64`): gives up after `max_attempts` with no bytes gained, backoff capped; both engines since 20cd5a6. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (the running server's pin 1b27c56 still has the infinite retry) |
+| 336a01db | 2026-09-02 | Request download licenses from the marketplace the book was scanned from, not only the account's home store. | HAVE | 1dee710: `BookAccounts.marketplace` (migration 15) and `AudibleClient::for_book` (`api/client.rs:530`; `providers/audible.rs:353`) request the licence from the book's store. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 82fb235d | 2026-09-02 | Drop the ApiExtendedFunc test hook. Pass the book's marketplace straight to CreateAsync. | N/A | Refactor of 336a01db |
-| a922cfdf | 2026-09-05 | Add option to overwrite existing files in DownloadPdf | N/A | PDF |
-| 44cae690 | 2026-09-14 | Experiment: RequestNextByteRangeAsync expects `PartialContent`. One user ( #2047 ) is getting `OK`. Attempting to support it | HAVE | 20cd5a6: a `200` to a ranged resume restarts from zero in both engines (`pipeline/download.rs:494`; Android test `persistent_manager.rs:1373`) |
-| cd8f3df9 | 2026-09-14 | #2044: Add optional PDF inclusion in ABS uploads | N/A | PDF + ABS upload |
+| a922cfdf | 2026-09-05 | Add option to overwrite existing files in DownloadPdf | N/A | PDF download not implemented — owner decision pending (overwrite option) |
+| 44cae690 | 2026-09-14 | Experiment: RequestNextByteRangeAsync expects `PartialContent`. One user ( #2047 ) is getting `OK`. Attempting to support it | HAVE | 20cd5a6: a `200` to a ranged resume restarts from zero in both engines. b2af6a2 (audit #14): a response with no total is accepted only when the licence's `content_size_in_bytes` matches (`pipeline/download.rs:354`, `:633`, test `:821`); with no size anywhere (non-Audible stores) it is still accepted |
+| cd8f3df9 | 2026-09-14 | #2044: Add optional PDF inclusion in ABS uploads | N/A | PDF download not implemented — owner decision pending (plus ABS upload) |
 | 83b87e64 | 2026-09-17 | bug fix #2071 -- better metadata serialization | DIVERGED | No .metadata.json catalog dump; our sidecars are staged and committed by rename (`pipeline/exec.rs:936-937`), so a failed write can't clobber the old file |
 | b3933e0b | 2026-10-08 | Surface download failure cause so disk-full detection fires | HAVE | Pipeline: ENOSPC/EDQUOT → `FailureKind::DiskFull` (`pipeline/fsutil.rs:77-91`). Android: `explainFailure` / `indicatesDiskFull` (`DownloadOrchestrator.kt:357`, `:380-385`) and `requireFreeSpace` (`:298`) |
-| 452b0ebf | 2026-11-12 | refactor(recovery): remove defensive AAX fallback workaround (#2083) (#2147) | HAVE | Underlying AudibleApi fix (keep the primary refusal when AAX fallback fails) is `api/license.rs:832` `with_fallback_failure`; Widevine-hint part N/A |
+| 452b0ebf | 2026-11-12 | refactor(recovery): remove defensive AAX fallback workaround (#2083) (#2147) | HAVE | Underlying AudibleApi fix (keep the primary refusal when the AAX fallback fails) is `api/license.rs:886` `with_fallback_failure`, now also on the Mpeg retry (`:1229-1260`, b2af6a2); Widevine-hint part N/A |
 | ec140d8a | 2026-11-12 | Update Dependencied and tweak new pre-release setting (#2152) | N/A | Dependency bumps + desktop pre-release setting |
 | a606a552 | 2026-11-13 | Fail an unencrypted download that ends early | HAVE | 20cd5a6: a body shorter than the total fails and keeps the partial in both engines (`pipeline/download.rs:576`); Android also size-checks/validates plain files before saving (`DownloadOrchestrator.kt` `requireCompleteDownload`, ~`:1577`) |
 | e165d300 | 2026-11-19 | fix(download): log and resume when CDN stream ends early at EOF | HAVE | 20cd5a6: early EOF → reconnect with `Range` in both engines (`pipeline/download.rs:335`, `:576`; Android `download/persistent_manager.rs:691`) |
-| 0debb98d | 2026-11-23 | fix(download): request next byte range after valid short 206 block (#2185) | HAVE | 20cd5a6: total from `Content-Range` (`pipeline/download.rs:234`), a short `206` resumes the next range, in both engines |
-| 3c99a914 | 2026-11-27 | fix(download): retry transient transport/TLS errors during license acquisition | HAVE | 1e1740f: licence POST re-sent up to 2 times (`LICENCE_TRANSPORT_RETRIES`, `api/client.rs:380`) only when the request provably never left (DNS/connect/TLS: `:899`, `:1510`); narrower than upstream on purpose: never after a timeout, which Audible may have counted |
+| 0debb98d | 2026-11-23 | fix(download): request next byte range after valid short 206 block (#2185) | HAVE | 20cd5a6 + b2af6a2: total from `Content-Range`; a contiguous short `206` of at least 64 KiB re-requests the next range at once, no backoff (`pipeline/download.rs:59`, `:627-629`), both engines |
+| 3c99a914 | 2026-11-27 | fix(download): retry transient transport/TLS errors during license acquisition | HAVE | 1e1740f: licence POST re-sent up to 2 times (`LICENCE_TRANSPORT_RETRIES`, `api/client.rs:384`) only when the request provably never left (DNS/connect/TLS); narrower than upstream on purpose. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 
 ### DtoImporter / DataLayer / ApplicationServices (Libation)
 
@@ -451,12 +536,12 @@ or `modules/`. Kotlin files live under
 | b9a17092 | 2025-11-22 | Use release version of EntityFrameworkCore.PostgreSQL | N/A | Package version. |
 | ffbb3c35 | 2025-11-25 | Make namespace name match assembly name | N/A | Namespace rename. |
 | b577ef71 | 2025-11-25 | Improve SetBeckupCounts | N/A | Desktop backup-count UI. |
-| fa30c104 | 2025-12-01 | Fix PDF validation error (#1470 ) | N/A | `PdfExists` predicate used by PDF liberation; we never download PDFs (no pdf_status=Liberated writer anywhere). |
+| fa30c104 | 2025-12-01 | Fix PDF validation error (#1470 ) | N/A | PDF download not implemented — owner decision pending (`PdfExists` predicate) |
 | 31087c08 | 2025-12-28 | Add feature to scan library for higher quality books | N/A | Desktop dialog comparing licence codec/bitrate (xHE-AAC/EC-3/AC-4) to last download; we have no Widevine/quality-upgrade path. |
 | 32979b59 | 2026-01-02 | Bug fix #1524 - Fix export columns | N/A | Library export. |
 | 7b68415b | 2026-01-08 | Add more properties to search engine and library export | N/A | Lucene + export fields. |
 | 659f793e | 2026-01-09 | Improve TrashBinDialog functionality | N/A | Trash UI + temp Lucene index. |
-| 94cf665b | 2026-01-11 | Fix books not being marked absent on large imports | HAVE | 1e1740f/20b876e: paged syncs mark absent per account after a complete sync, keyed by a sync generation (`storage/queries.rs:2047` `begin_paged_sync`, `:2114` `mark_absent_after_paged_sync`; `LibrarySyncWorker.kt:126,162`; `runPagedSync`). The server must call it at its next pin bump |
+| 94cf665b | 2026-01-11 | Fix books not being marked absent on large imports | HAVE | Paged syncs mark absent per account after a complete sync, keyed by a sync generation (`storage/queries.rs:2047` `begin_paged_sync`, `:2114` `mark_absent_after_paged_sync`); the full sync's `mark_absent_books` now skips rows already absent (b2af6a2, `api/library.rs:2028-2045`). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (branch: `src/sync.rs:337`, `:370`; back-fill and new-book queries skip absent and not-downloadable, `src/backfill.rs:34-36`, `src/sync.rs:625-626`) |
 | f026d415 | 2026-01-13 | Fix library export #1552 | N/A | Export csproj packaging. |
 | f54a789a | 2026-01-19 | Improve querying UnLiberated books | HAVE | AutoDownloadWorker skips non-downloadable books (`AutoDownloadWorker.kt:393`; parents are non-downloadable) and books absent for the account (`:399`) |
 | 29501bdd | 2026-01-22 | Clean up queries | N/A | Query refactor, no behaviour change. |
@@ -474,18 +559,18 @@ or `modules/`. Kotlin files live under
 | 63325b9c | 2026-06-06 | Skip EF migration lock when no migrations are pending (#1729) | N/A | EF `__EFMigrationsLock` row; our custom migrations take no persisted lock. |
 | b5485f77 | 2026-07-25 | update dependencies | N/A | Package versions. |
 | a7f6075a | 2026-07-28 | fix: ABS duplicate detection, Connect button toggle, token encryption edge cases | N/A | Desktop ABS upload API client; core only writes ABS sidecars (pipeline/sidecars.rs). Server's ABS hand-off is in the other repo. |
-| a6d637c7 | 2026-07-31 | Harden Audiobookshelf Server URL handling and connection errors | N/A | Desktop ABS settings/URL handling. |
+| a6d637c7 | 2026-07-31 | Harden Audiobookshelf Server URL handling and connection errors | PARTIAL | App N/A (no ABS). Server (audit #23): `normalize_abs_url` (`/api`, browser URLs, bare `host:port`) on branch feat/core-parity-14x (`src/notify.rs:667`), uncommitted; the running server only trims a trailing `/` |
 | 1c5119e2 | 2026-07-31 | Share Audiobookshelf connect orchestration across Classic and Chardonnay | N/A | Desktop ABS UI refactor. |
 | 252decb3 | 2026-08-16 | test(logging): prove the log actually rolls on size | N/A | Serilog tests + deferred-retry wording. |
 | 79bdbe6d | 2026-08-16 | Tell the user how to delete the search index when repair fails | N/A | Lucene recovery UI. |
 | c813d6ee | 2026-08-17 | Drop AsScalar; SecretString reports its own shape now | N/A | Logging/package. |
 | 2b3325ed | 2026-08-17 | Point at Dinah.Core 10.2.3.1 | N/A | Package version. |
-| 240454ef | 2026-08-18 | bugfix: don't offer to remove books based on a scan that failed | HAVE | `fetch_all_library_items` confirms an empty page before ending (`api/library.rs:1498-1516`); paged absent marking runs only after a sync with no skipped pages or failed items, and with several stores only when every store completed (1dee710) |
+| 240454ef | 2026-08-18 | bugfix: don't offer to remove books based on a scan that failed | HAVE | `fetch_all_library_items` confirms an empty page before ending; paged absent marking runs only after a sync with no skipped pages or failed items, and with several stores only when every store completed (1dee710). App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 4df08d38 | 2026-08-18 | Show when the trash is not empty | N/A | Desktop status bar. |
 | 12cbc7e0 | 2026-08-18 | Name the caller in the book and PDF count logs | N/A | Logging. |
 | 6288bc54 | 2026-08-18 | Log trash changes, and reveal a searched-for book that is in the trash | N/A | Trash logging + desktop filter hint. |
 | 4a138bb4 | 2026-08-19 | Move the .NET 10 package references to 10.0.11 | DIVERGED | Owner decision (was N/A): we still bundle SQLite 3.44 via libsqlite3-sys 0.27 (`Cargo.lock:1284`). Not exploitable without attacker SQL; the sqlx bump must be joint with the server and isn't planned |
-| f0d34409 | 2026-08-19 | fix(scan): keep a book's supplement in step with what the last scan says | HAVE | 1e1740f: a missing `pdf_url` leaves the stored one; only `is_pdf_url_available: false` removes it (`api/library.rs:2497-2499`, `:2869`) |
+| f0d34409 | 2026-08-19 | fix(scan): keep a book's supplement in step with what the last scan says | HAVE | 1e1740f + b2af6a2 (audit #21): a missing `pdf_url` leaves the stored one; only `is_pdf_url_available: false` removes it, never once its PDF is liberated, and `pdf_status` follows (NotLiberated on gain, NULL on loss) (`api/library.rs:2695-2698`, `:3070-3090`) |
 | d4b5a48b | 2026-08-19 | test: cover the supplement download's license, status and selection rules | N/A | Tests; `syncSupplement` made internal. |
 | 5ce147ef | 2026-08-19 | test: keep the supplement sync tests out of a project of their own | N/A | Test project layout. |
 | a0ef5c3d | 2026-08-24 | fix: repair a search index that is missing books | N/A | Lucene completeness check. |
@@ -519,10 +604,10 @@ or `modules/`. Kotlin files live under
 | 050a4867 | 2025-11-24 | Fix database lock from -wal and -whm files | N/A | Deletes EF -wal/-shm at startup; desktop EF lock workaround (deleting WAL would lose our recent writes) |
 | cdb91ae2 | 2025-12-01 | Add dark mode to winforms | N/A | WinForms dark mode / theme setting |
 | a230605e | 2025-12-02 | Improve GetCounts performance. | N/A | AudibleFileStorage.GetCounts perf (desktop file cache) |
-| a7e9479e | 2025-12-06 | Fix file utility modifying file extension using replacement character | HAVE | Extension kept out of sanitising: `file/paths.rs:594-620` sanitises the stem then appends the extension; pipeline `exec.rs:201` sanitises `file_stem` only |
+| a7e9479e | 2025-12-06 | Fix file utility modifying file extension using replacement character | HAVE | Extension kept out of sanitising: `file/paths.rs` sanitises the stem then appends the extension; pipeline `exec.rs` sanitises `file_stem` only. Podcast episode paths now go through the same capped sanitiser (b2af6a2, `api/library.rs:128-135`) |
 | fd64d394 | 2026-01-13 | Remove spatial audio options #1553 | N/A | Spatial-audio settings removal (desktop settings UI) |
 | 647eb8b9 | 2026-01-13 | Use MemoryPool | N/A | MoveWithProgress MemoryPool (desktop move) |
-| ce92e79c | 2026-01-21 | Fix SaferEnumerateFiles creating too manu open file handles (#1565) | N/A | SaferEnumerateFiles handle leak (desktop file cache; our file/scanner.rs is unused outside its test) |
+| ce92e79c | 2026-01-21 | Fix SaferEnumerateFiles creating too manu open file handles (#1565) | N/A | SaferEnumerateFiles handle leak (desktop file cache). Our dead `file/scanner.rs`, which had this bug, was deleted in b2af6a2 |
 | b2eef182 | 2026-01-31 | Fix typos | N/A | Typo in settings description |
 | d637068f | 2026-03-04 | AutoScan defaultValue: false | N/A | AutoScan setting default |
 | 5cf71075 | 2026-03-11 | Bug fix #1664 - WebView breaks catastrophically under Linux Snap -- segfault with no logged errors | N/A | Linux Snap webview setting |
@@ -557,7 +642,7 @@ or `modules/`. Kotlin files live under
 | c72e5a35 | 2026-04-14 | fixed matching of first property | N/A | Conditional-tag first-property matching fix — engine not ported |
 | d5258b7e | 2026-04-17 | fixed merge collision | N/A | Merge-collision fix in template engine |
 | 6d7af0a8 | 2026-04-17 | Some optimizations after last update to AudibleApi | N/A | LocaleDto template DTO simplification |
-| 9f255a3b | 2026-04-17 | #1744 - attempt to harded code for cover image/folder image | HAVE | Cover fetch without Content-Length + size cap: `pipeline/sidecars.rs:18`, `:70`; Windows/macOS folder-icon part N/A |
+| 9f255a3b | 2026-04-17 | #1744 - attempt to harded code for cover image/folder image | HAVE | Pipeline: cover fetch size cap and checks (`pipeline/sidecars.rs`). Android (ff7c527, audit #15): status, size cap and JPEG/PNG/WebP magic checked before FFmpeg, saved without a cover otherwise (`CoverImage.kt:15`, `DownloadOrchestrator.kt:3148-3180`). Windows/macOS folder-icon part N/A |
 | 87e8c6a3 | 2026-04-17 | fixed pr remarks | N/A | LocaleDto PR remark |
 | ccc74cef | 2026-04-20 | #1748: In-app upgrades now wait for the real installer and treat failures as failures. | N/A | Desktop in-app upgrader |
 | 962a5055 | 2026-04-20 | Fixed PR comments | N/A | Conditional-tag PR fixes — engine not ported |
@@ -577,9 +662,9 @@ or `modules/`. Kotlin files live under
 | c2c7b04a | 2026-05-14 | minor fixes and comment corrections | N/A | Template comments/docs |
 | 4be0361e | 2026-05-14 | fixing typos and naming of test method | N/A | Template typos/test names |
 | 74b18c17 | 2026-05-18 | #1822 - Fix the startup crash after auto-upgrade by loading the library only after InteropFactory assembly ... | N/A | Desktop post-upgrade assembly bootstrap |
-| 77f518f8 | 2026-05-18 | #1823 - Address full disk better. Fail clearly and early when possible, fail safely when space cannot be qu... | HAVE | Early clear disk-full failure, unknown free space passes: `pipeline/fsutil.rs:52-77` + `FailureKind::DiskFull`; Android `requireFreeSpace` / `explainFailure` (`DownloadOrchestrator.kt:298`, `:357`) |
-| b9490966 | 2026-05-18 | * Multi-step backup: PDF and later steps now run in the same awaited chain, so disk full on PDF stops the q... | HAVE | 1e1740f/4b310a3: the ffmpeg stderr classifier matches quota text (`pipeline/tools.rs:455-466`); Kotlin `indicatesDiskFull` matches EDQUOT / "disk quota" (`DownloadOrchestrator.kt:380-385`) |
-| f8c5f0da | 2026-05-25 | #1836 - Fix misleading "Not enough disk space" warnings when Books and In progress are on different drives | HAVE | Each step checks the filesystem it writes to (`pipeline/exec.rs:420`, `:591`, `:706`, `:813`), not one combined drive |
+| 77f518f8 | 2026-05-18 | #1823 - Address full disk better. Fail clearly and early when possible, fail safely when space cannot be qu... | HAVE | Pipeline: `pipeline/fsutil.rs` + `FailureKind::DiskFull`. Android (ff7c527, audit #4): free-space pre-flight before the licence in every enqueue path (450 MB before an Audible licence, else the plan's known size: `StoragePreflight.kt:16`, `DownloadOrchestrator.kt:1048`, `:1143`; `tasks/AutoDownloadWorker.kt:552`) |
+| b9490966 | 2026-05-18 | * Multi-step backup: PDF and later steps now run in the same awaited chain, so disk full on PDF stops the q... | HAVE | 1e1740f/4b310a3: the ffmpeg stderr classifier matches quota text (`pipeline/tools.rs`); Kotlin `indicatesDiskFull` matches EDQUOT / "disk quota" (`StoragePreflight.kt:96`) |
+| f8c5f0da | 2026-05-25 | #1836 - Fix misleading "Not enough disk space" warnings when Books and In progress are on different drives | HAVE | Pipeline: each step checks the filesystem it writes to (`pipeline/exec.rs`). Android (ff7c527): the message names the volume whose write failed, cache or download folder (`DownloadOrchestrator.kt:590`, `StoragePreflight.kt:33-36`), not always the cache |
 | 6bd1ea7c | 2026-05-25 | fix unit tests for windows-only logic | N/A | Windows-only DiskSpaceHelper tests |
 | 3cf5d0b3 | 2026-05-25 | unit test bug fix: culture info | N/A | CultureInfoDto unit-test fix |
 | e6c17053 | 2026-06-02 | #1844 - add lock to avoid race/NRE | N/A | AudibleFileStorage lock (desktop file cache) |
@@ -612,9 +697,9 @@ or `modules/`. Kotlin files live under
 | 1d9b41c2 | 2026-08-19 | Fix QuickFilters not loading from disk after restart (#1979) | N/A | QuickFilters persistence (desktop) |
 | 49e8164b | 2026-08-19 | Use System.Threading.Lock for the QuickFilters locker | N/A | QuickFilters lock type |
 | 10c1cc2a | 2026-08-19 | Restore MaxSampleRate clamping lost with migrate_to_v11_6_5 | N/A | MaxSampleRate setting clamp; we have no sample-rate setting (MP3 encode uses source rate, bitrate clamp only) |
-| 7cb58c79 | 2026-08-19 | fix: one unreadable path no longer stops the file cache tracking anything | N/A | File cache tracking on unreadable path (desktop) |
+| 7cb58c79 | 2026-08-19 | fix: one unreadable path no longer stops the file cache tracking anything | N/A | File cache tracking on unreadable path (desktop); dead `file/scanner.rs` deleted in b2af6a2 |
 | 29a9cb38 | 2026-08-21 | Fix the sidebar entry, a test race, and comments left pointing at deleted members | N/A | Docs sidebar, test race, comments |
-| 5ef3f3e1 | 2026-08-24 | fix: a directory that stops being readable no longer throws at whoever lists it | N/A | SaferEnumerateFiles lazy I/O errors (desktop; our file/scanner.rs unused) |
+| 5ef3f3e1 | 2026-08-24 | fix: a directory that stops being readable no longer throws at whoever lists it | N/A | SaferEnumerateFiles lazy I/O errors (desktop); dead `file/scanner.rs` deleted in b2af6a2 |
 | cc40d5e4 | 2026-08-24 | fix: an unreadable Books folder no longer poisons AudibleFileStorage | N/A | AudibleFileStorage static init failure (desktop) |
 | c2f9392f | 2026-08-25 | Let users turn off the startup update check | N/A | Startup update-check toggle (desktop; app updater is separate) |
 | e4dde1e6 | 2026-08-25 | Point the update-check copy at Settings > About, not Help > About | N/A | Help text menu path |
@@ -717,7 +802,7 @@ or `modules/`. Kotlin files live under
 | 031627d4 | 2026-08-14 | refactor(cli): pin the stop message and rename the run loop's helper | N/A | Rename of run-loop helper + test string pin, no behaviour change (per-run limit itself is 562b5634, other batch) |
 | cf5903e5 | 2026-08-14 | Bump version to 13.7.8 | N/A | Version bump (AppScaffolding.csproj only) |
 | 0aa9cb00 | 2026-08-16 | Heal a search index Lucene cannot open, instead of retrying it as a lock conflict | N/A | Heals corrupt Lucene search index; we have no Lucene index (search is SQL over SQLite) |
-| 870b596d | 2026-08-16 | fix(cli): download the PDFs of titles whose audio is already downloaded | N/A | CLI liberate also back-fills PDFs for already-downloaded titles. We download no PDFs at all (pdf_url stored only: storage/queries.rs:168, requested in api/license.rs:195) - see port-list note |
+| 870b596d | 2026-08-16 | fix(cli): download the PDFs of titles whose audio is already downloaded | N/A | PDF download not implemented — owner decision pending (CLI back-fill of PDFs; `pdf_url` is synced and stored only) |
 | 209fd3aa | 2026-08-16 | Bump version to 13.7.9 | N/A | Version bump (AppScaffolding.csproj only) |
 | 294608d9 | 2026-08-17 | Bump version to 13.7.10 | N/A | Version bump (AppScaffolding.csproj only) |
 | 7e89a96f | 2026-08-19 | fix(cli): count only the absent titles a run would have attempted | N/A | CLI reporting: count of absent-from-scan titles skipped; reporting only (the skip rule is d4b5a48b/e97c6825, other batch) |
@@ -729,10 +814,10 @@ or `modules/`. Kotlin files live under
 | 014beaf7 | 2026-09-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
 | af7a1e8f | 2026-09-06 | Increment version to 14.2 | N/A | Version bump (AppScaffolding.csproj only) |
 | f3fe4aa6 | 2026-09-12 | incr ver to 14.2.1 | N/A | Version bump + Mac release notes |
-| d926b8b9 | 2026-09-16 | Preserve additional marketplaces in registration recovery guidance | HAVE | ec89d17 (was N/A): signing out forgets an account's extra marketplaces here, so the recovery text says to tick them again (`LicenceFailureText.kt:25-43`) |
+| d926b8b9 | 2026-09-16 | Preserve additional marketplaces in registration recovery guidance | HAVE | c88f112: Sign In Again re-registers in place and keeps the account's extra marketplaces (`src/screens/AccountsScreen.tsx:231-232`); recovery text says so (`LicenceFailureText.kt:8-18`, `src/components/LegacyAccountBanner.tsx:27-38`) and warns that signing out would lose them |
 | 9c51b695 | 2026-09-16 | Show additional marketplace recovery advice only when applicable | HAVE | ec89d17 (was N/A): that note only when the account has extra marketplaces (`hasAdditionalMarketplaces`, `LicenceFailureText.kt:33-43`) |
 | 2f5b91e5 | 2026-09-16 | incr ver to 14.2.2 | N/A | Version bump (AppScaffolding.csproj only) |
-| c99edae0 | 2026-10-26 | Fix liberater pdf command marking book as unliberated (#2088) | N/A | CLI `liberate --pdf <asin>` no longer resets audio status; we have no PDF download |
+| c99edae0 | 2026-10-26 | Fix liberater pdf command marking book as unliberated (#2088) | N/A | PDF download not implemented — owner decision pending (CLI `liberate --pdf`) |
 | b2ef92f2 | 2026-10-26 | Update project version to 14.2.4 | N/A | Version bump (AppScaffolding.csproj only) |
 | 8003ae6f | 2026-10-27 | Increment Version | N/A | Version bump (AppScaffolding.csproj only) |
 | 4d354deb | 2026-11-12 | inc ver alpha1 | N/A | Version bump (AppScaffolding.csproj only) |
@@ -973,7 +1058,7 @@ or `modules/`. Kotlin files live under
 | 0b0d1afc | 2026-05-18 | Fix build failures on non-windows | N/A | desktop build fix, reverted |
 | 49e9b0c9 | 2026-05-18 | oops, wrong branch. revert | N/A | revert |
 | d1114b41 | 2026-05-18 | sync/async bug fixes | N/A | desktop async/UI-thread fixes |
-| d63fabd7 | 2026-05-21 | Download works but queue goes red with Download PDF | N/A | PDF step skip; we don't download PDFs (only store `pdf_url`) |
+| d63fabd7 | 2026-05-21 | Download works but queue goes red with Download PDF | N/A | PDF download not implemented — owner decision pending (PDF step skip) |
 | a3f272a4 | 2026-05-22 | #1835 - add log file guidance to FAQ | N/A | build/dev scripts |
 | 9ed98cbf | 2026-05-25 | unit test fix: this is always going be a weird test. it's trying to balance machine speed vs long running process -- and test 'unreasonab... | N/A | test-only, no core change |
 | b31e7cb8 | 2026-06-02 | better atmos docs | N/A | docs |
@@ -1075,7 +1160,7 @@ or `modules/`. Kotlin files live under
 | a297715b | 2026-08-16 | Revert "docs: the PDF and log fixes ship in 13.7.10, not 13.7.9" | N/A | revert of docs/test |
 | e90850f1 | 2026-06-21 | Fix thread-safety crash in setLiberatedVisibleMenuItem during parallel downloads | N/A | WinForms thread safety |
 | e11186da | 2026-08-12 | Review #1885: keep the machine-specific installer change out of the PR | N/A | build/dev scripts |
-| ad590326 | 2026-08-14 | Review #1885: cancel in-flight downloads on abort and disk full | DIVERGED | Cancel in-flight books on abort/disk-full (parallel queue). Android downloads sequentially and checks space per book before join/decrypt (`requireFreeSpace`, `DownloadOrchestrator.kt:298`; `indicatesDiskFull` `:380`); a failed part ends that book |
+| ad590326 | 2026-08-14 | Review #1885: cancel in-flight downloads on abort and disk full | HAVE | Was DIVERGED (audit #4). ff7c527: a write that actually ran out of space pauses every other running download and drops held books, with one notification (`haltQueueForFullDisk`, `DownloadOrchestrator.kt:465`, `:518`), and does not start the next book (`:1725`); a pre-flight refusal refuses only that book. User abort stays per book (sequential engine) |
 | 5ca43895 | 2026-08-14 | Fix overlapping controls in the WinForms process queue panel | N/A | desktop UI |
 | 9383a045 | 2026-08-14 | Fill available slots when books are queued after the loop starts | N/A | parallel queue dispatch; sequential here |
 | e49f4105 | 2026-08-16 | Fix TrackedQueue notification and enumeration under concurrency | N/A | TrackedQueue concurrency; sequential here |
@@ -1084,7 +1169,7 @@ or `modules/`. Kotlin files live under
 | 524e1ced | 2026-08-16 | Credit SirBiggin and dmatlock171 as contributors | N/A | contributor list |
 | d7a794e5 | 2026-08-16 | Pin down TrackedQueue ordering and notifications under concurrency | N/A | test-only, TrackedQueue |
 | 381cf307 | 2026-08-16 | Stop the spinner's bound from overwriting the stored concurrency | N/A | concurrency spinner UI |
-| 14ec4804 | 2026-08-16 | feat(grid): set a title's PDF status without touching its audiobook | N/A | PDF status menu; no PDFs |
+| 14ec4804 | 2026-08-16 | feat(grid): set a title's PDF status without touching its audiobook | N/A | PDF download not implemented — owner decision pending (PDF status menu) |
 | 383d768f | 2026-08-16 | Lay the queue settings out so they stop colliding | N/A | desktop UI |
 | 63778135 | 2026-08-16 | Stack Chardonnay's queue settings so Clear Finished fits | N/A | desktop UI |
 | e8d215e5 | 2026-08-17 | Point at Dinah.Core.WindowsDesktop 10.2.3.1 | N/A | dependency bump |
@@ -1106,9 +1191,9 @@ or `modules/`. Kotlin files live under
 | 0ca01c33 | 2026-08-19 | theme the new empty-state links and the status bar trash count | N/A | desktop UI |
 | 88243825 | 2026-08-19 | seed script: drop the search index so filters find the seeded books | N/A | build/dev scripts |
 | afd970c6 | 2026-08-19 | Update MSTest to 4.3.3 | N/A | test-only, no core change |
-| a60299ef | 2026-08-19 | fix(queue): wait on a title that needs only its PDF, like any other | N/A | PDF-only refusal wait; no PDFs, no per-title deferral |
+| a60299ef | 2026-08-19 | fix(queue): wait on a title that needs only its PDF, like any other | N/A | PDF download not implemented — owner decision pending (PDF-only refusal wait) |
 | cb8c1b3a | 2026-08-19 | docs: a PDF is the same license request as the audiobook | N/A | docs |
-| e9e56182 | 2026-08-20 | Stop abort and disk full from killing the queue loop | N/A | desktop queue loop/bad-book dialog |
+| e9e56182 | 2026-08-20 | Stop abort and disk full from killing the queue loop | HAVE | Was N/A (audit #4): its disk-full half applies. A full disk halts the Android queue once and the engine stays usable for the next manual download (`DownloadOrchestrator.kt:465`, `:1725`); the bad-book dialog part is desktop UI |
 | b38e298d | 2026-08-20 | Deliver TrackedQueue notifications in mutation order | N/A | TrackedQueue notification order |
 | 0c66a2ed | 2026-08-20 | Drive TrackedQueue ordering through the posted path in tests | N/A | test-only, TrackedQueue |
 | 059b817b | 2026-08-20 | Give Chardonnay's queue spinners a row of their own | N/A | desktop UI |

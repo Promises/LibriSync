@@ -16,7 +16,7 @@ import { Platform } from 'react-native';
 import type { SyncStats } from '../../modules/expo-rust-bridge';
 
 const REPORT_FILE_NAME = 'last-sync-report.txt';
-/** Keep the clipboard payload sane: the head and tail of a long error list is enough. */
+/** Keep the clipboard payload sane: the head of a long error or note list is enough. */
 const MAX_ERRORS_IN_REPORT = 40;
 
 let lastReport: string | null = null;
@@ -45,16 +45,19 @@ export function formatSyncReport(label: string, stats: SyncStats): string {
   lines.push(`When: ${new Date().toISOString()}`);
   lines.push(`Account: ${label}`);
   lines.push('');
-  lines.push(`Items fetched:  ${stats.total_items}`);
-  lines.push(`Books added:    ${stats.books_added}`);
-  lines.push(`Books updated:  ${stats.books_updated}`);
-  lines.push(`Unreadable:     ${stats.items_failed}`);
-  lines.push(`Marked absent:  ${stats.books_absent}`);
+  lines.push(`Items fetched:      ${stats.total_items}`);
+  lines.push(`Books added:        ${stats.books_added}`);
+  lines.push(`Books updated:      ${stats.books_updated}`);
+  lines.push(`Unreadable:         ${stats.items_failed}`);
+  lines.push(`Marked unavailable: ${stats.books_absent}`);
+  if (stats.absent_skipped) {
+    lines.push(`Unavailable check:  skipped (${stats.absent_skipped})`);
+  }
 
   const pages = stats.pages ?? [];
   if (pages.length > 0) {
     const skipped = pages.filter((p) => p.error);
-    lines.push(`Pages fetched:  ${pages.length}${skipped.length ? ` (${skipped.length} skipped)` : ''}`);
+    lines.push(`Pages fetched:      ${pages.length}${skipped.length ? ` (${skipped.length} skipped)` : ''}`);
     lines.push('');
     lines.push('Page  Items  Added  Updated  Failed  Tries  Time');
     for (const page of pages) {
@@ -83,20 +86,29 @@ export function formatSyncReport(label: string, stats: SyncStats): string {
     }
   }
 
-  if (stats.errors.length > 0) {
-    lines.push('');
-    lines.push(`Errors (${stats.errors.length}):`);
-    const shown = stats.errors.slice(0, MAX_ERRORS_IN_REPORT);
-    shown.forEach((error, index) => lines.push(`${index + 1}. ${error}`));
-    if (stats.errors.length > shown.length) {
-      lines.push(`... and ${stats.errors.length - shown.length} more`);
-    }
-  }
+  appendNumberedList(lines, 'Errors', stats.errors);
+  // Notes are informational (e.g. Plus titles left out by a setting), never a loss.
+  appendNumberedList(lines, 'Notes', stats.notes ?? []);
 
   return lines.join('\n');
 }
 
-/** True when the sync lost something — the case worth showing the user. */
+function appendNumberedList(lines: string[], heading: string, items: string[]): void {
+  if (items.length === 0) return;
+  lines.push('');
+  lines.push(`${heading} (${items.length}):`);
+  const shown = items.slice(0, MAX_ERRORS_IN_REPORT);
+  shown.forEach((item, index) => lines.push(`${index + 1}. ${item}`));
+  if (items.length > shown.length) {
+    lines.push(`... and ${items.length - shown.length} more`);
+  }
+}
+
+/**
+ * True when the sync lost something — the case worth showing the user. Only errors,
+ * skipped pages and unreadable items count: `notes` are informational, and a skipped
+ * absent check loses nothing (books just aren't flagged this time).
+ */
 export function syncHadProblems(stats: SyncStats): boolean {
   return stats.items_failed > 0 || stats.errors.length > 0
     || (stats.pages ?? []).some((page) => !!page.error);

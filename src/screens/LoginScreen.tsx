@@ -248,6 +248,14 @@ export default function LoginScreen({ onLoginSuccess, onCancel, title = 'Log in 
           </View>
           <WebView
             source={{ uri: oauthUrl }}
+            // A fresh session per sign-in (upstream 04827f81): without it Amazon sees the
+            // previous account's cookies and signs that account in again, so adding a
+            // second account silently re-adds the first. On Android this clears every
+            // WebView cookie when the view is created — harmless here, as nothing else
+            // keeps WebView cookies and sign-in seeds none (see startOAuthFlow) — while
+            // cookies set during this sign-in still work. The callback is read from the
+            // URL, so the OAuth exchange doesn't depend on cookies at all.
+            incognito
             onNavigationStateChange={handleNavigationStateChange}
             style={styles.webView}
             onLoadStart={() => {

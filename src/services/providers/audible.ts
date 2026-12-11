@@ -11,6 +11,7 @@ import * as SecureStore from 'expo-secure-store';
 import {
   accountProvider,
   cancelAllBackgroundTasks,
+  clearLicenseThrottle,
   deleteAccount,
   saveAccount,
   scheduleLibrarySync,
@@ -224,11 +225,16 @@ export async function scheduleWorkersFromSettings(): Promise<void> {
  *
  * The demo account is deliberately never written to SQLite — it only ever lives
  * in memory and in the selected-account key.
+ *
+ * Signing in again also lifts the account's licence-throttle cooldown (upstream
+ * fb8b53cf): it is a new registration, and the user re-authenticating is the clearest
+ * sign they want to try again rather than wait out the hour.
  */
 export async function persistAudibleAccount(dbPath: string, account: Account): Promise<void> {
   if (isDemoAccount(account)) return;
 
   await saveAccount(dbPath, account);
+  await clearLicenseThrottle(account.account_id);
   const expiresAt = account.identity?.access_token?.expires_at;
   if (expiresAt) {
     await SecureStore.setItemAsync('token_expires_at', expiresAt);

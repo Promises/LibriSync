@@ -19,6 +19,11 @@ export interface RustResponse<T> {
   success: boolean;
   data?: T;
   error?: string;
+  /**
+   * Stable machine-readable failure code (`LibationError::error_code`), e.g.
+   * `auth_expired` or `license_throttled`. Only set where the native side passes it on.
+   */
+  error_code?: string;
 }
 
 // ----------------------------------------------------------------------------
@@ -260,6 +265,28 @@ export interface Book {
   is_finished?: boolean;
   is_downloadable?: boolean;
   is_ayce?: boolean;  // Audible Plus Catalog
+  /**
+   * When this Audible Plus / free title leaves the library (ISO date-time). Absent for
+   * owned titles and ones that don't expire.
+   */
+  included_until?: string | null;
+  /** The store's copyright line (plain text). */
+  copyright?: string | null;
+  /**
+   * The last complete sync of the owning account(s) didn't list this book, or the account
+   * can't use it right now (a pre-order, or a Plus title without an active membership).
+   */
+  absent?: boolean;
+  /**
+   * Accounts (ids from `account`) whose last complete sync didn't list the book. `absent`
+   * is only true when every linked account is in here.
+   */
+  absent_accounts?: string[];
+  /**
+   * Accounts that hold the book through Audible Plus rather than owning it. Per account,
+   * unlike `is_ayce`, which describes the title and is shared by every linked account.
+   */
+  plus_accounts?: string[];
   origin_asin?: string;
   episode_number?: number;
   content_delivery_type?: string;
@@ -276,10 +303,23 @@ export interface SyncStats {
   books_added: number;
   books_updated: number;
   books_absent: number;
+  /** Something went wrong: a page or item was lost, or a request failed. */
   errors: string[];
+  /**
+   * Informational remarks that are not failures (e.g. Plus titles left out by the
+   * "Import Audible Plus titles" setting). Never means the sync lost anything.
+   */
+  notes?: string[];
   /** Items the API returned that could not be parsed or imported. */
   items_failed: number;
   has_more: boolean;
+  /**
+   * Why the end-of-sync absent check marked nothing (e.g. a page was skipped), when it
+   * didn't run. What it did mark is counted in `books_absent` (a paged sync's pages never
+   * mark any themselves, so there `books_absent` is exactly the check's `marked`).
+   * After several accounts, one `name: reason` line per account that skipped it.
+   */
+  absent_skipped?: string | null;
   /** Per-page detail, filled in by `syncLibrary()`. Absent for single-page calls. */
   pages?: SyncPageReport[];
 }
@@ -300,6 +340,14 @@ export interface SyncPageReport {
   durationMs: number;
   /** Set when every attempt for this page failed; the page was skipped. */
   error?: string;
+}
+
+/** What the end-of-sync absent check did. */
+export interface AbsentMarkResult {
+  /** Books newly flagged absent. */
+  marked: number;
+  /** Why nothing was marked, when the check was skipped. */
+  skipped: string | null;
 }
 
 /**
@@ -832,7 +880,48 @@ export interface ExpoRustBridgeModule {
    * }
    * ```
    */
-  syncLibraryPage(dbPath: string, accountJson: string, page: number): Promise<RustResponse<SyncStats>>;
+  syncLibraryPage(
+    dbPath: string,
+    accountJson: string,
+    page: number,
+    importPlusTitles?: boolean,
+  ): Promise<RustResponse<SyncStats>>;
+
+  /**
+   * Start a paged library sync whose end may mark unseen books absent. Call before
+   * page 1 and pass the returned generation to {@link markAbsentAfterSync}.
+   */
+  beginPagedSync(dbPath: string, accountId: string): Promise<RustResponse<{ generation: number }>>;
+
+  /**
+   * After a paged sync, flag the account's books it did not see as absent. Takes
+   * `{db_path, account_id, generation, reached_end, pages_skipped, items_failed,
+   * items_seen}`; marks nothing unless the sync reached the end losing nothing.
+   */
+  markAbsentAfterSync(paramsJson: string): Promise<RustResponse<AbsentMarkResult>>;
+
+  /**
+   * Refresh an Audible account's access token if it has fewer than `minSecondsLeft`
+   * seconds to live, persisting only the new tokens. Returns the stored account.
+   */
+  ensureValidToken(
+    dbPath: string,
+    accountId: string,
+    minSecondsLeft: number,
+  ): Promise<RustResponse<{ account: Account | string }>>;
+
+  /**
+   * Remove an Audible Plus title from the user's Audible library (their real account,
+   * not just this app), then mark it absent locally for that account.
+   */
+  removeFromAudibleLibrary(
+    dbPath: string,
+    accountId: string,
+    asin: string,
+  ): Promise<RustResponse<{ removed: boolean }>>;
+
+  /** Lift an account's licence-throttle cooldown (after it signs in again). */
+  clearLicenseThrottle(accountId: string): RustResponse<{}> | Promise<RustResponse<{}>>;
 
   // Multi-provider generic bridge (routes by provider id to the Rust registry).
   providerLogin(provider: string, fieldsJson: string): Promise<RustResponse<Record<string, unknown>>>;
@@ -1378,6 +1467,20 @@ export interface ExpoRustBridgeModule {
   getDownloadFormat(): RustResponse<{ format: string }>;
 
   /**
+   * Whether an Audible sync imports Audible Plus catalogue titles (`import_plus_titles`,
+   * default on). Optional: absent on native builds that predate the setting.
+   */
+  setImportPlusTitles?(enabled: boolean): RustResponse<{}>;
+  getImportPlusTitles?(): RustResponse<{ enabled: boolean }>;
+
+  /**
+   * Books auto-download may start per rolling 24 hours (`daily_download_limit`);
+   * 0 = no limit. Optional: absent on native builds that predate the setting.
+   */
+  setDailyDownloadLimit?(limit: number): RustResponse<{}>;
+  getDailyDownloadLimit?(): RustResponse<{ limit: number }>;
+
+  /**
    * Turn post-download audio validation on or off.
    *
    * @param level - "full" to validate (a full decode pass) or "off" to skip. A stored
@@ -1458,7 +1561,12 @@ const ExpoRustBridge: ExpoRustBridgeModule = NativeModule;
  * Custom error class for Rust bridge errors.
  */
 class RustBridgeError extends Error {
-  constructor(message: string, public readonly rustError?: string) {
+  constructor(
+    message: string,
+    public readonly rustError?: string,
+    /** The envelope's `error_code`, when the native side passed one on. */
+    public readonly code?: string,
+  ) {
     super(message);
     this.name = 'RustBridgeError';
   }
@@ -1475,7 +1583,8 @@ function unwrapResult<T>(response: RustResponse<T>): T {
   if (!response.success || !response.data) {
     throw new RustBridgeError(
       response.error || 'Unknown error from Rust bridge',
-      response.error
+      response.error,
+      response.error_code,
     );
   }
   return response.data;
@@ -1704,6 +1813,12 @@ function initializeDatabase(dbPath: string): void {
  * });
  * ```
  */
+/** The account a paged sync belongs to, so its end can mark unseen books absent. */
+interface PagedSyncScope {
+  dbPath: string;
+  accountId: string;
+}
+
 /**
  * Run a paginated sync with per-page retries, recording what happened to each page.
  *
@@ -1713,11 +1828,21 @@ function initializeDatabase(dbPath: string): void {
  * two things load-bearing here — a failed page is retried and then *skipped* rather than
  * ending the sync, and every page is recorded so a short library can be diagnosed after
  * the fact.
+ *
+ * With a `scope`, the sync is bracketed by `beginPagedSync` / `markAbsentAfterSync`, so
+ * books the account no longer lists are flagged absent. `reached_end` is only true when
+ * the last page itself said there are no more — never after a run of failures or the
+ * page-limit guard — and Rust also refuses when any page was skipped or item failed, so
+ * a truncated sync can't flag books that are still owned.
+ *
+ * @throws {RustBridgeError} with `code === 'auth_expired'` as soon as a page reports the
+ *   store refused the account's credential — without the usual retries.
  */
 async function runPagedSync(
   fetchPage: (page: number) => Promise<SyncStats>,
   onPageComplete?: (stats: SyncStats, page: number, aggregatedStats: SyncStats) => void,
   label = 'sync',
+  scope?: PagedSyncScope,
 ): Promise<SyncStats> {
   const PAGE_ATTEMPTS = 3;
   const MAX_CONSECUTIVE_PAGE_FAILURES = 3;
@@ -1730,13 +1855,26 @@ async function runPagedSync(
     books_updated: 0,
     books_absent: 0,
     errors: [],
+    notes: [],
     items_failed: 0,
     has_more: false,
   };
 
+  // Best-effort: without a generation the sync still runs, it just marks nothing absent.
+  let generation: number | null = null;
+  if (scope) {
+    try {
+      generation = await beginPagedSync(scope.dbPath, scope.accountId);
+    } catch (error) {
+      console.warn(`[${label}] Could not start the absent check:`, error);
+      aggregatedStats.absent_skipped = `could not start: ${(error as any)?.message ?? String(error)}`;
+    }
+  }
+
   const pages: SyncPageReport[] = [];
   let page = 1;
   let hasMore = true;
+  let reachedEnd = false;
   let consecutiveFailures = 0;
 
   while (hasMore && page <= MAX_PAGES) {
@@ -1752,6 +1890,16 @@ async function runPagedSync(
       try {
         pageStats = await fetchPage(page);
       } catch (error) {
+        // A refused credential fails every page the same way: retrying only delays the
+        // one thing that helps. Nothing is marked absent, as the sync never finished.
+        if (error instanceof RustBridgeError && error.code === 'auth_expired') {
+          console.warn(`[${label}] Page ${page}: sign-in refused, stopping the sync`);
+          throw new RustBridgeError(
+            "The store no longer accepts this account's sign-in. Sign in to it again.",
+            error.rustError,
+            error.code,
+          );
+        }
         lastError = error;
         console.warn(`[${label}] Page ${page} attempt ${attempts} failed:`, error);
         if (attempts < PAGE_ATTEMPTS) {
@@ -1795,8 +1943,10 @@ async function runPagedSync(
     aggregatedStats.books_absent += pageStats.books_absent;
     aggregatedStats.items_failed += pageStats.items_failed ?? 0;
     aggregatedStats.errors.push(...pageStats.errors);
+    aggregatedStats.notes!.push(...(pageStats.notes ?? []));
 
     hasMore = pageStats.has_more;
+    if (!hasMore) reachedEnd = true;
 
     pages.push({
       page,
@@ -1824,6 +1974,28 @@ async function runPagedSync(
 
   aggregatedStats.pages = pages;
 
+  if (scope && generation !== null) {
+    try {
+      const result = await markAbsentAfterSync(scope.dbPath, scope.accountId, {
+        generation,
+        reachedEnd,
+        pagesSkipped: pages.filter((p) => p.error).length,
+        itemsFailed: aggregatedStats.items_failed,
+        itemsSeen: aggregatedStats.total_items,
+      });
+      aggregatedStats.books_absent += result.marked;
+      aggregatedStats.absent_skipped = result.skipped;
+      console.log(
+        `[${label}] Absent check: ${result.marked} marked` +
+        (result.skipped ? `, skipped: ${result.skipped}` : '')
+      );
+    } catch (error) {
+      // Nothing is lost when this fails: books just aren't flagged absent this time.
+      console.warn(`[${label}] Absent check failed:`, error);
+      aggregatedStats.absent_skipped = `failed: ${(error as any)?.message ?? String(error)}`;
+    }
+  }
+
   // No provider here reports a library total, so "synced X of Y" needs one.
   if (aggregatedStats.total_library_count === 0) {
     aggregatedStats.total_library_count = aggregatedStats.total_items;
@@ -1838,11 +2010,16 @@ async function syncLibrary(
   onPageComplete?: (stats: SyncStats, page: number, aggregatedStats: SyncStats) => void
 ): Promise<SyncStats> {
   const accountJson = JSON.stringify(account);
+  // Read once per sync, so every page of one run follows the same rule.
+  const importPlusTitles = getImportPlusTitles();
 
   const stats = await runPagedSync(
-    async (page) => unwrapResult(await NativeModule!.syncLibraryPage(dbPath, accountJson, page)),
+    async (page) => unwrapResult(
+      await NativeModule!.syncLibraryPage(dbPath, accountJson, page, importPlusTitles)
+    ),
     onPageComplete,
     'syncLibrary',
+    { dbPath, accountId: account.account_id },
   );
 
   console.log(
@@ -1873,6 +2050,7 @@ async function providerSyncLibrary(
     (page) => providerSyncLibraryPage(provider, dbPath, account, page),
     onPageComplete,
     `providerSync:${provider}`,
+    { dbPath, accountId: account.account_id },
   );
 }
 
@@ -2070,7 +2248,7 @@ async function getCustomerInformation(
  */
 async function syncLibraryPage(dbPath: string, account: Account, page: number): Promise<SyncStats> {
   const accountJson = JSON.stringify(account);
-  const response = await NativeModule!.syncLibraryPage(dbPath, accountJson, page);
+  const response = await NativeModule!.syncLibraryPage(dbPath, accountJson, page, getImportPlusTitles());
   return unwrapResult(response);
 }
 
@@ -2700,6 +2878,128 @@ function parseAccount(value: unknown): Account | null {
 }
 
 /**
+ * Make sure an Audible account's access token has at least `minSecondsLeft` seconds to
+ * live, refreshing it through Rust's single-flight path when it doesn't.
+ *
+ * Rust reads the stored account by id and persists only the refreshed tokens, so a
+ * caller holding a stale copy of the account can't overwrite newer fields (or another
+ * refresh's tokens) by saving its whole JSON back. Use the returned account afterwards.
+ *
+ * @throws {RustBridgeError} with `code === 'auth_expired'` when Amazon refused the
+ *   refresh token — the account must sign in again.
+ */
+async function ensureValidToken(dbPath: string, accountId: string, minSecondsLeft: number): Promise<Account> {
+  const data = unwrapResult(await NativeModule!.ensureValidToken(dbPath, accountId, minSecondsLeft));
+  const account = parseAccount(data.account);
+  if (!account) {
+    throw new RustBridgeError(`Token refresh returned no account for ${accountId}`);
+  }
+  return account;
+}
+
+/**
+ * Start a paged sync for one account; returns the generation to hand to
+ * {@link markAbsentAfterSync}.
+ */
+async function beginPagedSync(dbPath: string, accountId: string): Promise<number> {
+  return unwrapResult(await NativeModule!.beginPagedSync(dbPath, accountId)).generation;
+}
+
+/** What a paged sync saw, for {@link markAbsentAfterSync}. */
+export interface PagedSyncOutcome {
+  generation: number;
+  /** The last page said `has_more: false` (not a runaway guard or a run of failures). */
+  reachedEnd: boolean;
+  pagesSkipped: number;
+  itemsFailed: number;
+  itemsSeen: number;
+}
+
+/**
+ * Flag the account's books that a finished paged sync did not see as absent. Rust marks
+ * nothing unless the sync reached the end with no skipped page and no failed item.
+ */
+async function markAbsentAfterSync(
+  dbPath: string,
+  accountId: string,
+  outcome: PagedSyncOutcome,
+): Promise<AbsentMarkResult> {
+  const params = {
+    db_path: dbPath,
+    account_id: accountId,
+    generation: outcome.generation,
+    reached_end: outcome.reachedEnd,
+    pages_skipped: outcome.pagesSkipped,
+    items_failed: outcome.itemsFailed,
+    items_seen: outcome.itemsSeen,
+  };
+  return unwrapResult(await NativeModule!.markAbsentAfterSync(JSON.stringify(params)));
+}
+
+/**
+ * Remove an Audible Plus title from the user's Audible library — this changes their
+ * Audible account, and the only way back is re-adding it on Audible — then mark it
+ * absent locally for that account.
+ *
+ * @returns Whether Audible confirmed the removal
+ */
+async function removeFromAudibleLibrary(dbPath: string, accountId: string, asin: string): Promise<boolean> {
+  return unwrapResult(await NativeModule!.removeFromAudibleLibrary(dbPath, accountId, asin)).removed;
+}
+
+/**
+ * Lift the licence-throttle cooldown recorded for an account. Called after an Audible
+ * account signs in again: a fresh sign-in is a new chance, as upstream does.
+ * Best-effort — a failure only means the old cooldown runs out on its own.
+ */
+async function clearLicenseThrottle(accountId: string): Promise<void> {
+  try {
+    const response = await NativeModule!.clearLicenseThrottle(accountId);
+    if (!response.success) throw new RustBridgeError(response.error || 'clearLicenseThrottle failed');
+  } catch (error) {
+    console.warn('[ExpoRustBridge] Could not clear the licence throttle:', error);
+  }
+}
+
+/**
+ * Whether Audible syncs import Audible Plus catalogue titles (`import_plus_titles`).
+ * Defaults to true, including on native builds without the setting.
+ */
+function getImportPlusTitles(): boolean {
+  if (typeof NativeModule!.getImportPlusTitles !== 'function') return true;
+  const response = NativeModule!.getImportPlusTitles();
+  return response.success && response.data ? response.data.enabled !== false : true;
+}
+
+function setImportPlusTitles(enabled: boolean): void {
+  if (typeof NativeModule!.setImportPlusTitles !== 'function') {
+    throw new RustBridgeError('This build cannot store the Audible Plus import setting');
+  }
+  const response = NativeModule!.setImportPlusTitles(enabled);
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to save the Audible Plus import setting');
+  }
+}
+
+/** Books auto-download may start per rolling 24 hours; 0 means no limit. */
+function getDailyDownloadLimit(): number {
+  if (typeof NativeModule!.getDailyDownloadLimit !== 'function') return 0;
+  const response = NativeModule!.getDailyDownloadLimit();
+  const limit = response.success && response.data ? Number(response.data.limit) : 0;
+  return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+}
+
+function setDailyDownloadLimit(limit: number): void {
+  if (typeof NativeModule!.setDailyDownloadLimit !== 'function') {
+    throw new RustBridgeError('This build cannot store the daily download limit');
+  }
+  const response = NativeModule!.setDailyDownloadLimit(Math.max(0, Math.floor(limit)));
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to save the daily download limit');
+  }
+}
+
+/**
  * Get all accounts from SQLite database.
  *
  * @param dbPath - Database path
@@ -3236,6 +3536,17 @@ export {
   getAccount,
   getAllAccounts,
   deleteAccount,
+  ensureValidToken,
+  clearLicenseThrottle,
+  // Library sync / Audible library
+  beginPagedSync,
+  markAbsentAfterSync,
+  removeFromAudibleLibrary,
+  // Settings stored in native app_settings
+  getImportPlusTitles,
+  setImportPlusTitles,
+  getDailyDownloadLimit,
+  setDailyDownloadLimit,
   // LibriVox
   insertLibrivoxBook,
   downloadLibrivoxFile,

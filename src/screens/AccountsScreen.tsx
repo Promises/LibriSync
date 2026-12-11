@@ -239,6 +239,10 @@ export default function AccountsScreen({ navigation }: any) {
     return parts.length > 0 ? `\nProblems: ${parts.join(', ')}` : '';
   };
 
+  /** Books this sync newly marked unavailable (a paged sync's `books_absent`). */
+  const unavailableLine = (stats: SyncStats): string =>
+    stats.books_absent > 0 ? `\nMarked unavailable: ${stats.books_absent}` : '';
+
   const copyReport = (report: string) => {
     try {
       copyTextToClipboard(report);
@@ -290,12 +294,16 @@ export default function AccountsScreen({ navigation }: any) {
         );
         setSyncStats(stats);
         // A pre-sync token refresh mints a new expiry; keep the detail card current.
-        if (syncedAccount !== real[0]) handleAccountUpdated(syncedAccount);
+        const before = real[0].identity?.access_token?.expires_at;
+        if (syncedAccount.identity?.access_token?.expires_at !== before) {
+          handleAccountUpdated(syncedAccount);
+        }
         report = formatSyncReport(entryFor(real[0]).formatName(real[0]), stats);
         problems = syncHadProblems(stats);
         summary =
           `Synced: ${stats.total_items} / ${stats.total_library_count}\n`
           + `Added: ${stats.books_added}\nUpdated: ${stats.books_updated}`
+          + unavailableLine(stats)
           + problemLine(stats);
       } else {
         const result = await syncAllProviderAccounts(
@@ -308,6 +316,7 @@ export default function AccountsScreen({ navigation }: any) {
           `Accounts synced: ${result.succeeded} / ${real.length}\n`
           + `Synced: ${result.totals.total_items} / ${result.totals.total_library_count}\n`
           + `Added: ${result.totals.books_added}\nUpdated: ${result.totals.books_updated}`
+          + unavailableLine(result.totals)
           + problemLine(result.totals)
           + failSummary;
         if (selected) loadLibraryCount(dbPath, selected);

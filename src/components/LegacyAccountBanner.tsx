@@ -30,13 +30,30 @@ const INFO_BODY =
   "Audible now refuses downloads to the old registration. Where it can, the app " +
   "falls back to a slower legacy method, but some books can't be downloaded that " +
   "way at all.\n\n" +
-  "To fix it: open the Accounts tab, sign out of the affected Audible account, then " +
-  "sign in again. Your library, settings, and already-downloaded books are kept — " +
-  "only the sign-in is redone.";
+  "To fix it: open the Accounts tab, select the affected Audible account, tap Sign In " +
+  "Again, and sign in with the same Amazon login. The account keeps its library, " +
+  "downloaded books, and the other marketplaces it reads; only the registration is " +
+  "replaced. The old registration stays listed on your Amazon account; you can remove " +
+  "it on your store's Amazon site (e.g. amazon.com) under Devices.\n\n" +
+  "Don't sign out and back in instead: signing out removes the account, so its other " +
+  "marketplaces would have to be checked and ticked again.";
 
-/** The shared explanation, used by this banner and the per-account warning badge. */
-export function showLegacyAccountInfo() {
-  Alert.alert(INFO_TITLE, INFO_BODY, [{ text: 'Got it' }]);
+/**
+ * The shared explanation, used by this banner and the per-account warning badge.
+ * With `onSignInAgain` (the Accounts tab, which knows the account) the alert offers
+ * to start the re-sign-in straight away.
+ */
+export function showLegacyAccountInfo(onSignInAgain?: () => void) {
+  Alert.alert(
+    INFO_TITLE,
+    INFO_BODY,
+    onSignInAgain
+      ? [
+          { text: 'Not Now', style: 'cancel' },
+          { text: 'Sign In Again', onPress: onSignInAgain },
+        ]
+      : [{ text: 'Got it' }],
+  );
 }
 
 export default function LegacyAccountBanner({ dismissible = false, onDismiss }: Props) {
@@ -50,7 +67,7 @@ export default function LegacyAccountBanner({ dismissible = false, onDismiss }: 
         Some Audible accounts need to be signed in again for downloads to work.
       </Text>
       <TouchableOpacity
-        onPress={showLegacyAccountInfo}
+        onPress={() => showLegacyAccountInfo()}
         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
         accessibilityLabel="Why to sign in again"
         style={styles.iconButton}

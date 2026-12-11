@@ -10,13 +10,21 @@ import { getCustomerInformation } from '../../modules/expo-rust-bridge';
 import type { Account } from '../../modules/expo-rust-bridge';
 import { getDatabasePath } from '../utils/appPaths';
 import { refreshAccountToken } from '../services/providerAccounts';
-import { formatAudibleAccountRegion, getLocaleCode } from '../services/providers/audible';
+import {
+  amazonDevicesLocation,
+  formatAudibleAccountRegion,
+  getAdditionalMarketplaces,
+  getLocaleCode,
+  isLegacyAudibleRegistration,
+} from '../services/providers/audible';
 import { isDemoAccount } from '../services/demo/demoMode';
 
 interface Props {
   account: Account;
   /** Called with a token-refreshed copy so the screen's account list stays current. */
   onAccountUpdated: (account: Account) => void;
+  /** Re-runs sign-in for this account in place; omitted for the demo account. */
+  onSignInAgain?: () => void;
 }
 
 type ConnectionStatus = 'connected' | 'error' | 'checking';
@@ -37,7 +45,7 @@ function formatTimeRemaining(seconds: number): string {
  * Owns its own state keyed off `account` so the unified Accounts screen can just
  * render it for whichever account is selected without knowing any of this.
  */
-export default function AudibleAccountDetails({ account, onAccountUpdated }: Props) {
+export default function AudibleAccountDetails({ account, onAccountUpdated, onSignInAgain }: Props) {
   const styles = useStyles(createStyles);
   const { colors, spacing } = useTheme();
 
@@ -146,6 +154,9 @@ export default function AudibleAccountDetails({ account, onAccountUpdated }: Pro
     }
   };
 
+  const legacyRegistration = isLegacyAudibleRegistration(account);
+  const hasExtraMarketplaces = getAdditionalMarketplaces(account).length > 0;
+
   const statusColor = connectionStatus === 'connected'
     ? colors.success
     : connectionStatus === 'error'
@@ -210,6 +221,32 @@ export default function AudibleAccountDetails({ account, onAccountUpdated }: Pro
           />
         </View>
       )}
+
+      {!!onSignInAgain && (
+        <View style={styles.card}>
+          <Text style={styles.label}>Sign-in</Text>
+          <Text style={styles.caption}>
+            {legacyRegistration
+              ? 'This account uses an old registration that Audible refuses downloads to. '
+              : 'Replace this account\'s registration if Audible stops accepting it. '}
+            {hasExtraMarketplaces
+              ? 'Sign in again with the same Amazon login: the library, downloads and the '
+                + 'other marketplaces this account reads are kept. Signing out and back in '
+                + 'would lose those marketplaces. '
+              : 'Sign in again with the same Amazon login: the library and downloads are '
+                + 'kept. '}
+            {`The previous device registration stays listed on the Amazon account; you can `
+              + `remove it at ${amazonDevicesLocation(account)}.`}
+          </Text>
+          <Button
+            title="Sign In Again"
+            onPress={onSignInAgain}
+            variant={legacyRegistration ? 'filled' : 'outlined'}
+            state="primary"
+            style={styles.cardButton}
+          />
+        </View>
+      )}
     </>
   );
 }
@@ -235,6 +272,9 @@ const createStyles = (theme: Theme) => ({
   caption: {
     ...theme.typography.caption,
     marginTop: theme.spacing.xs,
+  },
+  cardButton: {
+    marginTop: theme.spacing.sm,
   },
   statusRow: {
     flexDirection: 'row' as const,

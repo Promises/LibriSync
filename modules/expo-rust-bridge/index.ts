@@ -784,15 +784,6 @@ export interface ExpoRustBridgeModule {
    * @param accountJson - The full account; the request is signed with its device key
    * @returns 8-character hex activation bytes
    */
-  /**
-   * Seed the sign-in cookies (frc, map-md, sid) Amazon expects from the Audible app,
-   * before the login WebView loads.
-   */
-  prepareSignIn(
-    localeCode: string,
-    deviceSerial: string
-  ): Promise<RustResponse<{}>>;
-
   getActivationBytes(
     localeCode: string,
     accountJson: string
@@ -1316,7 +1307,11 @@ export interface ExpoRustBridgeModule {
   /**
    * Save account to SQLite database (single source of truth).
    */
-  saveAccount(dbPath: string, accountJson: string): Promise<RustResponse<{ saved: boolean }>>;
+  saveAccount(
+    dbPath: string,
+    accountJson: string,
+    fromSignIn: boolean
+  ): Promise<RustResponse<{ saved: boolean }>>;
 
   /**
    * Get primary account from SQLite database.
@@ -1816,24 +1811,6 @@ async function refreshToken(account: Account): Promise<TokenResponse> {
  * // Store in account.decrypt_key
  * ```
  */
-/**
- * Seed Amazon's sign-in cookies before opening the login page.
- *
- * The official app sets `frc`, `map-md` and `sid` on the sign-in domain; we never have.
- * Since Audible began refusing download licences to third-party registrations while
- * serving its own app, the registration handshake is the only remaining difference, so
- * the login itself has to look like the app's.
- *
- * Best-effort: a failure here must not block signing in.
- */
-async function prepareSignIn(localeCode: string, deviceSerial: string): Promise<void> {
-  try {
-    await NativeModule!.prepareSignIn(localeCode, deviceSerial);
-  } catch (error) {
-    console.warn('[prepareSignIn] Could not seed sign-in cookies:', error);
-  }
-}
-
 async function getActivationBytes(account: Account): Promise<string> {
   if (!account.identity?.access_token) {
     throw new RustBridgeError('No access token available');
@@ -3057,12 +3034,22 @@ function isAutoDownloadEnabled(): boolean {
 /**
  * Save account to SQLite database (single source of truth).
  *
+ * A save of an account someone held (after a refresh or sync) never replaces the stored
+ * device registration: when the row has since been signed in again, its sign-in is kept.
+ * Pass `fromSignIn` only when saving an account the user has just signed in to.
+ *
  * @param dbPath - Database path
  * @param account - Account object
+ * @param options.fromSignIn - The account comes from a sign-in and may replace the
+ *   stored registration (Sign In Again).
  */
-async function saveAccount(dbPath: string, account: Account): Promise<void> {
+async function saveAccount(
+  dbPath: string,
+  account: Account,
+  options: { fromSignIn?: boolean } = {},
+): Promise<void> {
   const accountJson = JSON.stringify(account);
-  const response = await NativeModule!.saveAccount(dbPath, accountJson);
+  const response = await NativeModule!.saveAccount(dbPath, accountJson, options.fromSignIn ?? false);
   unwrapResult(response);
 }
 
@@ -3715,7 +3702,6 @@ export {
   completeOAuthFlow,
   refreshToken,
   getActivationBytes,
-  prepareSignIn,
   initializeDatabase,
   syncLibrary,
   syncLibraryPage,

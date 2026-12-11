@@ -26,10 +26,13 @@ import {
 import AudibleAccountDetails from '../../components/AudibleAccountDetails';
 import {
   SELECTED_AUDIBLE_ACCOUNT_KEY,
+  audibleRegistrationsLeftBehind,
   ensureDownloadDirectory,
   formatAudibleAccountName,
   formatAudibleAccountRegion,
+  getLocaleCode,
   linkExistingDownloads,
+  mergeAudibleSignInAgain,
   persistAudibleAccount,
   signOutAudible,
 } from './audible';
@@ -45,6 +48,33 @@ export interface ProviderLoginProps {
   onLoginSuccess: (account: Account) => void;
   onCancel?: () => void;
   title?: string;
+  /** Audible: limit sign-in to this store (see LoginScreen). Other logins ignore it. */
+  regionCode?: string;
+}
+
+/**
+ * Signing an existing account in again, in place: the fresh login is saved over the
+ * same account row, so whatever lives only on the row (Audible's extra marketplaces)
+ * is kept, which signing out and back in would lose.
+ *
+ * **Requires a `Login` that does not save the account itself** (one paired with
+ * `persistAccount`). The fresh login must reach `merge` unsaved: a Login that saves on
+ * success (CredentialLoginScreen) would already have written it, under its own id and
+ * as a sign-in, before `merge` could refuse a different account or keep the row's id.
+ * Enforced when the registry loads (`assertSignInAgainIsPersistable`).
+ */
+export interface SignInAgain {
+  /** Narrows the provider's Login to this account (Audible: its own store). */
+  loginProps: (account: Account) => Partial<ProviderLoginProps>;
+  /** The account to save, or null when the fresh login is a different account. */
+  merge: (existing: Account, fresh: Account) => Account | null;
+  /** What the re-sign-in leaves behind on the store (old registrations), if anything. */
+  leftBehind?: {
+    /** After the account took the new sign-in. */
+    replaced: (existing: Account) => string;
+    /** After a sign-in to a different account was refused. */
+    refused: (fresh: Account) => string;
+  };
 }
 
 /**
@@ -83,12 +113,19 @@ export interface ProviderEntry {
   Details?: React.ComponentType<{
     account: Account;
     onAccountUpdated: (account: Account) => void;
+    /** Starts {@link ProviderEntry.signInAgain}; only passed when the provider has it. */
+    onSignInAgain?: () => void;
   }>;
 
   /** Full-screen add-account flow. */
   Login: React.ComponentType<ProviderLoginProps>;
   /** Some login screens save the account themselves; this fills the gap for the rest. */
   persistAccount?: (dbPath: string, account: Account) => Promise<void>;
+  /**
+   * In-place re-sign-in; saved through `persistAccount`, so only for a provider whose
+   * Login doesn't save the account itself (see {@link SignInAgain}).
+   */
+  signInAgain?: SignInAgain;
 
   prepareSync?: () => Promise<SyncPreparation>;
 
@@ -141,6 +178,11 @@ const AUDIBLE: ProviderEntry = {
   Details: AudibleAccountDetails,
   Login: LoginScreen,
   persistAccount: persistAudibleAccount,
+  signInAgain: {
+    loginProps: (account) => ({ regionCode: getLocaleCode(account) || undefined }),
+    merge: mergeAudibleSignInAgain,
+    leftBehind: audibleRegistrationsLeftBehind,
+  },
   prepareSync: async () => {
     const downloadDir = await ensureDownloadDirectory();
     if (!downloadDir) return { ok: false };
@@ -232,6 +274,24 @@ const AUDIOBOOKSDOTCOM: ProviderEntry = {
 
 /** Providers you hold an account with, in the order they appear in the picker. */
 export const ACCOUNT_PROVIDERS: ProviderEntry[] = [AUDIBLE, LIBROFM, CHIRP, AUDIOBOOKSDOTCOM];
+
+/**
+ * `signInAgain` saves through `persistAccount`, which a provider only has when its Login
+ * leaves saving to the caller (see {@link SignInAgain}). A provider declaring one without
+ * the other has a self-saving Login, and its re-sign-in would bypass `merge`: fail at
+ * load rather than on a user's account.
+ */
+function assertSignInAgainIsPersistable(entries: ProviderEntry[]): void {
+  for (const entry of entries) {
+    if (entry.signInAgain && !entry.persistAccount) {
+      throw new Error(
+        `Provider '${entry.id}' has signInAgain but no persistAccount: Sign In Again needs a `
+          + 'Login that does not save the account itself.',
+      );
+    }
+  }
+}
+assertSignInAgainIsPersistable(ACCOUNT_PROVIDERS);
 
 /**
  * The provider whose Rust `DownloadPlan` downloads a book from `source`, or null

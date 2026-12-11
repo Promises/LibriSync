@@ -17,6 +17,7 @@ import {
 } from '../../modules/expo-rust-bridge';
 import type { Account, ProviderId, SyncStats } from '../../modules/expo-rust-bridge';
 import { isStandalonePaused } from './server/connection';
+import { maskAccountName } from './diagnostics';
 
 /**
  * Thrown by a phone-side sync while the phone is connected to a LibriSync Server: the
@@ -41,7 +42,11 @@ export interface SyncAllResult {
   succeeded: number;
   /** Display names of accounts that failed, for the summary alert. */
   failed: string[];
-  /** Full stats across every account, so the sync report covers a multi-account run. */
+  /**
+   * Full stats across every account, so the sync report covers a multi-account run.
+   * Lines are tagged with the masked account name ({@link maskAccountName}): this is
+   * what users paste into bug reports.
+   */
   totals: SyncStats;
 }
 
@@ -165,6 +170,7 @@ export async function syncAllProviderAccounts(
   const stores = accounts.filter(isStoreAccount);
   for (const account of stores) {
     const name = formatName(account);
+    const reportName = maskAccountName(name, account.account_id);
     try {
       const { stats } = await syncProviderAccount(dbPath, account, onProgress);
       totals.total_items += stats.total_items;
@@ -174,16 +180,16 @@ export async function syncAllProviderAccounts(
       totals.books_absent += stats.books_absent;
       totals.items_failed += stats.items_failed ?? 0;
       // Tag each line with its account: a mixed report is unreadable otherwise.
-      totals.errors.push(...stats.errors.map((error) => `${name}: ${error}`));
-      totals.notes!.push(...(stats.notes ?? []).map((note) => `${name}: ${note}`));
+      totals.errors.push(...stats.errors.map((error) => `${reportName}: ${error}`));
+      totals.notes!.push(...(stats.notes ?? []).map((note) => `${reportName}: ${note}`));
       // Each account's pages restart at 1 (per marketplace, for Audible): tag them so
       // the report keeps two accounts' trails apart.
-      totals.pages!.push(...(stats.pages ?? []).map((page) => ({ ...page, account: name })));
-      if (stats.absent_skipped) skippedChecks.push(`${name}: ${stats.absent_skipped}`);
+      totals.pages!.push(...(stats.pages ?? []).map((page) => ({ ...page, account: reportName })));
+      if (stats.absent_skipped) skippedChecks.push(`${reportName}: ${stats.absent_skipped}`);
     } catch (error) {
-      console.error(`[providerAccounts] Sync failed for ${account.account_id}:`, error);
+      console.error(`[providerAccounts] Sync failed for ${reportName}:`, error);
       failed.push(name);
-      totals.errors.push(`${name}: sync failed: ${(error as any)?.message ?? String(error)}`);
+      totals.errors.push(`${reportName}: sync failed: ${(error as any)?.message ?? String(error)}`);
     }
   }
 

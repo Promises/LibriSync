@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { View, Text, Alert, ActivityIndicator, TouchableOpacity, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
@@ -17,6 +17,12 @@ interface LoginScreenProps {
   onLoginSuccess: (account: Account) => void;
   onCancel?: () => void;
   title?: string;
+  /**
+   * Sign in to this store only (an existing account's country code). The OAuth page
+   * opens straight away, and the picker offers just this store and no demo mode: the
+   * account id is `${user_id}:${country_code}`, so another store would be another account.
+   */
+  regionCode?: string;
 }
 
 interface Region {
@@ -40,13 +46,26 @@ const REGIONS: Region[] = [
   { code: 'br', name: 'Brazil', domain: 'audible.com.br', flag: '🇧🇷' },
 ];
 
-export default function LoginScreen({ onLoginSuccess, onCancel, title = 'Log in to Audible' }: LoginScreenProps) {
+export default function LoginScreen({
+  onLoginSuccess,
+  onCancel,
+  title = 'Log in to Audible',
+  regionCode,
+}: LoginScreenProps) {
   const styles = useStyles(createStyles);
   const { colors, spacing } = useTheme();
   const [isLoading, setIsLoading] = useState(false);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [status, setStatus] = useState('Select your Audible region');
   const [selectedRegion, setSelectedRegion] = useState<Region | null>(null);
+
+  const fixedRegion = regionCode
+    ? REGIONS.find((region) => region.code === regionCode.toLowerCase()) ?? null
+    : null;
+  // A store we don't list: signing in to any other would be another account, so offer
+  // nothing (not the full picker, and not Demo Mode) and say why.
+  const unknownRegion = !!regionCode && !fixedRegion;
+  const offeredRegions = fixedRegion ? [fixedRegion] : unknownRegion ? [] : REGIONS;
 
   const oauthDataRef = useRef<{
     pkceVerifier: string;
@@ -212,6 +231,12 @@ export default function LoginScreen({ onLoginSuccess, onCancel, title = 'Log in 
     startOAuthFlow(region);
   };
 
+  // Signing in again to a known store: skip the picker. Once only — Back and a failed
+  // start return to the (single-store) picker rather than reopening the page.
+  useEffect(() => {
+    if (fixedRegion) handleRegionSelect(fixedRegion);
+  }, []);
+
   // Demo mode: skip OAuth entirely and sign in with a fake Audible account
   // backed by free LibriVox books. Replicates the full Audible UI offline.
   const handleDemoMode = () => {
@@ -277,7 +302,18 @@ export default function LoginScreen({ onLoginSuccess, onCancel, title = 'Log in 
       ) : (
         <ScrollView contentContainerStyle={styles.regionPickerContainer}>
           <Text style={styles.title}>{title}</Text>
-          <Text style={styles.subtitle}>Select your region to continue</Text>
+          {unknownRegion ? (
+            <Text style={styles.errorText}>
+              {`This account belongs to an Audible store LibriSync doesn't support `
+                + `("${regionCode}"), so it can't be signed in again here.`}
+            </Text>
+          ) : (
+            <Text style={styles.subtitle}>
+              {fixedRegion
+                ? 'Sign in with the same Amazon account as before'
+                : 'Select your region to continue'}
+            </Text>
+          )}
 
           {onCancel && (
             <TouchableOpacity
@@ -290,15 +326,17 @@ export default function LoginScreen({ onLoginSuccess, onCancel, title = 'Log in 
           )}
 
           <View style={styles.regionGrid}>
-            <TouchableOpacity
-              style={[styles.regionCard, styles.demoCard]}
-              onPress={handleDemoMode}
-              disabled={isLoading}
-            >
-              <Text style={styles.regionName}>🎬 Demo Mode</Text>
-              <Text style={styles.regionDomain}>no login</Text>
-            </TouchableOpacity>
-            {REGIONS.map((region) => (
+            {!regionCode && (
+              <TouchableOpacity
+                style={[styles.regionCard, styles.demoCard]}
+                onPress={handleDemoMode}
+                disabled={isLoading}
+              >
+                <Text style={styles.regionName}>🎬 Demo Mode</Text>
+                <Text style={styles.regionDomain}>no login</Text>
+              </TouchableOpacity>
+            )}
+            {offeredRegions.map((region) => (
               <TouchableOpacity
                 key={region.code}
                 style={styles.regionCard}
@@ -381,6 +419,12 @@ const createStyles = (theme: Theme) => ({
     textAlign: 'center' as const,
     marginBottom: theme.spacing.xl,
     color: theme.colors.textSecondary,
+  },
+  errorText: {
+    ...theme.typography.body,
+    textAlign: 'center' as const,
+    marginBottom: theme.spacing.xl,
+    color: theme.colors.error,
   },
   // Same shape as a region card, with a subtle accent border to hint it's special.
   demoCard: {

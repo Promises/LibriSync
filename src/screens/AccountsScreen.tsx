@@ -30,6 +30,7 @@ import {
 } from '../services/providerAccounts';
 import {
   formatSyncReport,
+  maskAccountName,
   storeSyncReport,
   syncHadProblems,
 } from '../services/diagnostics';
@@ -90,8 +91,19 @@ export default function AccountsScreen({ navigation }: any) {
   const [isSyncing, setIsSyncing] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
   const [addingProvider, setAddingProvider] = useState<ProviderEntry | null>(null);
+  /** The account being signed in again, in place (see `ProviderEntry.signInAgain`). */
+  const [signingInAgain, setSigningInAgain] = useState<Account | null>(null);
 
   const entryFor = (account: Account) => providerEntry(accountProvider(account));
+
+  /**
+   * Starts an in-place re-sign-in of `account`, or undefined when there is none to offer:
+   * the provider has no `signInAgain`, or it is the demo account (no real sign-in).
+   */
+  const signInAgainFor = (account: Account): (() => void) | undefined =>
+    entryFor(account).signInAgain && !isDemoAccount(account)
+      ? () => setSigningInAgain(account)
+      : undefined;
 
   /** Stores offerable in the picker — each can be switched off in Settings. */
   const availableProviders = ACCOUNT_PROVIDERS.filter((entry) => enabledProviders[entry.id]);
@@ -206,6 +218,55 @@ export default function AccountsScreen({ navigation }: any) {
   };
 
   /**
+   * Save a re-sign-in over the existing account row. A login for a different account
+   * (another Amazon login, or another store) is refused rather than added: this flow
+   * promises to keep the account, and adding is what Add Account is for.
+   */
+  const handleSignInAgainSuccess = async (fresh: Account) => {
+    const existing = signingInAgain;
+    setSigningInAgain(null);
+    if (!existing) return;
+
+    const entry = entryFor(existing);
+    const leftBehind = entry.signInAgain?.leftBehind;
+    const merged = entry.signInAgain?.merge(existing, fresh) ?? null;
+    if (!merged) {
+      Alert.alert(
+        'Different Account',
+        [
+          `That sign-in is not ${entry.formatName(existing)}, so the account was not `
+            + 'changed. Sign in with the same login as before, or use Add Account to add '
+            + 'it as another account.',
+          leftBehind?.refused(fresh),
+        ].filter(Boolean).join('\n\n'),
+      );
+      return;
+    }
+
+    try {
+      const dbPath = getDatabasePath();
+      initializeDatabase(dbPath);
+      await entry.persistAccount?.(dbPath, merged);
+      Alert.alert(
+        'Signed In Again',
+        [
+          `${entry.formatName(merged)} has a new sign-in. Its library, downloads and `
+            + 'account settings were kept.',
+          leftBehind?.replaced(existing),
+        ].filter(Boolean).join('\n\n'),
+      );
+    } catch (error: any) {
+      console.error('[AccountsScreen] Failed to save the new sign-in:', error);
+      Alert.alert(
+        'Sign In Failed',
+        `The sign-in worked but could not be saved: ${error?.message || String(error)}`,
+      );
+    }
+
+    await loadAccounts();
+  };
+
+  /**
    * Run each provider's pre-sync work once for the whole batch.
    *
    * Returns null when a provider aborts — Audible does this when the user backs
@@ -298,7 +359,10 @@ export default function AccountsScreen({ navigation }: any) {
         if (syncedAccount.identity?.access_token?.expires_at !== before) {
           handleAccountUpdated(syncedAccount);
         }
-        report = formatSyncReport(entryFor(real[0]).formatName(real[0]), stats);
+        report = formatSyncReport(
+          maskAccountName(entryFor(real[0]).formatName(real[0]), real[0].account_id),
+          stats,
+        );
         problems = syncHadProblems(stats);
         summary =
           `Synced: ${stats.total_items} / ${stats.total_library_count}\n`
@@ -387,6 +451,19 @@ export default function AccountsScreen({ navigation }: any) {
   };
 
   // Adding an account takes over the screen — both login flows render full-screen.
+  if (signingInAgain) {
+    const entry = entryFor(signingInAgain);
+    const { Login } = entry;
+    return (
+      <Login
+        {...entry.signInAgain?.loginProps(signingInAgain)}
+        onLoginSuccess={handleSignInAgainSuccess}
+        onCancel={() => setSigningInAgain(null)}
+        title={`Sign In Again: ${entry.formatName(signingInAgain)}`}
+      />
+    );
+  }
+
   if (addingProvider) {
     const { Login, name } = addingProvider;
     return (
@@ -453,7 +530,7 @@ export default function AccountsScreen({ navigation }: any) {
                     ? {
                         color: colors.warning,
                         accessibilityLabel: 'Needs signing in again for downloads to work',
-                        onPress: showLegacyAccountInfo,
+                        onPress: () => showLegacyAccountInfo(signInAgainFor(acc)),
                       }
                     : null
                 }
@@ -469,6 +546,7 @@ export default function AccountsScreen({ navigation }: any) {
                       key={selected.account_id}
                       account={selected}
                       onAccountUpdated={handleAccountUpdated}
+                      onSignInAgain={signInAgainFor(selected)}
                     />
                   )}
 

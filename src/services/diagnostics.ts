@@ -29,13 +29,88 @@ function appVersion(): string {
   return `LibriSync ${version} (${Platform.OS} ${Platform.Version}${build})`;
 }
 
+/** First and last character around `***`; only the first when 4 characters or fewer. */
+function maskPart(text: string): string {
+  const chars = Array.from(text);
+  if (chars.length === 0) return '***';
+  if (chars.length > 4) return `${chars[0]}***${chars[chars.length - 1]}`;
+  return `${chars[0]}***`;
+}
+
+/** The first character and `***`. */
+function maskFirst(text: string): string {
+  const first = Array.from(text)[0];
+  return first ? `${first}***` : '***';
+}
+
+/**
+ * The core's `text::mask_account_id`, so the app's reports and the core's logs mask an
+ * account the same way:
+ * - an email keeps the first character of its local part and of its domain, and the
+ *   top-level domain: `john.doe@example.com` → `j***@e***.com`;
+ * - a `provider:` namespace is kept and the rest masked: `chirp:12345678` → `chirp:1***8`;
+ * - anything else keeps its first and last character: `amzn1.account.XYZ` → `a***Z`
+ *   (only the first, for 4 characters or fewer);
+ * - an empty or blank value is `[empty]`.
+ */
+export function maskAccountId(accountId: string): string {
+  const id = accountId.trim();
+  if (!id) return '[empty]';
+  const at = id.lastIndexOf('@');
+  if (at >= 0) {
+    const local = id.slice(0, at);
+    const domain = id.slice(at + 1);
+    const dot = domain.lastIndexOf('.');
+    const host = dot >= 0 ? domain.slice(0, dot) : '';
+    const tld = dot >= 0 ? domain.slice(dot + 1) : '';
+    return host && tld
+      ? `${maskFirst(local)}@${maskFirst(host)}.${tld}`
+      : `${maskFirst(local)}@${maskFirst(domain)}`;
+  }
+  const colon = id.indexOf(':');
+  if (colon >= 0) {
+    const namespace = id.slice(0, colon);
+    const rest = id.slice(colon + 1);
+    if (/^[A-Za-z0-9_-]+$/.test(namespace) && rest) return `${namespace}:${maskPart(rest)}`;
+  }
+  return maskPart(id);
+}
+
+/**
+ * Four hex digits of FNV-1a over `text`: the same account always gets the same tag, so
+ * two accounts that mask alike (`j***@e***.com`) stay apart in a report, while 16 bits
+ * say next to nothing about the value.
+ */
+function shortTag(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash >>> 16).toString(16).padStart(4, '0');
+}
+
+/**
+ * An account's display name as it may appear in a report users paste into public bug
+ * reports: masked like the core masks account ids ({@link maskAccountId}), a trailing
+ * region such as ` (US)` (Audible account names carry one) kept as is, and a short
+ * stable tag of `accountId` so accounts that mask alike stay distinguishable:
+ * `John Doe (US)` → `J***e (US) #3fa2`.
+ */
+export function maskAccountName(name: string, accountId: string): string {
+  const trimmed = name.trim();
+  const [, base, region = ''] = /^(.*?)(\s\([A-Za-z]{2,3}\))?$/.exec(trimmed) ?? [trimmed, trimmed];
+  return `${maskAccountId(base)}${region} #${shortTag(accountId.trim().toLowerCase())}`;
+}
+
 function reportFile(): File {
   return new File(Paths.document, REPORT_FILE_NAME);
 }
 
 /**
  * Render a finished sync as copyable text. `label` names what was synced (an account
- * or provider), so a multi-account report stays readable.
+ * or provider), so a multi-account report stays readable; pass an account's name
+ * through {@link maskAccountName}, as reports end up in public bug reports.
  */
 export function formatSyncReport(label: string, stats: SyncStats): string {
   const lines: string[] = [];

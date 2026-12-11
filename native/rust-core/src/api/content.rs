@@ -88,6 +88,21 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A contributor list, cleaned: a `null` list and `null` entries are dropped, and so are
+/// people without a name (Libation 09e610fe `ContributorSanitizer`; the library side does
+/// the same in `api/library.rs::people`). One `null` used to fail the whole product.
+fn contributors<'de, D>(deserializer: D) -> std::result::Result<Vec<Contributor>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let list = Option::<Vec<Option<Contributor>>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(list
+        .into_iter()
+        .flatten()
+        .filter(|person| !person.name.trim().is_empty())
+        .collect())
+}
+
 fn optional_i32_from_string_or_number<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<i32>, D::Error>
@@ -695,11 +710,11 @@ pub struct CatalogProduct {
     pub format_type: String,
 
     /// Authors, narrators, etc.
-    #[serde(rename = "authors", default, deserialize_with = "default_on_null")]
+    #[serde(rename = "authors", default, deserialize_with = "contributors")]
     pub authors: Vec<Contributor>,
 
     /// Narrators
-    #[serde(rename = "narrators", default, deserialize_with = "default_on_null")]
+    #[serde(rename = "narrators", default, deserialize_with = "contributors")]
     pub narrators: Vec<Contributor>,
 
     /// Customer ratings
@@ -1000,12 +1015,14 @@ impl AudibleClient {
     ) -> Result<ContentMetadata> {
         let endpoint = content_metadata_path(asin, version);
 
-        // TODO(unauth): upstream sends this request without credentials
-        // (`ApiUnauthenticated.AdHocNonAuthenticatedGetAsync`), so it doesn't count against
-        // the account. Switch to the unauthenticated GET helper being added to
-        // `AudibleClient` (api/client.rs) once it lands; it then needs no token refresh
-        // either.
-        let response: serde_json::Value = self.get(&endpoint).await?;
+        // Sent without credentials, like upstream's
+        // `ApiUnauthenticated.AdHocNonAuthenticatedGetAsync`: the endpoint is public, so it
+        // neither counts against the account nor needs a token refresh. The query is
+        // already in `endpoint`.
+        const NO_QUERY: [(&str, &str); 0] = [];
+        let response: serde_json::Value = self
+            .get_unauthenticated(&endpoint, &NO_QUERY)
+            .await?;
 
         // Parse metadata
         // The API may wrap in a "content_metadata" field or return directly
@@ -1388,5 +1405,60 @@ mod tests {
         assert_eq!(chapters[0].title, "Chapter 1");
         assert_eq!(chapters[0].start_offset_ms, 0);
         assert_eq!(chapters[0].length_ms, 70000);
+    }
+
+    #[test]
+    fn a_null_contributor_costs_the_entry_not_the_product() {
+        let product: CatalogProduct = serde_json::from_value(serde_json::json!({
+            "asin": "B0NULL",
+            "title": "Nulls",
+            "authors": [null, {"asin": "A1", "name": "Author"}, {"name": "  "}],
+            "narrators": [{"name": null}, null, {"name": "Narrator"}],
+        }))
+        .expect("a null entry must not fail the product");
+        assert_eq!(
+            product.authors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["Author"]
+        );
+        assert_eq!(
+            product.narrators.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["Narrator"]
+        );
+
+        let bare: CatalogProduct = serde_json::from_value(serde_json::json!({
+            "asin": "B0BARE", "title": "Bare", "authors": null
+        }))
+        .unwrap();
+        assert!(bare.authors.is_empty() && bare.narrators.is_empty());
+    }
+
+    #[tokio::test]
+    async fn content_metadata_is_requested_without_credentials() {
+        use crate::api::client::test_support;
+        let (url, seen) = test_support::serve(|_| {
+            test_support::json(
+                200,
+                r#"{"content_metadata":{"chapter_info":{"chapters":[],"runtime_length_ms":1000}}}"#,
+            )
+        })
+        .await;
+        let account = test_support::account("metadata-anon", "Atna|secret", 3600);
+        let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+
+        client.get_content_metadata("b0anon").await.unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].to_ascii_lowercase();
+        assert!(
+            test_support::path(&requests[0]).starts_with(
+                "/1.0/content/B0ANON/metadata?response_groups=chapter_info,content_reference&chapter_titles_type=Tree"
+            ),
+            "{}",
+            requests[0]
+        );
+        for header in ["x-amz-access-token", "authorization", "x-adp-token", "x-device-type-id"] {
+            assert!(!request.contains(&format!("\r\n{header}:")), "sent {header}: {}", requests[0]);
+        }
     }
 }

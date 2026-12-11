@@ -837,6 +837,95 @@ pub struct Relationship {
 }
 
 // ============================================================================
+// SYNC OPTIONS
+// ============================================================================
+
+/// What a library sync imports. Read once per sync by the caller, like upstream reads
+/// its import settings once per scan so a change mid-scan can't half-filter a library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibrarySyncOptions {
+    /// Import Audible Plus catalogue titles (`is_ayce`). Off skips them: existing Plus
+    /// books are left as they are, and since the sync no longer sees them, the end of
+    /// a complete sync marks them absent, as upstream's next scan does.
+    /// Reference: Libation 368e6952 (`Configuration.ImportPlusTitles`, default true).
+    pub import_plus_titles: bool,
+}
+
+impl Default for LibrarySyncOptions {
+    fn default() -> Self {
+        Self { import_plus_titles: true }
+    }
+}
+
+impl LibraryItem {
+    /// Upstream's `Item.IsEpisodes`: has a parent it is an episode of.
+    fn is_listed_as_episode(&self) -> bool {
+        self.relationships.iter().flatten().any(|r| {
+            relation_is(&r.relationship_to_product, "parent")
+                && relation_is(&r.relationship_type, "episode")
+        })
+    }
+
+    /// Upstream's `Item.IsSeriesParent`: has episode children and is not itself in a
+    /// season.
+    fn is_listed_as_series_parent(&self) -> bool {
+        let relationships = || self.relationships.iter().flatten();
+        relationships().any(|r| {
+            relation_is(&r.relationship_to_product, "child")
+                && relation_is(&r.relationship_type, "episode")
+        }) && !relationships().any(|r| {
+            relation_is(&r.relationship_to_product, "parent")
+                && relation_is(&r.relationship_type, "season")
+        })
+    }
+}
+
+fn relation_is(value: &Option<String>, expected: &str) -> bool {
+    value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(expected))
+}
+
+/// Apply [`LibrarySyncOptions`] to one page of items: returns the items to import and
+/// how many were skipped. Exactly upstream's rule (`ApiExtended.getItemsAsync`): only
+/// books are filtered (not podcast parents or episodes), and only those Audible marks
+/// `is_ayce: true`.
+pub fn filter_library_items(
+    items: Vec<LibraryItem>,
+    options: &LibrarySyncOptions,
+) -> (Vec<LibraryItem>, usize) {
+    if options.import_plus_titles {
+        return (items, 0);
+    }
+    let before = items.len();
+    let kept: Vec<LibraryItem> = items
+        .into_iter()
+        .filter(|item| {
+            item.is_listed_as_series_parent()
+                || item.is_listed_as_episode()
+                || item.is_ayce != Some(true)
+        })
+        .collect();
+    let skipped = before - kept.len();
+    (kept, skipped)
+}
+
+/// The library's real size from the `Total-Count` response header, which AudibleApi
+/// reads (`Api.Library.GetItemsCountAsync`); the body carries no total.
+/// AudibleApi `RemoveItemFromLibraryAsync`'s success test: the answer has an
+/// `error_code` and it is `null`.
+fn removal_confirmed(body: &serde_json::Value) -> bool {
+    body.get("error_code").is_some_and(serde_json::Value::is_null)
+}
+
+fn total_count_header(headers: &reqwest::header::HeaderMap) -> Option<i32> {
+    headers
+        .get("total-count")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .filter(|total| *total >= 0)
+}
+
+// ============================================================================
 // SYNC STATISTICS
 // ============================================================================
 
@@ -919,6 +1008,17 @@ impl AudibleClient {
     /// - Database operations fail
     /// - Validation errors prevent import
     pub async fn sync_library(&mut self, db: &Database, account: &Account) -> Result<SyncStats> {
+        self.sync_library_with(db, account, &LibrarySyncOptions::default())
+            .await
+    }
+
+    /// [`Self::sync_library`] with explicit [`LibrarySyncOptions`].
+    pub async fn sync_library_with(
+        &mut self,
+        db: &Database,
+        account: &Account,
+        sync_options: &LibrarySyncOptions,
+    ) -> Result<SyncStats> {
         let mut stats = SyncStats::new();
 
         // Fetch all library items from API
@@ -927,6 +1027,13 @@ impl AudibleClient {
 
         stats.total_items = items.len() as i32;
         stats.total_library_count = total_count;
+
+        let (items, plus_skipped) = filter_library_items(items, sync_options);
+        if plus_skipped > 0 {
+            stats.notes.push(format!(
+                "Skipped {plus_skipped} Audible Plus title(s): importing Plus titles is off"
+            ));
+        }
 
         if items.is_empty() {
             return Ok(stats);
@@ -981,6 +1088,18 @@ impl AudibleClient {
         account: &Account,
         page: i32,
     ) -> Result<SyncStats> {
+        self.sync_library_page_with(db, account, page, &LibrarySyncOptions::default())
+            .await
+    }
+
+    /// [`Self::sync_library_page`] with explicit [`LibrarySyncOptions`].
+    pub async fn sync_library_page_with(
+        &mut self,
+        db: &Database,
+        account: &Account,
+        page: i32,
+        sync_options: &LibrarySyncOptions,
+    ) -> Result<SyncStats> {
         let mut stats = SyncStats::new();
 
         // Fetch single page from API
@@ -990,7 +1109,20 @@ impl AudibleClient {
         // Parse the envelope loosely: one malformed item must cost one book, not the
         // whole page (and, because an empty/failed page ends pagination, not the whole
         // rest of the library).
-        let mut raw: serde_json::Value = self.get_with_query("/1.0/library", &options).await?;
+        let (mut raw, headers): (serde_json::Value, _) =
+            self.get_with_headers("/1.0/library", &options).await?;
+        let header_total = total_count_header(&headers);
+        log::debug!(
+            "library page {page}: Total-Count header {}",
+            header_total.map_or_else(|| "absent".to_string(), |n| format!("present ({n})"))
+        );
+        if page == 1 {
+            // Until a live run confirms the header, say in the sync report whether it came.
+            stats.notes.push(match header_total {
+                Some(total) => format!("Audible reported {total} library items (Total-Count)"),
+                None => "Audible sent no Total-Count header".to_string(),
+            });
+        }
         let mut raw_items = Self::take_raw_items(&mut raw);
 
         // An empty page is how this sync knows it has reached the end — Audible's library
@@ -1012,9 +1144,12 @@ impl AudibleClient {
 
         stats.total_items = raw_items.len() as i32;
 
-        // Audible does not return `total_results` for /1.0/library (verified against
-        // captured responses), so the only end-of-library signal is an empty page.
-        if let Some(total) = raw.get("total_results").and_then(serde_json::Value::as_i64) {
+        // The body carries no `total_results` (verified against captured responses); the
+        // real total is the `Total-Count` header. Pagination still ends only on an empty
+        // page: the header reports the size, it is not trusted to end the sync.
+        if let Some(total) = header_total {
+            stats.total_library_count = total;
+        } else if let Some(total) = raw.get("total_results").and_then(serde_json::Value::as_i64) {
             stats.total_library_count = total as i32;
         }
         stats.has_more = !raw_items.is_empty();
@@ -1042,9 +1177,17 @@ impl AudibleClient {
             }
         }
 
+        let (items, plus_skipped) = filter_library_items(items, sync_options);
+        if plus_skipped > 0 {
+            stats.notes.push(format!(
+                "Page {page}: skipped {plus_skipped} Audible Plus title(s): importing Plus titles is off"
+            ));
+        }
+
         if items.is_empty() {
-            // Every item on a non-empty page failed to parse. has_more stays true so the
-            // sync keeps going rather than treating this as the end of the library.
+            // Every item on a non-empty page failed to parse or was filtered out.
+            // has_more stays true so the sync keeps going rather than treating this as
+            // the end of the library.
             return Ok(stats);
         }
 
@@ -1277,7 +1420,7 @@ impl AudibleClient {
 
         // Fetch first page
         options.page_number = 1;
-        let first_response = self.fetch_library_page_confirmed(&options).await?;
+        let (first_response, header_total) = self.fetch_library_page_confirmed(&options).await?;
         let total_results = first_response.total_results;
         all_items.extend(first_response.items);
 
@@ -1289,7 +1432,7 @@ impl AudibleClient {
             // Fetch remaining pages
             for page_num in 2..=total_pages {
                 options.page_number = page_num;
-                let response = self.fetch_library_page_confirmed(&options).await?;
+                let (response, _) = self.fetch_library_page_confirmed(&options).await?;
                 all_items.extend(response.items);
             }
 
@@ -1300,7 +1443,7 @@ impl AudibleClient {
 
             loop {
                 options.page_number = page_num;
-                let response = self.fetch_library_page_confirmed(&options).await?;
+                let (response, _) = self.fetch_library_page_confirmed(&options).await?;
 
                 if response.items.is_empty() {
                     break;
@@ -1315,21 +1458,27 @@ impl AudibleClient {
                 }
             }
 
-            let total = all_items.len() as i32;
+            // The walk still ends on an empty page; `Total-Count` only reports the size.
+            let total = header_total.unwrap_or(all_items.len() as i32);
             Ok((all_items, total))
         }
     }
 
-    /// One library page; an empty page is requested a second time before it is believed.
+    /// One library page, with the `Total-Count` header if Audible sent it; an empty page
+    /// is requested a second time before it is believed.
     async fn fetch_library_page_confirmed(
         &self,
         options: &LibraryOptions,
-    ) -> Result<LibraryResponse> {
-        let response: LibraryResponse = self.get_with_query("/1.0/library", options).await?;
+    ) -> Result<(LibraryResponse, Option<i32>)> {
+        let (response, headers): (LibraryResponse, _) =
+            self.get_with_headers("/1.0/library", options).await?;
+        let total = total_count_header(&headers);
         if !response.items.is_empty() {
-            return Ok(response);
+            return Ok((response, total));
         }
-        self.get_with_query("/1.0/library", options).await
+        let (response, headers): (LibraryResponse, _) =
+            self.get_with_headers("/1.0/library", options).await?;
+        Ok((response, total_count_header(&headers).or(total)))
     }
 
     /// Import library items into database
@@ -1527,6 +1676,84 @@ impl AudibleClient {
         }
 
         Ok(result)
+    }
+
+    /// Remove an Audible Plus title from the account's Audible library, then mark it absent
+    /// for that account here. Returns whether Audible removed it.
+    ///
+    /// This changes the user's Audible account, and the only way back is re-adding the
+    /// title on Audible, so before sending anything it refuses unless *this account's*
+    /// link says Plus (`BookAccounts.is_ayce = 1`, set per account by every sync).
+    /// `Books.is_ayce` is shared by every account holding the book (the last sync to
+    /// write it wins), so it can't tell a title account A bought from the same title
+    /// account B borrows through Plus. A link no sync has stamped since migration 14 is
+    /// NULL, and refused until the next sync.
+    ///
+    /// The request is exactly AudibleApi's `Api.RemoveItemFromLibraryAsync` (33be801,
+    /// used by Libation 1514de54 / c95dccd2): `DELETE /1.0/library/item/{asin}/
+    /// default_iphone_loan_id`, authenticated; removed only when the answer is a 2xx JSON
+    /// object whose `error_code` is present and `null`. Audible answering with a refusal
+    /// (any other 2xx body, or a 4xx other than 401/429) is `Ok(false)`, as upstream's `false`;
+    /// a network or sign-in failure is an error. Upstream then deletes the book locally;
+    /// we only mark it absent, which the next sync confirms (or clears, if Audible kept it).
+    pub async fn remove_plus_title_from_library(
+        &self,
+        db: &Database,
+        account_id: &str,
+        asin: &str,
+    ) -> Result<bool> {
+        let asin = asin.trim();
+        if asin.is_empty() {
+            return Err(crate::LibationError::InvalidInput("asin is required".into()));
+        }
+
+        let held: Option<(i64, bool, String)> = sqlx::query_as(
+            r#"
+            SELECT b.book_id, COALESCE(ba.is_ayce, 0), COALESCE(b.source, 'audible')
+            FROM Books b
+            JOIN BookAccounts ba ON ba.book_id = b.book_id AND ba.account = ?1
+            WHERE b.audible_product_id = ?2 AND ba.is_deleted = 0
+            "#,
+        )
+        .bind(account_id)
+        .bind(asin)
+        .fetch_optional(db.pool())
+        .await?;
+        let Some((book_id, is_ayce, source)) = held else {
+            return Err(crate::LibationError::RecordNotFound(format!(
+                "'{asin}' is not in the library of account '{account_id}'"
+            )));
+        };
+        if source != "audible" || !is_ayce {
+            return Err(crate::LibationError::InvalidInput(format!(
+                "'{asin}' is not held through Audible Plus by account '{account_id}'; only Plus titles can be removed from the Audible library (sync first if it is one)"
+            )));
+        }
+
+        let endpoint = format!("/1.0/library/item/{asin}/default_iphone_loan_id");
+        let removed = match self.delete::<serde_json::Value>(&endpoint).await {
+            Ok(body) => removal_confirmed(&body),
+            // The client turns a 2xx body carrying an `error_code` into this error, and a
+            // 4xx is Audible answering no. Both are upstream's `false`.
+            Err(crate::LibationError::ApiRequestFailed { status_code: Some(status), .. })
+                if (200..300).contains(&status)
+                    || ((400..500).contains(&status) && status != 401 && status != 429) =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+        };
+
+        if removed {
+            sqlx::query(
+                "UPDATE BookAccounts SET absent_from_last_scan = 1 WHERE book_id = ? AND account = ?",
+            )
+            .bind(book_id)
+            .bind(account_id)
+            .execute(db.pool())
+            .await?;
+        }
+        Ok(removed)
     }
 
     /// Mark books absent from last scan
@@ -1950,13 +2177,18 @@ async fn import_book(
     upsert_library_book(conn, book_id, account_id, &date_added, item.is_unavailable(now)).await?;
 
     // Re-set on every scan: a Plus title's end date moves, and a title bought outright
-    // after being borrowed loses it (Libation fcd79c55).
-    sqlx::query("UPDATE BookAccounts SET included_until = ? WHERE book_id = ? AND account = ?")
-        .bind(item.included_until(now))
-        .bind(book_id)
-        .bind(account_id)
-        .execute(&mut *conn)
-        .await?;
+    // after being borrowed loses it (Libation fcd79c55). Plus status is per account
+    // (`LibraryBook.SetIsAudiblePlus`, LibraryBookImporter.cs:90): one account can own
+    // the title while another holds it through Plus.
+    sqlx::query(
+        "UPDATE BookAccounts SET included_until = ?, is_ayce = ? WHERE book_id = ? AND account = ?",
+    )
+    .bind(item.included_until(now))
+    .bind(item.is_ayce == Some(true))
+    .bind(book_id)
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await?;
 
     link_contributors(conn, book_id, item, contributor_cache).await?;
     link_series(conn, book_id, item, series_cache).await?;
@@ -3363,6 +3595,13 @@ mod tests {
             !absent(&db, "OTHER_ACCOUNT", "someone-else").await,
             "other accounts are untouched"
         );
+
+        // Run again: the same books stay absent, and none is counted twice.
+        let again = mark_absent_after_paged_sync(db.pool(), "acct", &complete_report(generation))
+            .await
+            .unwrap();
+        assert_eq!(again.marked, 0, "only newly flagged books are counted");
+        assert!(absent(&db, "GONE", "acct").await);
     }
 
     #[tokio::test]
@@ -3892,7 +4131,12 @@ mod tests {
         let stats = client.sync_library_page(&db, &account, 1).await.unwrap();
         assert_eq!((stats.total_items, stats.books_added), (1, 1));
         assert!(stats.errors.is_empty(), "{:?}", stats.errors);
-        assert_eq!(stats.notes.len(), 1, "{:?}", stats.notes);
+        assert_eq!(
+            stats.notes.iter().filter(|n| n.contains("transient")).count(),
+            1,
+            "{:?}",
+            stats.notes
+        );
 
         // Older JSON without `notes` still reads.
         let old: SyncStats = serde_json::from_value(serde_json::json!({
@@ -3901,5 +4145,296 @@ mod tests {
         }))
         .unwrap();
         assert!(old.notes.is_empty());
+    }
+
+    // ------------------------------------------------------------------ wave 2
+
+    use crate::api::client::test_support;
+
+    /// A raw HTTP 200 JSON answer with extra header lines (each ending in `\r\n`).
+    fn json_with_headers(extra_headers: &str, body: &str) -> test_support::Reply {
+        test_support::Reply::Raw(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    }
+
+    fn header_of<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    }
+
+    #[test]
+    fn plus_titles_are_skipped_only_when_asked_and_only_books() {
+        let page = items(serde_json::json!([
+            {"asin": "OWNED", "title": "Owned", "is_ayce": false},
+            {"asin": "NO_FLAG", "title": "No flag"},
+            {"asin": "PLUS", "title": "Plus", "is_ayce": true},
+            // A Plus podcast parent and a Plus episode stay (upstream filters books only).
+            {"asin": "PARENT", "title": "Podcast", "is_ayce": true, "relationships": [
+                {"asin": "EP1", "relationship_to_product": "child", "relationship_type": "episode"}]},
+            {"asin": "EP1", "title": "Episode", "is_ayce": true, "relationships": [
+                {"asin": "PARENT", "relationship_to_product": "parent", "relationship_type": "episode"}]},
+            // A season inside a series is not a series parent upstream: it is filtered.
+            {"asin": "SEASON", "title": "Season", "is_ayce": true, "relationships": [
+                {"asin": "EP2", "relationship_to_product": "child", "relationship_type": "episode"},
+                {"asin": "SERIES", "relationship_to_product": "parent", "relationship_type": "season"}]},
+        ]));
+        let asins = |items: &[LibraryItem]| items.iter().map(|i| i.asin.clone()).collect::<Vec<_>>();
+
+        let (kept, skipped) = filter_library_items(page.clone(), &LibrarySyncOptions::default());
+        assert_eq!((kept.len(), skipped), (6, 0), "the default imports everything");
+
+        let off = LibrarySyncOptions { import_plus_titles: false };
+        let (kept, skipped) = filter_library_items(page, &off);
+        assert_eq!(skipped, 2);
+        assert_eq!(asins(&kept), ["OWNED", "NO_FLAG", "PARENT", "EP1"]);
+
+        // The option's JSON form defaults to importing.
+        let parsed: LibrarySyncOptions = serde_json::from_str("{}").unwrap();
+        assert!(parsed.import_plus_titles);
+    }
+
+    #[tokio::test]
+    async fn a_page_reports_the_total_count_header_and_skips_plus_titles_when_asked() {
+        let (url, _) = test_support::serve(|request| {
+            if page_of(test_support::path(request)) == 1 {
+                json_with_headers(
+                    "Total-Count: 1234\r\n",
+                    r#"{"items":[
+                        {"asin":"OWNED","title":"Owned","content_type":"Product","is_ayce":false},
+                        {"asin":"PLUS","title":"Plus","content_type":"Product","is_ayce":true}]}"#,
+                )
+            } else {
+                test_support::json(200, r#"{"items":[]}"#)
+            }
+        })
+        .await;
+        let mut client = client().with_base_url(&url);
+        let db = Database::new_in_memory().await.unwrap();
+        let account = Account::new("acct".to_string()).unwrap();
+
+        let off = LibrarySyncOptions { import_plus_titles: false };
+        let stats = client.sync_library_page_with(&db, &account, 1, &off).await.unwrap();
+        assert_eq!(stats.total_library_count, 1234);
+        assert_eq!(stats.total_items, 2, "the page's raw size still drives paging");
+        assert_eq!(stats.books_added, 1);
+        assert!(stats.has_more);
+        assert!(stats.notes.iter().any(|n| n.contains("1234")), "{:?}", stats.notes);
+        assert!(stats.notes.iter().any(|n| n.contains("skipped 1 Audible Plus")), "{:?}", stats.notes);
+
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT audible_product_id FROM Books ORDER BY 1")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, ["OWNED"]);
+    }
+
+    #[tokio::test]
+    async fn without_the_header_the_total_stays_unknown_and_the_report_says_so() {
+        let (url, _) = test_support::serve(|_| {
+            test_support::json(200, r#"{"items":[{"asin":"A1","title":"One","content_type":"Product"}]}"#)
+        })
+        .await;
+        let mut client = client().with_base_url(&url);
+        let db = Database::new_in_memory().await.unwrap();
+        let account = Account::new("acct".to_string()).unwrap();
+
+        let stats = client.sync_library_page(&db, &account, 1).await.unwrap();
+        assert_eq!(stats.total_library_count, 0);
+        assert!(stats.notes.iter().any(|n| n.contains("no Total-Count")), "{:?}", stats.notes);
+
+        // Later pages don't repeat the note.
+        let stats = client.sync_library_page(&db, &account, 2).await.unwrap();
+        assert!(stats.notes.is_empty(), "{:?}", stats.notes);
+    }
+
+    #[tokio::test]
+    async fn the_full_sync_takes_its_total_from_the_header() {
+        let (url, _) = test_support::serve(|request| match page_of(test_support::path(request)) {
+            1 => json_with_headers(
+                "total-count: 3\r\n",
+                r#"{"items":[{"asin":"A1","title":"One","content_type":"Product"}]}"#,
+            ),
+            _ => test_support::json(200, r#"{"items":[]}"#),
+        })
+        .await;
+        let mut client = client().with_base_url(&url);
+        let (items, total) = client
+            .fetch_all_library_items(LibraryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1, "the walk still ends on an empty page");
+        assert_eq!(total, 3);
+    }
+
+    async fn plus_book(db: &Database, asin: &str, account: &str, is_ayce: bool) -> i64 {
+        let id = insert_book(db, asin, 1, None, 60).await;
+        sqlx::query("UPDATE Books SET is_ayce = ? WHERE book_id = ?")
+            .bind(is_ayce)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        link(db, id, account, None).await;
+        sqlx::query("UPDATE BookAccounts SET is_ayce = ? WHERE book_id = ? AND account = ?")
+            .bind(is_ayce)
+            .bind(id)
+            .bind(account)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        id
+    }
+
+    /// One account bought the title, another holds it through Plus: only the Plus
+    /// account may remove it, whichever sync wrote `Books.is_ayce` last.
+    #[tokio::test]
+    async fn a_title_one_account_bought_is_never_removed_for_it() {
+        let (url, seen) = test_support::serve(|_| test_support::json(200, r#"{"error_code":null}"#)).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let mut conn = db.pool().acquire().await.unwrap();
+        let item = |is_ayce: bool| -> LibraryItem {
+            serde_json::from_value(serde_json::json!({
+                "asin": "B0SHARED", "title": "Shared", "content_type": "Product",
+                "purchase_date": "2026-01-01T00:00:00Z", "is_ayce": is_ayce
+            }))
+            .unwrap()
+        };
+        let empty = HashMap::new();
+        let now = Utc::now();
+        // The owner syncs first, the Plus account last: the shared flag now says Plus.
+        import_book(&mut conn, &item(false), "owner", &empty, &empty, now).await.unwrap();
+        import_book(&mut conn, &item(true), "plus", &empty, &empty, now).await.unwrap();
+        drop(conn);
+        let shared: bool =
+            sqlx::query_scalar("SELECT is_ayce FROM Books WHERE audible_product_id = 'B0SHARED'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(shared, "the shared flag is the last writer's");
+        let book = crate::storage::queries::find_book_with_relations_by_asin(db.pool(), "B0SHARED")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(book.plus_accounts.as_deref(), Some("plus"));
+
+        let account = test_support::account("remove-shared", "Atna|t", 3600);
+        let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+        let owner = client.remove_plus_title_from_library(&db, "owner", "B0SHARED").await;
+        assert_eq!(owner.unwrap_err().error_code(), "invalid_input");
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached Audible for the owner");
+
+        assert!(client.remove_plus_title_from_library(&db, "plus", "B0SHARED").await.unwrap());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // A link no sync has stamped since migration 14 is refused too.
+        let legacy = plus_book(&db, "B0LEGACY", "acct", true).await;
+        sqlx::query("UPDATE BookAccounts SET is_ayce = NULL WHERE book_id = ?")
+            .bind(legacy)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let unstamped = client.remove_plus_title_from_library(&db, "acct", "B0LEGACY").await;
+        assert_eq!(unstamped.unwrap_err().error_code(), "invalid_input");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn removing_a_plus_title_sends_upstreams_request_and_marks_it_absent() {
+        let (url, seen) = test_support::serve(|_| {
+            test_support::json(200, r#"{"error_code":null,"message":"Removed"}"#)
+        })
+        .await;
+        let db = Database::new_in_memory().await.unwrap();
+        plus_book(&db, "B0PLUS", "acct", true).await;
+        let account = test_support::account("remove-ok", "Atna|token", 3600);
+        let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+
+        let removed = client
+            .remove_plus_title_from_library(&db, "acct", "B0PLUS")
+            .await
+            .unwrap();
+        assert!(removed);
+        assert!(absent(&db, "B0PLUS", "acct").await);
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("DELETE /1.0/library/item/B0PLUS/default_iphone_loan_id HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        // No signing keys on this account: the access token authenticates it.
+        assert_eq!(header_of(&requests[0], "x-amz-access-token"), Some("Atna|token"));
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_signed_when_the_account_can_sign() {
+        use rsa::pkcs8::EncodePrivateKey;
+        let (url, seen) = test_support::serve(|_| test_support::json(200, r#"{"error_code":null}"#)).await;
+        let db = Database::new_in_memory().await.unwrap();
+        plus_book(&db, "B0SIGN", "acct", true).await;
+        let mut account = test_support::account("remove-signed", "Atna|token", 3600);
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let identity = account.identity.as_mut().unwrap();
+        identity.adp_token = "{enc:adp}".to_string();
+        identity.device_private_key =
+            key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+        let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+
+        assert!(client.remove_plus_title_from_library(&db, "acct", "B0SIGN").await.unwrap());
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(header_of(&requests[0], "x-adp-token"), Some("{enc:adp}"));
+        assert_eq!(header_of(&requests[0], "x-adp-alg"), Some("SHA256withRSA:1.0"));
+        assert!(header_of(&requests[0], "x-adp-signature").is_some());
+        assert_eq!(header_of(&requests[0], "x-amz-access-token"), None);
+    }
+
+    #[tokio::test]
+    async fn a_removal_audible_does_not_confirm_changes_nothing_here() {
+        let replies = [
+            test_support::json(200, r#"{"error_code":"000123","message":"No"}"#),
+            test_support::json(200, r#"{"message":"no error_code at all"}"#),
+            test_support::json(404, r#"{"message":"Not found"}"#),
+        ];
+        for (n, reply) in replies.into_iter().enumerate() {
+            let reply = std::sync::Mutex::new(Some(reply));
+            let (url, _) = test_support::serve(move |_| reply.lock().unwrap().take().unwrap()).await;
+            let db = Database::new_in_memory().await.unwrap();
+            plus_book(&db, "B0PLUS", "acct", true).await;
+            let account = test_support::account(&format!("remove-refused-{n}"), "Atna|t", 3600);
+            let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+
+            let removed = client
+                .remove_plus_title_from_library(&db, "acct", "B0PLUS")
+                .await
+                .unwrap();
+            assert!(!removed, "case {n}");
+            assert!(!absent(&db, "B0PLUS", "acct").await, "case {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plus_title_this_account_holds_is_ever_sent() {
+        let (url, seen) = test_support::serve(|_| test_support::json(200, r#"{"error_code":null}"#)).await;
+        let db = Database::new_in_memory().await.unwrap();
+        plus_book(&db, "B0OWNED", "acct", false).await;
+        plus_book(&db, "B0OTHER", "someone-else", true).await;
+        let account = test_support::account("remove-refuse", "Atna|t", 3600);
+        let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+
+        let owned = client.remove_plus_title_from_library(&db, "acct", "B0OWNED").await;
+        assert_eq!(owned.unwrap_err().error_code(), "invalid_input");
+        let elsewhere = client.remove_plus_title_from_library(&db, "acct", "B0OTHER").await;
+        assert_eq!(elsewhere.unwrap_err().error_code(), "not_found");
+        let blank = client.remove_plus_title_from_library(&db, "acct", "  ").await;
+        assert_eq!(blank.unwrap_err().error_code(), "invalid_input");
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached Audible");
     }
 }

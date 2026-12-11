@@ -276,7 +276,12 @@ impl Provider for AudibleProvider {
         // Just-in-time token refresh before the API call (matches the behaviour
         // the JNI sync path had inline).
         let account = Self::valid_account(db, creds).await?;
-        let mut client = AudibleClient::new(account.clone())?;
+        // The token store persists a token refreshed after a 401, so it survives
+        // the process instead of being refreshed again next time.
+        let mut client = AudibleClient::new(account.clone())?.with_token_store(db.pool().clone());
+        // Default options, so `import_plus_titles` is always on here: the generic provider
+        // path (the LibriSync Server's sync) imports Plus titles unconditionally. Only the
+        // app's JNI sync honours the setting (`sync_library_page_with`).
         client.sync_library_page(db, &account, page).await
     }
 
@@ -288,7 +293,7 @@ impl Provider for AudibleProvider {
         _options: &PlanOptions,
     ) -> Result<DownloadPlan> {
         let account = Self::valid_account(db, creds).await?;
-        let client = AudibleClient::new(account)?;
+        let client = AudibleClient::new(account)?.with_token_store(db.pool().clone());
         let license = client
             .build_download_license(item_ref, DownloadQuality::High, false)
             .await?;

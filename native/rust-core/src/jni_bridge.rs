@@ -142,13 +142,21 @@ fn error_response(error: &str) -> String {
 /// Error envelope carrying a stable machine-readable code alongside the message, so the
 /// Kotlin side can act on a failure instead of matching on prose. The codes come from
 /// [`crate::LibationError::error_code`], shared with the server.
+///
+/// A licence refusal also carries its two flags, `throttled` and `not_entitled`, so the
+/// caller can tell "Audible is rate-limiting the account" from "this account doesn't own
+/// the title" (a Plus title without membership) without matching on the message.
 fn error_response_coded(error: &crate::LibationError) -> String {
-    serde_json::json!({
+    let mut envelope = serde_json::json!({
         "success": false,
         "error": error.to_string(),
         "error_code": error.error_code(),
-    })
-    .to_string()
+    });
+    if let crate::LibationError::LicenseDenied { throttled, not_entitled, .. } = error {
+        envelope["throttled"] = serde_json::Value::Bool(*throttled);
+        envelope["not_entitled"] = serde_json::Value::Bool(*not_entitled);
+    }
+    envelope.to_string()
 }
 
 /// Wrap a function call with panic catching
@@ -524,31 +532,29 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRefres
         .into_raw()
 }
 
-/// Ensure access token is valid, refreshing if expired or expiring soon
+/// Make a stored Audible account's access token good for at least `min_seconds_left`
+/// more seconds, refreshing through the single-flight path only if needed.
 ///
-/// This is a just-in-time token refresh function that checks if the access token
-/// is expired or expiring within the threshold, and automatically refreshes it if needed.
+/// The refreshed tokens are saved by patching the stored row's tokens (never by
+/// overwriting the whole account JSON), and the account is returned as it is stored
+/// afterwards. Callers use the returned account and save nothing themselves.
 ///
 /// # Arguments (JSON string)
 /// ```json
 /// {
-///   "db_path": "/data/data/.../libation.db",
-///   "account_json": "{...}",
-///   "refresh_threshold_minutes": 30
+///   "db_path": "/data/data/.../audible.db",
+///   "account_id": "amzn1.account...:us",   // matched regardless of case
+///   "min_seconds_left": 1800               // optional, default 1800
 /// }
 /// ```
 ///
 /// # Returns (JSON)
 /// ```json
-/// {
-///   "success": true,
-///   "data": {
-///     "account_json": "{...}",
-///     "was_refreshed": true,
-///     "new_expiry": "2025-10-26T12:00:00Z"
-///   }
-/// }
+/// { "success": true, "data": { "account": { ...stored account JSON object... } } }
 /// ```
+/// Errors carry `error_code`: `auth_expired` when Amazon refuses the refresh token (sign
+/// in again), `network` when the token endpoint can't be reached, `not_found` for an
+/// unknown account, `invalid_input` for a non-Audible account.
 #[no_mangle]
 pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeEnsureValidToken(
     mut env: JNIEnv,
@@ -561,13 +567,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeEnsure
         #[derive(Deserialize)]
         struct Params {
             db_path: String,
-            account_json: String,
-            #[serde(default = "default_threshold")]
-            refresh_threshold_minutes: i64,
+            account_id: String,
+            #[serde(default = "default_min_seconds_left")]
+            min_seconds_left: i64,
         }
 
-        fn default_threshold() -> i64 {
-            30
+        fn default_min_seconds_left() -> i64 {
+            30 * 60
         }
 
         match (move || -> crate::Result<String> {
@@ -575,51 +581,21 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeEnsure
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
 
-            let result = RUNTIME.block_on(async {
+            let account_json = RUNTIME.block_on(async {
                 let db = crate::storage::Database::new(&params.db_path).await?;
-
-                // Parse original account to get expiry before refresh
-                let original_account: crate::api::auth::Account =
-                    serde_json::from_str(&params.account_json).map_err(|e| {
-                        crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
-                    })?;
-                let original_expiry = original_account
-                    .identity
-                    .as_ref()
-                    .map(|i| i.access_token.expires_at);
-
-                // Ensure token is valid
-                let account_json = crate::api::auth::ensure_valid_token(
+                crate::api::auth::ensure_stored_account_token(
                     db.pool(),
-                    &params.account_json,
-                    params.refresh_threshold_minutes,
+                    &params.account_id,
+                    params.min_seconds_left,
                 )
-                .await?;
-
-                // Parse updated account to get new expiry
-                let updated_account: crate::api::auth::Account =
-                    serde_json::from_str(&account_json).map_err(|e| {
-                        crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
-                    })?;
-                let new_expiry = updated_account
-                    .identity
-                    .as_ref()
-                    .map(|i| i.access_token.expires_at);
-
-                let was_refreshed = original_expiry != new_expiry;
-
-                Ok::<serde_json::Value, crate::LibationError>(serde_json::json!({
-                    "account_json": account_json,
-                    "was_refreshed": was_refreshed,
-                    "new_expiry": new_expiry.map(|e| e.to_rfc3339()),
-                    "original_expiry": original_expiry.map(|e| e.to_rfc3339()),
-                }))
+                .await
             })?;
+            let account: serde_json::Value = serde_json::from_str(&account_json)?;
 
-            Ok(success_response(result))
+            Ok(success_response(serde_json::json!({ "account": account })))
         })() {
             Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
+            Err(e) => error_response_coded(&e),
         }
     });
 
@@ -794,7 +770,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
 /// {
 ///   "db_path": "/data/data/.../libation.db",
 ///   "account_json": "{...}", // serialized Account object
-///   "page": 1 // page number (1-indexed)
+///   "page": 1, // page number (1-indexed)
+///   "import_plus_titles": true // optional, default true (Libation 368e6952)
 /// }
 /// ```
 ///
@@ -804,15 +781,18 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
 ///   "success": true,
 ///   "data": {
 ///     "total_items": 50,
-///     "total_library_count": 150,
+///     "total_library_count": 150, // Audible's Total-Count header when sent
 ///     "books_added": 10,
 ///     "books_updated": 40,
 ///     "books_absent": 0,
 ///     "errors": [],
+///     "notes": [],
 ///     "has_more": true
 ///   }
 /// }
 /// ```
+/// Errors carry `error_code` (`auth_expired`, `network`, ...): a worker stops on
+/// `auth_expired` instead of retrying every page.
 #[no_mangle]
 pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLibraryPage(
     mut env: JNIEnv,
@@ -827,6 +807,11 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
             db_path: String,
             account_json: String,
             page: i32,
+            #[serde(default = "default_true")]
+            import_plus_titles: bool,
+        }
+        fn default_true() -> bool {
+            true
         }
 
         match (move || -> crate::Result<String> {
@@ -853,13 +838,18 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
                 let mut client = crate::api::client::AudibleClient::new(account.clone())?
                     .with_token_store(db.pool().clone());
 
-                client.sync_library_page(&db, &account, params.page).await
+                let options = crate::api::library::LibrarySyncOptions {
+                    import_plus_titles: params.import_plus_titles,
+                };
+                client
+                    .sync_library_page_with(&db, &account, params.page, &options)
+                    .await
             })?;
 
             Ok(success_response(result))
         })() {
             Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
+            Err(e) => error_response_coded(&e),
         }
     });
 
@@ -1215,7 +1205,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeProvid
             Ok(success_response(result))
         })() {
             Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
+            Err(e) => error_response_coded(&e),
         }
     });
 
@@ -1256,7 +1246,12 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeBeginP
 
             let generation = RUNTIME.block_on(async {
                 let db = crate::storage::Database::new(&params.db_path).await?;
-                crate::storage::queries::begin_paged_sync(db.pool(), &params.account_id).await
+                // The stored spelling, which the sync stamps books with.
+                let account_id =
+                    crate::storage::accounts::resolve_account_id(db.pool(), &params.account_id)
+                        .await?
+                        .unwrap_or(params.account_id);
+                crate::storage::queries::begin_paged_sync(db.pool(), &account_id).await
             })?;
 
             Ok(success_response(serde_json::json!({ "generation": generation })))
@@ -1304,9 +1299,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeMarkAb
 
             let result = RUNTIME.block_on(async {
                 let db = crate::storage::Database::new(&params.db_path).await?;
+                let account_id =
+                    crate::storage::accounts::resolve_account_id(db.pool(), &params.account_id)
+                        .await?
+                        .unwrap_or(params.account_id);
                 crate::storage::queries::mark_absent_after_paged_sync(
                     db.pool(),
-                    &params.account_id,
+                    &account_id,
                     &params.report,
                 )
                 .await
@@ -1316,6 +1315,70 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeMarkAb
         })() {
             Ok(result) => result,
             Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Remove an Audible Plus title from the user's Audible library, then mark it absent here
+/// for that account. Refuses (`invalid_input`) a book that isn't a Plus title, and
+/// (`not_found`) one the account doesn't hold, before sending anything: this writes to
+/// the user's Audible account. Upstream: Libation 1514de54 / c95dccd2, AudibleApi
+/// `RemoveItemFromLibraryAsync` (`DELETE /1.0/library/item/{asin}/default_iphone_loan_id`).
+///
+/// Params: `{ "db_path": .., "account_id": .., "asin": .. }`.
+/// Returns `{ "removed": bool }`: false when Audible answered but did not confirm the
+/// removal. Errors carry `error_code` (`auth_expired`, `network`, ...).
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRemoveFromAudibleLibrary(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            db_path: String,
+            account_id: String,
+            asin: String,
+        }
+
+        match (move || -> crate::Result<String> {
+            let params_str = params_str_result?;
+            let params: Params = serde_json::from_str(&params_str)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+
+            let removed = RUNTIME.block_on(async {
+                let db = crate::storage::Database::new(&params.db_path).await?;
+                // A fresh token first: the removal is one request the user asked for, and
+                // a 401 on it would otherwise cost a refresh mid-request.
+                let account_json = crate::api::auth::ensure_stored_account_token(
+                    db.pool(),
+                    &params.account_id,
+                    5 * 60,
+                )
+                .await?;
+                let account: crate::api::auth::Account = serde_json::from_str(&account_json)
+                    .map_err(|e| {
+                        crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
+                    })?;
+                let account_id = account.account_id.clone();
+                let client = crate::api::client::AudibleClient::new(account)?
+                    .with_token_store(db.pool().clone());
+                client
+                    .remove_plus_title_from_library(&db, &account_id, &params.asin)
+                    .await
+            })?;
+
+            Ok(success_response(serde_json::json!({ "removed": removed })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response_coded(&e),
         }
     });
 
@@ -1505,6 +1568,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                         "isbn": book.isbn,
                         "copyright": book.copyright,
                         "included_until": book.included_until,
+                        "absent": book.absent,
+                        "plus_accounts": book.plus_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                        "absent_accounts": book.absent_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,
@@ -1618,6 +1688,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                         "isbn": book.isbn,
                         "copyright": book.copyright,
                         "included_until": book.included_until,
+                        "absent": book.absent,
+                        "plus_accounts": book.plus_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                        "absent_accounts": book.absent_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,
@@ -1894,6 +1971,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                         "isbn": book.isbn,
                         "copyright": book.copyright,
                         "included_until": book.included_until,
+                        "absent": book.absent,
+                        "plus_accounts": book.plus_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                        "absent_accounts": book.absent_accounts.as_deref()
+                            .map(|a| a.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                            .unwrap_or_default(),
                         "title": book.title,
                         "subtitle": book.subtitle,
                         "description": book.description,
@@ -3752,8 +3836,15 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSaveAc
                     crate::LibationError::InvalidInput("Missing account_id".to_string())
                 })?;
 
-                crate::storage::accounts::save_account(db.pool(), account_id, &params.account_json)
-                    .await?;
+                // Keeps the stored tokens when they're newer than the ones given: the
+                // workers save their whole copy after `refreshAccessToken`, and a stale
+                // copy must not put an older token over a concurrent refresh's.
+                crate::storage::accounts::save_account_keeping_newer_tokens(
+                    db.pool(),
+                    account_id,
+                    &params.account_json,
+                )
+                .await?;
 
                 Ok(success_response(serde_json::json!({"saved": true})))
             })
@@ -4411,6 +4502,28 @@ mod tests {
         let response = error_response("Test error");
         assert!(response.contains("\"success\":false"));
         assert!(response.contains("Test error"));
+    }
+
+    #[test]
+    fn a_licence_refusal_envelope_carries_its_flags() {
+        let denied = crate::LibationError::LicenseDenied {
+            reason: "Ownership: RequesterEligibility".to_string(),
+            throttled: false,
+            not_entitled: true,
+        };
+        let envelope: serde_json::Value =
+            serde_json::from_str(&error_response_coded(&denied)).unwrap();
+        assert_eq!(envelope["error_code"], "license_denied");
+        assert_eq!(envelope["not_entitled"], true);
+        assert_eq!(envelope["throttled"], false);
+
+        // Other errors keep the plain coded shape.
+        let other: serde_json::Value = serde_json::from_str(&error_response_coded(
+            &crate::LibationError::AuthenticationFailed { message: "x".into(), account_id: None },
+        ))
+        .unwrap();
+        assert_eq!(other["error_code"], "auth_expired");
+        assert!(other.get("not_entitled").is_none() && other.get("throttled").is_none());
     }
 
     #[test]

@@ -2129,7 +2129,7 @@ pub(crate) async fn persist_refreshed_tokens(
 ) -> Result<()> {
     use crate::storage::accounts::{get_account, save_account};
 
-    let json = match get_account(pool, account_id).await? {
+    let (row_id, json) = match get_account(pool, account_id).await? {
         Some(stored) => {
             let mut stored: serde_json::Value = serde_json::from_str(&stored)?;
             let stored_serial = stored["identity"]["device_serial_number"].as_str();
@@ -2141,11 +2141,14 @@ pub(crate) async fn persist_refreshed_tokens(
                 return Ok(());
             }
             patch_identity_tokens(&mut stored, identity)?;
-            stored.to_string()
+            // The row's own spelling of the id (lookups ignore case; a save keeps the
+            // stored spelling either way, this just names the row we read).
+            let row_id = stored["account_id"].as_str().unwrap_or(account_id).to_string();
+            (row_id, stored.to_string())
         }
-        None => fallback_json.to_string(),
+        None => (account_id.to_string(), fallback_json.to_string()),
     };
-    save_account(pool, account_id, &json).await
+    save_account(pool, &row_id, &json).await
 }
 
 /// Set `identity.access_token` and `identity.refresh_token` inside an account JSON value,
@@ -2208,6 +2211,65 @@ pub async fn ensure_valid_token(
     account_json: &str,
     refresh_threshold_minutes: i64,
 ) -> Result<String> {
+    ensure_valid_token_within(
+        pool,
+        account_json,
+        chrono::Duration::minutes(refresh_threshold_minutes),
+    )
+    .await
+}
+
+/// The stored account `account_id`, with an access token good for at least
+/// `min_seconds_left` more seconds.
+///
+/// Reads the row (the id matches regardless of case), refreshes through the single-flight
+/// path only if needed, saves by patching just the row's tokens (never a whole-JSON
+/// overwrite), and returns the row as it is stored afterwards. This is what the bridges'
+/// `ensureValidToken` calls; callers no longer refresh and save themselves.
+///
+/// # Errors
+/// - `AccountNotFound` when there is no such account;
+/// - `InvalidInput` for an account of another provider (only Audible tokens refresh);
+/// - `AuthenticationFailed` (`auth_expired`) when Amazon refuses the refresh token;
+///   an unreachable or overloaded token endpoint stays `network`.
+pub async fn ensure_stored_account_token(
+    pool: &SqlitePool,
+    account_id: &str,
+    min_seconds_left: i64,
+) -> Result<String> {
+    use crate::storage::accounts::get_account;
+
+    let stored = get_account(pool, account_id)
+        .await?
+        .ok_or_else(|| LibationError::AccountNotFound(account_id.to_string()))?;
+    let value: serde_json::Value = serde_json::from_str(&stored)?;
+    let provider = value["provider"].as_str().unwrap_or("audible");
+    if provider != "audible" {
+        return Err(LibationError::InvalidInput(format!(
+            "Account '{account_id}' is a {provider} account; only Audible tokens are refreshed here"
+        )));
+    }
+
+    ensure_valid_token_within(
+        pool,
+        &stored,
+        chrono::Duration::seconds(min_seconds_left.max(0)),
+    )
+    .await?;
+
+    // Whatever is stored now: the refresh's tokens, or a newer sign-in's that the
+    // refresh correctly left alone.
+    let row_id = value["account_id"].as_str().unwrap_or(account_id);
+    get_account(pool, row_id)
+        .await?
+        .ok_or_else(|| LibationError::AccountNotFound(account_id.to_string()))
+}
+
+async fn ensure_valid_token_within(
+    pool: &SqlitePool,
+    account_json: &str,
+    threshold: chrono::Duration,
+) -> Result<String> {
     let mut account_value: serde_json::Value = serde_json::from_str(account_json)
         .map_err(|e| LibationError::InvalidInput(format!("Invalid account JSON: {}", e)))?;
     let account: Account = serde_json::from_value(account_value.clone())
@@ -2219,7 +2281,6 @@ pub async fn ensure_valid_token(
         )
     })?;
 
-    let threshold = chrono::Duration::minutes(refresh_threshold_minutes);
     let expiring = |token: &AccessToken| Utc::now() >= token.expires_at - threshold;
 
     if !expiring(&identity.access_token) {
@@ -3582,5 +3643,82 @@ mod tests {
             matches!(&error, LibationError::HtmlResponse { title: Some(t), .. } if t == "Amazon Sign-In"),
             "{error:?}"
         );
+    }
+
+    // ----- ensure_stored_account_token (bridges' ensureValidToken) -----
+
+    #[tokio::test]
+    async fn the_stored_account_is_refreshed_patched_and_returned() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|_| test_support::token_reply("Atna|stored-fresh")).await;
+        stored_expired_account(&db, "Stored-Ensure", &url).await;
+
+        // Any case of the id finds the row.
+        let json = ensure_stored_account_token(db.pool(), "stored-ensure", 300).await.unwrap();
+        let account: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(account["account_id"], "Stored-Ensure", "the row keeps its spelling");
+        assert_eq!(account["identity"]["access_token"]["token"], "Atna|stored-fresh");
+        assert_eq!(account["decrypt_key"], "cafebabe", "the rest of the row is untouched");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Fresh enough now: no second request, same stored account.
+        let again = ensure_stored_account_token(db.pool(), "Stored-Ensure", 300).await.unwrap();
+        assert!(again.contains("Atna|stored-fresh"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ids: Vec<String> = sqlx::query_scalar("SELECT account_id FROM Accounts")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, ["Stored-Ensure"]);
+    }
+
+    #[tokio::test]
+    async fn a_token_with_enough_time_left_is_not_refreshed() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|_| test_support::token_reply("Atna|never")).await;
+        let account = test_support::account("stored-valid", "Atna|valid", 3600);
+        test_support::route_refreshes(&account, &url);
+        crate::storage::accounts::save_account(
+            db.pool(),
+            "stored-valid",
+            &serde_json::to_string(&account).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let json = ensure_stored_account_token(db.pool(), "stored-valid", 600).await.unwrap();
+        assert!(json.contains("Atna|valid"));
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Asking for more than the token has left refreshes.
+        let json = ensure_stored_account_token(db.pool(), "stored-valid", 7200).await.unwrap();
+        assert!(json.contains("Atna|never"));
+    }
+
+    #[tokio::test]
+    async fn ensuring_an_unknown_or_non_audible_account_is_refused() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let missing = ensure_stored_account_token(db.pool(), "nobody", 60).await.unwrap_err();
+        assert_eq!(missing.error_code(), "not_found");
+
+        crate::storage::accounts::save_account(
+            db.pool(),
+            "l@example.com",
+            r#"{"account_id":"l@example.com","provider":"librofm","identity":{"access_token":"t"}}"#,
+        )
+        .await
+        .unwrap();
+        let other = ensure_stored_account_token(db.pool(), "l@example.com", 60).await.unwrap_err();
+        assert_eq!(other.error_code(), "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_of_the_stored_account_is_auth_expired() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, _) =
+            test_support::serve(|_| test_support::json(400, r#"{"error":"invalid_grant"}"#)).await;
+        stored_expired_account(&db, "stored-refused", &url).await;
+        let error = ensure_stored_account_token(db.pool(), "stored-refused", 60).await.unwrap_err();
+        assert_eq!(error.error_code(), "auth_expired");
     }
 }

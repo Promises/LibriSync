@@ -377,6 +377,20 @@ const LICENCE_TRANSPORT_RETRIES: u32 = 2;
 /// and that is `AuthenticationFailed` (`auth_expired`), as is a missing access token.
 const FRESH_TOKEN_GRACE_SECS: i64 = 60;
 
+/// The ADP signature headers of a signed request. A value that isn't a valid header (an
+/// ADP token with a control character, say) is an error: dropped silently, the request
+/// would go out unsigned and unauthenticated, and fail as a confusing sign-in error.
+fn signature_header_map(signature: &crate::api::signing::AdpSignature) -> Result<HeaderMap> {
+    let mut map = HeaderMap::new();
+    for (name, value) in signature.headers() {
+        let value = HeaderValue::from_str(&value).map_err(|e| {
+            LibationError::InvalidState(format!("Invalid {name} header value for signing: {e}"))
+        })?;
+        map.insert(name, value);
+    }
+    Ok(map)
+}
+
 impl AudibleClient {
     /// Create a new AudibleClient with default configuration
     ///
@@ -590,21 +604,58 @@ impl AudibleClient {
             &private_key,
             chrono::Utc::now(),
         )?;
+        let signature_headers = signature_header_map(&signature)?;
 
         self.request_with_retry_as(AuthMode::Signed, move |client, mut headers| {
             // A signed request authenticates by signature; leaving the access token on it
             // is what the reference deliberately does not do.
             headers.remove(AUTHORIZATION);
             headers.remove("x-amz-access-token");
-            for (name, value) in signature.headers() {
-                if let Ok(header_value) = HeaderValue::from_str(&value) {
-                    if let Ok(header_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                    {
-                        headers.insert(header_name, header_value);
-                    }
-                }
-            }
+            headers.extend(signature_headers.clone());
             client.get(&url).query(query).headers(headers)
+        })
+        .await
+    }
+
+    /// DELETE `endpoint` (path only, no query), authenticated as AudibleApi's
+    /// `AdHocAuthenticatedRequestAsync` does: ADP-signed (`DELETE\n{path}\n{date}\n\n{adp}`)
+    /// when the account has its device key and ADP token, otherwise with the access token
+    /// (accounts added before those were stored can't sign). Retries like the GETs; a
+    /// DELETE is idempotent.
+    pub async fn delete<T>(&self, endpoint: &str) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let url = format!("{}{}", self.base_url, endpoint);
+        let signing_keys = {
+            let account = self.account.lock().await;
+            account
+                .identity
+                .as_ref()
+                .filter(|i| !i.adp_token.trim().is_empty() && !i.device_private_key.trim().is_empty())
+                .map(|i| (i.adp_token.clone(), i.device_private_key.clone()))
+        };
+
+        let Some((adp_token, private_key)) = signing_keys else {
+            return self
+                .request_with_retry(|client, headers| client.delete(&url).headers(headers))
+                .await;
+        };
+
+        let signature = crate::api::signing::sign_request(
+            "DELETE",
+            endpoint,
+            "",
+            &adp_token,
+            &private_key,
+            chrono::Utc::now(),
+        )?;
+        let signature_headers = signature_header_map(&signature)?;
+        self.request_with_retry_as(AuthMode::Signed, move |client, mut headers| {
+            headers.remove(AUTHORIZATION);
+            headers.remove("x-amz-access-token");
+            headers.extend(signature_headers.clone());
+            client.delete(&url).headers(headers)
         })
         .await
     }
@@ -1517,6 +1568,21 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_signature_header_is_an_error_not_dropped() {
+        let signature = |adp_token: &str| crate::api::signing::AdpSignature {
+            adp_token: adp_token.to_string(),
+            alg: crate::api::signing::ADP_ALG,
+            signature: "c2ln:2026-01-01T00:00:00Z".to_string(),
+        };
+        let headers = signature_header_map(&signature("{enc:adp}")).unwrap();
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers["x-adp-token"], "{enc:adp}");
+
+        let err = signature_header_map(&signature("{enc:\nadp}")).unwrap_err();
+        assert!(err.to_string().contains("x-adp-token"), "{err}");
+    }
 
     #[test]
     fn test_audible_domain_from_str() {

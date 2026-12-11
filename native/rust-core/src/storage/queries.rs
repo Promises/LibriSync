@@ -188,6 +188,20 @@ pub struct BookWithRelations {
     /// owning account: NULL as soon as one account holds it without an end date.
     #[sqlx(default)]
     pub included_until: Option<String>,
+    /// The owning accounts (comma-separated) whose last complete sync did not see this
+    /// book (`BookAccounts.absent_from_last_scan`), e.g. a Plus title that left.
+    #[sqlx(default)]
+    pub absent_accounts: Option<String>,
+    /// The owning accounts (comma-separated) that hold this book through Audible Plus
+    /// (`BookAccounts.is_ayce`, per account) rather than owning it. Only these can
+    /// remove it from their Audible library.
+    #[sqlx(default)]
+    pub plus_accounts: Option<String>,
+    /// The last complete sync of every account holding it did not see it; in the filtered
+    /// listing, of every *selected* account holding it. Books without per-account links
+    /// fall back to `LibraryBooks.absent_from_last_scan`.
+    #[sqlx(default)]
+    pub absent: bool,
 
     // Related data (comma-separated strings)
     pub authors_str: Option<String>,
@@ -325,6 +339,17 @@ pub async fn list_books_with_relations(
             b.copyright as copyright,
             (SELECT CASE WHEN COUNT(*) = COUNT(ba_iu.included_until) THEN MAX(ba_iu.included_until) END
              FROM BookAccounts ba_iu WHERE ba_iu.book_id = b.book_id AND ba_iu.is_deleted = 0) as included_until,
+            (SELECT GROUP_CONCAT(ba_ab.account, ',') FROM BookAccounts ba_ab
+             WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0
+               AND ba_ab.absent_from_last_scan = 1) as absent_accounts,
+            (SELECT GROUP_CONCAT(ba_plus.account, ',') FROM BookAccounts ba_plus
+             WHERE ba_plus.book_id = b.book_id AND ba_plus.is_deleted = 0
+               AND ba_plus.is_ayce = 1) as plus_accounts,
+            COALESCE(
+                (SELECT CASE WHEN COUNT(*) > 0 THEN MIN(ba_ab.absent_from_last_scan) END
+                 FROM BookAccounts ba_ab
+                 WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0),
+                lb.absent_from_last_scan, 0) as absent,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -423,6 +448,17 @@ pub async fn find_book_with_relations_by_asin(
             b.copyright as copyright,
             (SELECT CASE WHEN COUNT(*) = COUNT(ba_iu.included_until) THEN MAX(ba_iu.included_until) END
              FROM BookAccounts ba_iu WHERE ba_iu.book_id = b.book_id AND ba_iu.is_deleted = 0) as included_until,
+            (SELECT GROUP_CONCAT(ba_ab.account, ',') FROM BookAccounts ba_ab
+             WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0
+               AND ba_ab.absent_from_last_scan = 1) as absent_accounts,
+            (SELECT GROUP_CONCAT(ba_plus.account, ',') FROM BookAccounts ba_plus
+             WHERE ba_plus.book_id = b.book_id AND ba_plus.is_deleted = 0
+               AND ba_plus.is_ayce = 1) as plus_accounts,
+            COALESCE(
+                (SELECT CASE WHEN COUNT(*) > 0 THEN MIN(ba_ab.absent_from_last_scan) END
+                 FROM BookAccounts ba_ab
+                 WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0),
+                lb.absent_from_last_scan, 0) as absent,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -591,7 +627,9 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
         bind_values.push(source.clone());
     }
 
-    // Account filter (any of the selected accounts)
+    // Account filter (any of the selected accounts). Ids match regardless of case, as
+    // account lookups do (`storage::accounts`), so a selection stored in another
+    // spelling still matches.
     let accounts: Vec<&String> = params
         .accounts
         .iter()
@@ -601,7 +639,7 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
         let placeholders = vec!["?"; accounts.len()].join(", ");
         where_clauses.push(format!(
             "EXISTS (SELECT 1 FROM BookAccounts ba_filter \
-             WHERE ba_filter.book_id = b.book_id AND ba_filter.account IN ({}) \
+             WHERE ba_filter.book_id = b.book_id AND ba_filter.account COLLATE NOCASE IN ({}) \
              AND ba_filter.is_deleted = 0)",
             placeholders
         ));
@@ -636,7 +674,7 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
             format!(
                 " AND EXISTS (SELECT 1 FROM BookAccounts parent_link \
                    WHERE parent_link.book_id = parent.book_id AND parent_link.is_deleted = 0 \
-                   AND parent_link.account IN ({}))",
+                   AND parent_link.account COLLATE NOCASE IN ({}))",
                 vec!["?"; accounts.len()].join(", ")
             )
         };
@@ -675,6 +713,24 @@ pub async fn list_books_with_filters(
     params: &BookQueryParams,
 ) -> Result<Vec<BookWithRelations>> {
     let (where_clause, bind_values) = build_book_filter_where(params);
+
+    // `absent` is per the selected accounts: a book is absent when every selected account
+    // holding it lost it (not when another account did). Its placeholders come before the
+    // WHERE clause's in the SQL, so their values are bound first.
+    let selected_accounts: Vec<String> = params
+        .accounts
+        .iter()
+        .filter(|a| !a.trim().is_empty())
+        .cloned()
+        .collect();
+    let absent_account_filter = if selected_accounts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " AND ba_ab.account COLLATE NOCASE IN ({})",
+            vec!["?"; selected_accounts.len()].join(", ")
+        )
+    };
 
     // Build ORDER BY clause
     let order_clause = match (params.sort_field, params.sort_direction) {
@@ -800,6 +856,17 @@ pub async fn list_books_with_filters(
             b.isbn as isbn,
             b.copyright as copyright,
             book_accounts.included_until as included_until,
+            (SELECT GROUP_CONCAT(ba_ab.account, ',') FROM BookAccounts ba_ab
+             WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0
+               AND ba_ab.absent_from_last_scan = 1) as absent_accounts,
+            (SELECT GROUP_CONCAT(ba_plus.account, ',') FROM BookAccounts ba_plus
+             WHERE ba_plus.book_id = b.book_id AND ba_plus.is_deleted = 0
+               AND ba_plus.is_ayce = 1) as plus_accounts,
+            COALESCE(
+                (SELECT CASE WHEN COUNT(*) > 0 THEN MIN(ba_ab.absent_from_last_scan) END
+                 FROM BookAccounts ba_ab
+                 WHERE ba_ab.book_id = b.book_id AND ba_ab.is_deleted = 0{absent_account_filter}),
+                lb.absent_from_last_scan, 0) as absent,
             book_authors.authors as authors_str,
             book_narrators.narrators as narrators_str,
             book_publishers.publisher,
@@ -819,12 +886,17 @@ pub async fn list_books_with_filters(
         {}
         LIMIT ? OFFSET ?
         "#,
-        where_clause, order_clause
+        where_clause,
+        order_clause,
+        absent_account_filter = absent_account_filter,
     );
 
     // Build query with bindings
     let mut q = sqlx::query_as::<_, BookWithRelations>(&query);
 
+    for account in selected_accounts {
+        q = q.bind(account);
+    }
     for value in bind_values {
         q = q.bind(value);
     }
@@ -1937,6 +2009,8 @@ pub struct PagedSyncReport {
 /// nothing was.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbsentMarking {
+    /// Books this run newly flagged absent; one already absent from an earlier scan is
+    /// not counted again, so the count is what changed ("Marked unavailable: N").
     pub marked: i64,
     /// Set when the guard refused to mark anything.
     pub skipped: Option<String>,
@@ -2009,7 +2083,7 @@ pub async fn mark_absent_after_paged_sync(
     let result = sqlx::query(
         r#"
         UPDATE BookAccounts SET absent_from_last_scan = 1
-        WHERE account = ?1 AND is_deleted = 0
+        WHERE account = ?1 AND is_deleted = 0 AND absent_from_last_scan = 0
           AND (last_seen_sync IS NULL OR last_seen_sync < ?2)
           AND NOT EXISTS (
               SELECT 1
@@ -2575,5 +2649,80 @@ mod tests {
 
         let (_, series) = find_series_by_book(db.pool(), 1).await.unwrap().remove(0);
         assert_eq!(series.index, 2.5);
+    }
+
+    #[tokio::test]
+    async fn absent_is_per_the_selected_accounts_and_falls_back_to_the_library_row() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        let book = |asin: &'static str| {
+            let pool = pool.clone();
+            async move {
+                insert_book(&pool, &NewBook::new(asin.to_string(), asin.to_string(), "us".to_string()))
+                    .await
+                    .unwrap()
+            }
+        };
+        let link = |book_id: i64, account: &'static str, absent: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO BookAccounts (book_id, account, absent_from_last_scan) VALUES (?, ?, ?)",
+                )
+                .bind(book_id)
+                .bind(account)
+                .bind(absent)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let split = book("SPLIT").await; // gone for one account, held by the other
+        link(split, "a", true).await;
+        link(split, "b", false).await;
+        let gone = book("GONE").await;
+        link(gone, "a", true).await;
+        let legacy = book("LEGACY").await; // no per-account link at all
+        sqlx::query("INSERT INTO LibraryBooks (book_id, account, absent_from_last_scan) VALUES (?, 'a', 1)")
+            .bind(legacy)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let listed = |accounts: Vec<String>| async {
+            let params = BookQueryParams { accounts, limit: 50, ..BookQueryParams::with_defaults() };
+            list_books_with_filters(pool, &params)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|b| (b.audible_product_id, b.absent, b.absent_accounts))
+                .collect::<Vec<_>>()
+        };
+
+        let all = listed(vec![]).await;
+        assert!(all.contains(&("SPLIT".into(), false, Some("a".into()))), "{all:?}");
+        assert!(all.contains(&("GONE".into(), true, Some("a".into()))), "{all:?}");
+        assert!(all.contains(&("LEGACY".into(), true, None)), "{all:?}");
+
+        let only_a = listed(vec!["a".into()]).await;
+        assert!(only_a.contains(&("SPLIT".into(), true, Some("a".into()))), "{only_a:?}");
+        let only_b = listed(vec!["b".into()]).await;
+        assert_eq!(only_b, [("SPLIT".to_string(), false, Some("a".to_string()))]);
+        // A selection stored in another spelling matches the same account.
+        assert_eq!(listed(vec!["B".into()]).await, only_b, "the filter ignores case");
+        let only_a_upper = listed(vec!["A".into()]).await;
+        assert!(only_a_upper.contains(&("SPLIT".into(), true, Some("a".into()))), "{only_a_upper:?}");
+        let count = count_books_with_filters(
+            pool,
+            &BookQueryParams { accounts: vec!["B".into()], ..BookQueryParams::with_defaults() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+
+        let one = find_book_with_relations_by_asin(pool, "GONE").await.unwrap().unwrap();
+        assert!(one.absent);
+        let first_page = list_books_with_relations(pool, 10, 0).await.unwrap();
+        assert!(first_page.iter().any(|b| b.audible_product_id == "SPLIT" && !b.absent));
     }
 }

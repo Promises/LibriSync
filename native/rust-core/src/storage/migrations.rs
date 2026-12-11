@@ -69,6 +69,8 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     )
     .await?;
     run_migration(pool, 14, "book_accounts_is_ayce", add_book_accounts_is_ayce(pool)).await?;
+    run_migration(pool, 15, "multi_marketplace_columns", add_multi_marketplace_columns(pool))
+        .await?;
 
     Ok(())
 }
@@ -453,6 +455,42 @@ mod tests {
         sqlx::query("DELETE FROM _migrations WHERE id = 14").execute(pool).await.unwrap();
         run_migrations(pool).await.unwrap();
         assert_eq!(column().await.len(), 1);
+    }
+
+    /// Migration 15 adds two nullable columns, existing rows read NULL (home store), and
+    /// running it again is a no-op.
+    #[tokio::test]
+    async fn multi_marketplace_columns_are_nullable_and_idempotent() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        let column = |table: &'static str, name: &'static str| async move {
+            sqlx::query_as::<_, (String, i64)>(&format!(
+                "SELECT type, \"notnull\" FROM pragma_table_info('{table}') WHERE name = '{name}'"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(column("Accounts", "additional_marketplaces").await, [("TEXT".to_string(), 0)]);
+        assert_eq!(column("BookAccounts", "marketplace").await, [("TEXT".to_string(), 0)]);
+
+        sqlx::query(
+            "INSERT INTO Accounts (account_id, account_name, locale_code, identity_json) \
+             VALUES ('u:us', 'A', 'us', '{}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE id = 15").execute(pool).await.unwrap();
+        run_migrations(pool).await.unwrap();
+        assert_eq!(column("Accounts", "additional_marketplaces").await.len(), 1);
+        assert_eq!(column("BookAccounts", "marketplace").await.len(), 1);
+        let extras: Option<String> =
+            sqlx::query_scalar("SELECT additional_marketplaces FROM Accounts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(extras, None);
     }
 
     /// Migration 13 on a database an older build left with case-duplicate accounts.
@@ -889,6 +927,32 @@ async fn add_book_accounts_is_ayce(pool: &SqlitePool) -> Result<()> {
             .await?;
     if !columns.contains(&"is_ayce".to_string()) {
         pool.execute("ALTER TABLE BookAccounts ADD COLUMN is_ayce INTEGER").await?;
+    }
+    Ok(())
+}
+
+/// One Audible login holding libraries in several marketplaces (Libation 72927943,
+/// `Account.AdditionalLocaleNames`). Both columns are nullable, and NULL means exactly
+/// what every row meant before this migration, so nothing changes until a store is ticked:
+/// - `Accounts.additional_marketplaces`: JSON array of the extra stores' lowercase country
+///   codes, never the home (registered) one; NULL when there are none. Written only by
+///   `accounts::set_additional_marketplaces`, never by `save_account`.
+/// - `BookAccounts.marketplace`: the store a link was scanned from; NULL = the account's
+///   home store (`Accounts.locale_code`), which is every existing row.
+async fn add_multi_marketplace_columns(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('Accounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"additional_marketplaces".to_string()) {
+        pool.execute("ALTER TABLE Accounts ADD COLUMN additional_marketplaces TEXT").await?;
+    }
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"marketplace".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN marketplace TEXT").await?;
     }
     Ok(())
 }

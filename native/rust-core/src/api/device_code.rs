@@ -484,6 +484,7 @@ fn account_from_registration_at(
             locale,
             customer_info: customer.clone(),
         }),
+        additional_marketplaces: Vec::new(),
     }
 }
 

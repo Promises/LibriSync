@@ -306,6 +306,7 @@ impl Provider for LibrofmProvider {
             notes: Vec::new(),
             items_failed: 0,
             has_more: page < lib.total_pages,
+            marketplace: None,
         })
     }
 

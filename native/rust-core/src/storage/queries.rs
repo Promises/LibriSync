@@ -1960,6 +1960,80 @@ pub async fn link_book_account(pool: &SqlitePool, book_id: i64, account: &str) -
     Ok(())
 }
 
+/// The Audible marketplace (lowercase country code) `asin` belongs to for `account_id`,
+/// for display: the store its `BookAccounts` link was scanned from (`marketplace`), else
+/// the account's home store (`Accounts.locale_code`), which is every link a scan of the
+/// home store wrote and every link from before migration 15. `None` when the account is
+/// unknown and no link names a store. The account matches regardless of case, an exact
+/// spelling first. Reference: Libation 72927943 (a book's licence comes from the
+/// marketplace it was imported under, `LibraryBook.Book.Locale`).
+///
+/// Requests about the book route with [`book_link_store`] instead (through
+/// `AudibleClient::for_book`), where no store on the link means the client's own home.
+pub async fn book_marketplace(
+    pool: &SqlitePool,
+    account_id: &str,
+    asin: &str,
+) -> Result<Option<String>> {
+    let code: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(
+            (SELECT ba.marketplace
+             FROM BookAccounts ba
+             JOIN Books b ON b.book_id = ba.book_id
+             WHERE b.audible_product_id = ?2
+               AND ba.account = ?1 COLLATE NOCASE
+               AND ba.marketplace IS NOT NULL AND ba.marketplace <> ''
+             ORDER BY ba.account = ?1 DESC
+             LIMIT 1),
+            (SELECT a.locale_code
+             FROM Accounts a
+             WHERE a.account_id = ?1 COLLATE NOCASE
+             ORDER BY a.account_id = ?1 DESC, a.updated_at DESC, a.rowid DESC
+             LIMIT 1))
+        "#,
+    )
+    .bind(account_id)
+    .bind(asin)
+    .fetch_one(pool)
+    .await?;
+    Ok(code.map(|code| code.trim().to_ascii_lowercase()).filter(|code| !code.is_empty()))
+}
+
+/// The store recorded on the `BookAccounts` link of `asin` for `account_id` (account
+/// matched regardless of case, an exact spelling first), as written: `None` when the
+/// link names none (the account's home store, and every link from before migration 15)
+/// or there is no link.
+///
+/// This is what routes a request about the book. Unlike [`book_marketplace`] it never
+/// falls back to `Accounts.locale_code`: a NULL store means "the identity's home", and
+/// the stored locale code can disagree with the identity a client is built from (an
+/// account JSON from another row, a stale row), which would send the request to a store
+/// that never held the title.
+pub async fn book_link_store(
+    pool: &SqlitePool,
+    account_id: &str,
+    asin: &str,
+) -> Result<Option<String>> {
+    let code: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT ba.marketplace
+        FROM BookAccounts ba
+        JOIN Books b ON b.book_id = ba.book_id
+        WHERE b.audible_product_id = ?2
+          AND ba.account = ?1 COLLATE NOCASE
+          AND ba.marketplace IS NOT NULL AND ba.marketplace <> ''
+        ORDER BY ba.account = ?1 DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(account_id)
+    .bind(asin)
+    .fetch_optional(pool)
+    .await?;
+    Ok(code.map(|code| code.trim().to_ascii_lowercase()).filter(|code| !code.is_empty()))
+}
+
 /// SQL for the current paged-sync generation of the account bound as `?2` (NULL before
 /// its first [`begin_paged_sync`]). Every place that records a book as seen stores it in
 /// `BookAccounts.last_seen_sync`.
@@ -2724,5 +2798,66 @@ mod tests {
         assert!(one.absent);
         let first_page = list_books_with_relations(pool, 10, 0).await.unwrap();
         assert!(first_page.iter().any(|b| b.audible_product_id == "SPLIT" && !b.absent));
+    }
+
+    #[tokio::test]
+    async fn a_book_downloads_from_the_store_its_link_was_scanned_in() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO Accounts (account_id, account_name, locale_code, identity_json) \
+             VALUES ('amzn1.User:US', 'A', 'US', '{}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let book = |asin: &'static str| async move {
+            sqlx::query(
+                "INSERT INTO Books (audible_product_id, title, description, length_in_minutes, content_type, locale) \
+                 VALUES (?, ?, '', 1, 1, 'us')",
+            )
+            .bind(asin)
+            .bind(asin)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+        };
+        let home = book("HOME").await;
+        let uk = book("UKBOOK").await;
+        book("UNLINKED").await;
+        sqlx::query("INSERT INTO BookAccounts (book_id, account, marketplace) VALUES (?, 'amzn1.User:US', NULL), (?, 'amzn1.User:US', 'uk')")
+            .bind(home)
+            .bind(uk)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // The link's store, matched in any case of the account id.
+        assert_eq!(
+            book_marketplace(pool, "amzn1.user:us", "UKBOOK").await.unwrap().as_deref(),
+            Some("uk")
+        );
+        // NULL link (home scan, or written before migration 15), and no link at all,
+        // fall back to the account's home store, lowercased.
+        assert_eq!(
+            book_marketplace(pool, "AMZN1.USER:US", "HOME").await.unwrap().as_deref(),
+            Some("us")
+        );
+        assert_eq!(
+            book_marketplace(pool, "amzn1.User:US", "UNLINKED").await.unwrap().as_deref(),
+            Some("us")
+        );
+        assert_eq!(book_marketplace(pool, "nobody:us", "HOME").await.unwrap(), None);
+
+        // What routes a request: only a store the link names. NULL, no link and an
+        // unknown account all mean "the identity's home", never `locale_code`.
+        assert_eq!(
+            book_link_store(pool, "amzn1.user:us", "UKBOOK").await.unwrap().as_deref(),
+            Some("uk")
+        );
+        assert_eq!(book_link_store(pool, "amzn1.User:US", "HOME").await.unwrap(), None);
+        assert_eq!(book_link_store(pool, "amzn1.User:US", "UNLINKED").await.unwrap(), None);
+        assert_eq!(book_link_store(pool, "nobody:us", "UKBOOK").await.unwrap(), None);
     }
 }

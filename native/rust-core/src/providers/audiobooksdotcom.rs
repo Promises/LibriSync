@@ -364,6 +364,7 @@ impl Provider for AudiobooksdotcomProvider {
             // An empty page always ends it. The total ends it too, but only as a second
             // opinion: a library that grew mid-sync still gets its last page.
             has_more: !books.is_empty() && total.is_none_or(|t| seen < t),
+            marketplace: None,
         };
 
         // One item at a time, so one odd item costs that item and not the page.

@@ -92,7 +92,7 @@
 //!                                   "ca", "fr", "de", "in", "it", "co.jp", "es"];
 //! ```
 
-use crate::api::auth::Account;
+use crate::api::auth::{Account, Locale};
 use crate::error::{LibationError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
@@ -335,8 +335,20 @@ pub struct AudibleClient {
     client: Client,
     /// Account information with authentication tokens
     account: Arc<Mutex<Account>>,
-    /// API base URL (e.g., https://api.audible.com)
+    /// API base URL of the store this client reads (e.g., https://api.audible.co.uk):
+    /// library, catalogue, content metadata, licences, DELETE. The identity's own
+    /// marketplace unless built with [`AudibleClient::for_store`].
     base_url: String,
+    /// The marketplace `base_url` belongs to.
+    store: Locale,
+    /// API base URL of the marketplace that registered the identity. Requests that
+    /// prove who the caller is go here whatever the store (AudibleApi 05e55be:
+    /// `Locale` vs `StoreLocale`): signed customer information. Token refresh and
+    /// registration use the identity's Amazon host (`auth.rs`), activation bytes
+    /// `www.audible.com`; none of them goes through `base_url`.
+    identity_base_url: String,
+    /// `store` is the identity's own marketplace.
+    at_home: bool,
     /// Client configuration
     config: ClientConfig,
     /// Semaphore for concurrency control
@@ -345,6 +357,9 @@ pub struct AudibleClient {
     /// Where a token refreshed after a 401 is saved. `None` keeps it in memory only
     /// (read it back through [`AudibleClient::account`]).
     token_store: Option<SqlitePool>,
+    /// Whether a 401 on a bearer request refreshes the token and retries once. Off for
+    /// [`AudibleClient::single_attempt`] clients.
+    refresh_on_401: bool,
 }
 
 /// How a request authenticates.
@@ -452,10 +467,17 @@ impl AudibleClient {
 
         // Determine base URL from account locale or config domain
         // Reference: Cdm.Api.cs:141 (api.audible.{tld})
-        let base_url = if let Some(ref identity) = account.identity {
-            format!("https://api.{}", identity.locale.domain)
+        let (store, base_url) = if let Some(ref identity) = account.identity {
+            (
+                identity.locale.clone(),
+                format!("https://api.{}", identity.locale.domain),
+            )
         } else {
-            config.domain.api_url()
+            let locale = Locale::all()
+                .into_iter()
+                .find(|l| l.domain == config.domain.as_str())
+                .unwrap_or_else(Locale::us);
+            (locale, config.domain.api_url())
         };
 
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENCY));
@@ -463,11 +485,138 @@ impl AudibleClient {
         Ok(Self {
             client,
             account: Arc::new(Mutex::new(account)),
+            identity_base_url: base_url.clone(),
             base_url,
+            store,
+            at_home: true,
             config,
             semaphore,
             token_store: None,
+            refresh_on_401: true,
         })
+    }
+
+    /// A client that reads `store`'s marketplace with this account's tokens.
+    ///
+    /// `store` is a marketplace name or country code ([`Locale::canonical_code`]);
+    /// `None`, or the account's own marketplace, is exactly [`AudibleClient::new`].
+    /// Otherwise library, catalogue, content metadata, licence and DELETE requests go
+    /// to the store's API host, while everything that proves identity stays on the
+    /// marketplace that registered it: token refresh and signed customer information
+    /// (registration, `/user/profile` and activation bytes never use this client).
+    /// The `session-id` cookie belongs to the home marketplace's session and is sent
+    /// only there.
+    ///
+    /// Port of `Api(identityMaintainer, storeLocale)` (AudibleApi 05e55be) and
+    /// `ApiExtended.CreateAsync(..., storeLocale)` (Libation 14.0.0 #1983).
+    pub fn for_store(account: Account, store: Option<&str>) -> Result<Self> {
+        let home = account
+            .locale()
+            .and_then(|locale| Locale::canonical_code(&locale.country_code));
+        Self::new(account)?.at_store(home, store)
+    }
+
+    /// The client for requests about one of the account's books (licence, content
+    /// metadata, remove-from-library, podcast episodes): its store is the one the book
+    /// was scanned from (`BookAccounts.marketplace`, [`book_link_store`]); a link with
+    /// no store, or no link, means the identity's home store. Tokens refreshed after a
+    /// 401 are saved to `pool`.
+    ///
+    /// [`book_link_store`]: crate::storage::queries::book_link_store
+    pub async fn for_book(pool: &SqlitePool, account: Account, asin: &str) -> Result<Self> {
+        let store =
+            crate::storage::queries::book_link_store(pool, &account.account_id, asin).await?;
+        #[allow(unused_mut)]
+        let mut client = Self::for_link_store(account, store.as_deref())?;
+        #[cfg(test)]
+        if let Some(url) = test_support::store_url(&client.store.country_code) {
+            client = client.with_base_url(&url);
+        }
+        Ok(client.with_token_store(pool.clone()))
+    }
+
+    /// [`Self::for_store`] for a store read back from the database: one that is no
+    /// known marketplace (a corrupt or hand-edited row) falls back to the home store
+    /// with a warning rather than failing every request about the book.
+    pub fn for_link_store(account: Account, store: Option<&str>) -> Result<Self> {
+        if let Some(name) = store.filter(|name| Locale::canonical_code(name.trim()).is_none()) {
+            log::warn!(
+                "Unknown Audible marketplace '{name}' recorded for account {}; using its home store",
+                account.account_id
+            );
+            return Self::new(account);
+        }
+        Self::for_store(account, store)
+    }
+
+    /// Re-target a freshly built (home) client at `store`; see [`Self::for_store`].
+    fn at_store(mut self, home: Option<&'static str>, store: Option<&str>) -> Result<Self> {
+        let Some(name) = store.map(str::trim).filter(|name| !name.is_empty()) else {
+            return Ok(self);
+        };
+        let code = Locale::canonical_code(name).ok_or_else(|| {
+            LibationError::InvalidInput(format!("Unknown Audible marketplace '{name}'"))
+        })?;
+        if home == Some(code) {
+            return Ok(self);
+        }
+        let locale = Locale::from_country_code(code).ok_or_else(|| {
+            LibationError::InternalError(format!("No locale for marketplace '{code}'"))
+        })?;
+        self.base_url = locale.api_url();
+        self.store = locale;
+        self.at_home = false;
+        Ok(self)
+    }
+
+    /// The marketplace this client reads.
+    pub fn store(&self) -> &Locale {
+        &self.store
+    }
+
+    /// Whether this client reads the identity's own marketplace.
+    pub fn is_home_store(&self) -> bool {
+        self.at_home
+    }
+
+    /// What a library link records as its store (`BookAccounts.marketplace`): `None`
+    /// for the account's home marketplace, else the store's country code.
+    pub fn link_marketplace(&self) -> Option<String> {
+        (!self.at_home).then(|| self.store.country_code.clone())
+    }
+
+    /// Another client for the same account (its current tokens), configuration and
+    /// token store, reading `store`.
+    pub(crate) async fn sibling_for_store(&self, store: &Locale) -> Result<Self> {
+        let account = self.account.lock().await.clone();
+        let home = account
+            .locale()
+            .and_then(|locale| Locale::canonical_code(&locale.country_code));
+        let mut client = Self::with_config(account, self.config.clone())?
+            .at_store(home, Some(&store.country_code))?;
+        client.token_store = self.token_store.clone();
+        client.refresh_on_401 = self.refresh_on_401;
+        #[cfg(test)]
+        {
+            if let Some(url) = test_support::store_url(&store.country_code) {
+                client.base_url = url;
+                client.identity_base_url = self.identity_base_url.clone();
+            } else if client.at_home && self.at_home {
+                client.base_url = self.base_url.clone();
+                client.identity_base_url = self.identity_base_url.clone();
+            }
+        }
+        Ok(client)
+    }
+
+    /// Send every request exactly once: no retry after a 5xx or a network error, and no
+    /// token refresh after a 401 (the 401 is returned as an error). For requests that
+    /// only ask a question, such as the marketplace probe, where a store that refuses
+    /// should cost one request and say nothing about the token.
+    pub fn single_attempt(mut self) -> Self {
+        self.config.max_retries = 1;
+        self.refresh_on_401 = false;
+        self
     }
 
     /// Save tokens refreshed after a 401 to this database (only the account row's tokens
@@ -488,10 +637,21 @@ impl AudibleClient {
         &self.base_url
     }
 
-    /// Point the client at another host, e.g. a local test server.
+    /// Point the client's store at another host, e.g. a local test server. A home
+    /// client's identity host moves with it, as both are the same host there.
     #[cfg(test)]
     pub(crate) fn with_base_url(mut self, base_url: &str) -> Self {
         self.base_url = base_url.to_string();
+        if self.at_home {
+            self.identity_base_url = base_url.to_string();
+        }
+        self
+    }
+
+    /// Point the identity host (signed customer information) at a test server.
+    #[cfg(test)]
+    pub(crate) fn with_identity_base_url(mut self, base_url: &str) -> Self {
+        self.identity_base_url = base_url.to_string();
         self
     }
 
@@ -568,12 +728,15 @@ impl AudibleClient {
     /// `/1.0/customer/information` and `/license/token` answer a bearer token with
     /// `{"message":"Request could not be authenticated"}`; the reference client signs
     /// every request this way. See [`crate::api::signing`].
+    ///
+    /// Sent to the identity's own marketplace whatever the store: what it asks is who
+    /// the caller is, not what a store holds.
     pub async fn get_signed<T, Q>(&self, endpoint: &str, query: &Q) -> Result<T>
     where
         T: serde::de::DeserializeOwned,
         Q: Serialize,
     {
-        let url = format!("{}{}", self.base_url, endpoint);
+        let url = format!("{}{}", self.identity_base_url, endpoint);
 
         // Sign exactly what the server will see: path plus the encoded query string.
         let query_string = serde_urlencoded::to_string(query).map_err(|e| {
@@ -906,7 +1069,9 @@ impl AudibleClient {
                         // is transient, only a refused refresh token means "sign in".
                         // A 401 that refreshing can't fix (or that survives the retry)
                         // is ApiRequestFailed{401}: see FRESH_TOKEN_GRACE_SECS.
-                        StatusCode::UNAUTHORIZED if attempts == 1 && mode == AuthMode::Bearer => {
+                        StatusCode::UNAUTHORIZED
+                            if attempts == 1 && mode == AuthMode::Bearer && self.refresh_on_401 =>
+                        {
                             let Some(sent_token) = sent_token.as_deref() else {
                                 return self.handle_error_response(response).await;
                             };
@@ -1031,9 +1196,12 @@ impl AudibleClient {
             // `session-id` ties the request to the Amazon session the account was
             // registered through. The official app sends it on every API call; we are
             // handed one in `website_cookies` at registration and have never used it.
-            if let Some(session_id) = identity.cookies.get("session-id") {
-                if let Ok(value) = HeaderValue::from_str(session_id) {
-                    headers.insert("session-id", value);
+            // That session is the home marketplace's, so another store never gets it.
+            if self.at_home {
+                if let Some(session_id) = identity.cookies.get("session-id") {
+                    if let Ok(value) = HeaderValue::from_str(session_id) {
+                        headers.insert("session-id", value);
+                    }
                 }
             }
         }
@@ -1107,7 +1275,10 @@ impl AudibleClient {
 
     /// Extract endpoint path from full URL
     fn extract_endpoint_from_url(&self, url: &str) -> String {
-        url.strip_prefix(&self.base_url).unwrap_or(url).to_string()
+        url.strip_prefix(&self.base_url)
+            .or_else(|| url.strip_prefix(&self.identity_base_url))
+            .unwrap_or(url)
+            .to_string()
     }
 
     /// Refresh the access token after `rejected_token` drew a 401.
@@ -1548,7 +1719,26 @@ pub(crate) mod test_support {
                 locale: Locale::us(),
                 customer_info: CustomerInfo::default(),
             }),
+            additional_marketplaces: Vec::new(),
         }
+    }
+
+    thread_local! {
+        static STORE_URLS: std::cell::RefCell<std::collections::HashMap<String, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    /// Send requests of clients that `sibling_for_store` makes for `country_code` to
+    /// `base_url` (this thread only, so concurrent tests never meet).
+    pub(crate) fn route_store(country_code: &str, base_url: &str) {
+        STORE_URLS.with(|urls| {
+            urls.borrow_mut()
+                .insert(country_code.to_string(), base_url.to_string())
+        });
+    }
+
+    pub(crate) fn store_url(country_code: &str) -> Option<String> {
+        STORE_URLS.with(|urls| urls.borrow().get(country_code).cloned())
     }
 
     /// Send this account's token refreshes to `base_url`.
@@ -1635,6 +1825,7 @@ mod tests {
             library_scan: true,
             decrypt_key: "".to_string(),
             identity: None,
+            additional_marketplaces: Vec::new(),
         };
 
         let result = AudibleClient::new(account);
@@ -1998,6 +2189,111 @@ mod tests {
             assert!(!request.contains(header), "{header} sent: {request}");
         }
         assert!(!request.contains("secret-token"));
+    }
+
+    // ----- store vs identity host (AudibleApi 05e55be) -----
+
+    #[tokio::test]
+    async fn a_store_client_reads_the_store_and_proves_identity_at_home() {
+        use rsa::pkcs8::EncodePrivateKey;
+        let (store_url, store_seen) = test_support::serve(|request| {
+            match test_support::path(request) {
+                p if p.starts_with("/1.0/library") && !request.contains("Atna|fresh-store") => {
+                    test_support::json(401, r#"{"message":"Unauthorized"}"#)
+                }
+                p if p.starts_with("/1.0/library") => test_support::json(200, r#"{"items":[]}"#),
+                p if p.starts_with("/1.0/content/") => test_support::json(200, "{}"),
+                _ => test_support::json(404, r#"{"message":"Not found"}"#),
+            }
+        })
+        .await;
+        let (home_url, home_seen) = test_support::serve(|request| {
+            match test_support::path(request) {
+                p if p.starts_with("/auth/token") => test_support::token_reply("Atna|fresh-store"),
+                p if p.starts_with("/1.0/customer/information") => {
+                    test_support::json(200, r#"{"name":"Home"}"#)
+                }
+                _ => test_support::json(404, r#"{"message":"Not found"}"#),
+            }
+        })
+        .await;
+
+        let mut account = test_support::account("store-routing", "Atna|stale-store", 3600);
+        {
+            let identity = account.identity.as_mut().unwrap();
+            identity.cookies.insert("session-id".into(), "home-session".into());
+            identity.adp_token = "{enc:adp}".into();
+            let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+            identity.device_private_key =
+                key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+        }
+        test_support::route_refreshes(&account, &home_url);
+
+        let client = AudibleClient::for_store(account, Some("uk"))
+            .unwrap()
+            .with_base_url(&store_url)
+            .with_identity_base_url(&home_url);
+        assert_eq!(client.store().country_code, "uk");
+        assert!(!client.is_home_store());
+        assert_eq!(client.link_marketplace().as_deref(), Some("uk"));
+
+        // A 401 at the store refreshes at home, then the store is asked again.
+        let _: serde_json::Value = client.get("/1.0/library").await.unwrap();
+        let _: serde_json::Value = client
+            .post_once("/1.0/content/B0X/licenserequest", serde_json::json!({}))
+            .await
+            .unwrap();
+        let _: serde_json::Value = client.get("/1.0/content/B0X/metadata").await.unwrap();
+        let info = client.get_customer_information().await.unwrap();
+        assert_eq!(info.name.as_deref(), Some("Home"));
+
+        assert_eq!(test_support::count(&store_seen, "/1.0/library"), 2);
+        assert_eq!(test_support::count(&store_seen, "/1.0/content/B0X/licenserequest"), 1);
+        assert_eq!(test_support::count(&store_seen, "/1.0/content/B0X/metadata"), 1);
+        assert_eq!(test_support::count(&store_seen, "/auth/token"), 0);
+        assert_eq!(test_support::count(&store_seen, "/1.0/customer"), 0);
+        assert_eq!(test_support::count(&home_seen, "/auth/token"), 1);
+        assert_eq!(test_support::count(&home_seen, "/1.0/customer/information"), 1);
+        assert_eq!(test_support::count(&home_seen, "/1.0/library"), 0);
+        for request in store_seen.lock().unwrap().iter() {
+            assert!(!request.contains("home-session"), "the home session went to the store");
+        }
+        let signed = home_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| test_support::path(r).starts_with("/1.0/customer"))
+            .cloned()
+            .unwrap();
+        assert!(signed.contains("x-adp-signature: "), "{signed}");
+    }
+
+    #[tokio::test]
+    async fn the_home_store_is_the_plain_client_and_keeps_the_session() {
+        let mut account = test_support::account("store-home", "Atna|home", 3600);
+        account
+            .identity
+            .as_mut()
+            .unwrap()
+            .cookies
+            .insert("session-id".into(), "home-session".into());
+
+        for store in [None, Some(""), Some("us"), Some(" US "), Some("United States")] {
+            let client = AudibleClient::for_store(account.clone(), store).unwrap();
+            assert!(client.is_home_store(), "{store:?}");
+            assert_eq!(client.base_url(), "https://api.audible.com", "{store:?}");
+            assert_eq!(client.link_marketplace(), None);
+        }
+        let uk = AudibleClient::for_store(account.clone(), Some("gb")).unwrap();
+        assert_eq!(uk.base_url(), "https://api.audible.co.uk");
+        assert_eq!(uk.store().name, "United Kingdom");
+        let error = AudibleClient::for_store(account.clone(), Some("narnia")).unwrap_err();
+        assert!(error.to_string().contains("narnia"), "{error}");
+
+        let (url, seen) = test_support::serve(|_| test_support::json(200, r#"{"items":[]}"#)).await;
+        let client = AudibleClient::for_store(account, None).unwrap().with_base_url(&url);
+        let _: serde_json::Value = client.get("/1.0/library").await.unwrap();
+        assert!(seen.lock().unwrap()[0].contains("session-id: home-session"));
     }
 
     #[tokio::test]

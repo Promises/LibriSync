@@ -511,6 +511,7 @@ impl Provider for ChirpProvider {
             // No total either, and a short page might just be a server-side cap, so
             // only an empty page ends the library.
             has_more: !items.is_empty(),
+            marketplace: None,
         };
 
         // One item at a time, so one odd item costs that item and not the page.

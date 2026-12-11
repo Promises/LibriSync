@@ -118,6 +118,18 @@ pub enum LibationError {
     #[error("Account not found: {0}")]
     AccountNotFound(String),
 
+    /// Another account of the same Audible login already scans this marketplace, as its
+    /// home store or as an extra. Reference: Libation `AccountsSettings.validate` ("Cannot
+    /// add an account with the same account Id and Locale").
+    #[error(
+        "The '{marketplace}' marketplace is already scanned by another account of this Audible \
+         login ({claimed_by}). Untick it under Marketplaces on that account first."
+    )]
+    MarketplaceClaimed {
+        marketplace: String,
+        claimed_by: String,
+    },
+
     /// Account validation failed (maps to C# InvalidOperationException in DownloadDecryptBook.cs)
     #[error("Account validation failed: missing {field} for book '{book_title}'")]
     AccountValidationFailed {
@@ -531,6 +543,8 @@ impl LibationError {
             | UnsupportedExportFormat(_) => "invalid_input",
 
             Cancelled => "cancelled",
+
+            MarketplaceClaimed { .. } => "marketplace_claimed",
 
             _ => "internal",
         }

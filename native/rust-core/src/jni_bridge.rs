@@ -159,6 +159,18 @@ fn error_response_coded(error: &crate::LibationError) -> String {
     envelope.to_string()
 }
 
+/// The client for requests about one of the account's books: its store is the one the
+/// book was scanned from (`BookAccounts.marketplace`; none recorded = the identity's home
+/// store). Same tokens either way: one device registration covers every marketplace.
+/// See `AudibleClient::for_book`.
+async fn book_store_client(
+    db: &crate::storage::Database,
+    account: crate::api::auth::Account,
+    asin: &str,
+) -> crate::Result<crate::api::client::AudibleClient> {
+    crate::api::client::AudibleClient::for_book(db.pool(), account, asin).await
+}
+
 /// Wrap a function call with panic catching
 fn catch_panic<F>(f: F) -> String
 where
@@ -771,7 +783,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
 ///   "db_path": "/data/data/.../libation.db",
 ///   "account_json": "{...}", // serialized Account object
 ///   "page": 1, // page number (1-indexed)
-///   "import_plus_titles": true // optional, default true (Libation 368e6952)
+///   "import_plus_titles": true, // optional, default true (Libation 368e6952)
+///   "marketplace": "uk" // optional: another store of the account; absent = home store
 /// }
 /// ```
 ///
@@ -809,6 +822,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
             page: i32,
             #[serde(default = "default_true")]
             import_plus_titles: bool,
+            /// The store to scan, as a country code (`"uk"`); absent = the home store.
+            #[serde(default)]
+            marketplace: Option<String>,
         }
         fn default_true() -> bool {
             true
@@ -835,8 +851,11 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
                         crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
                     })?;
 
-                let mut client = crate::api::client::AudibleClient::new(account.clone())?
-                    .with_token_store(db.pool().clone());
+                // One device registration covers every marketplace: the same tokens, sent
+                // to the requested store's host.
+                let mut client =
+                    crate::api::client::AudibleClient::for_store(account.clone(), params.marketplace.as_deref())?
+                        .with_token_store(db.pool().clone());
 
                 let options = crate::api::library::LibrarySyncOptions {
                     import_plus_titles: params.import_plus_titles,
@@ -1368,14 +1387,121 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRemove
                         crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
                     })?;
                 let account_id = account.account_id.clone();
-                let client = crate::api::client::AudibleClient::new(account)?
-                    .with_token_store(db.pool().clone());
+                // The DELETE goes to the store the title was scanned from.
+                let client = book_store_client(&db, account, &params.asin).await?;
                 client
                     .remove_plus_title_from_library(&db, &account_id, &params.asin)
                     .await
             })?;
 
             Ok(success_response(serde_json::json!({ "removed": removed })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response_coded(&e),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Ask every other store of the account's kind whether it holds titles for this login
+/// (upstream `MarketplaceProbe.cs`): one store at a time, only when the user asks.
+///
+/// Params: `{ "db_path": .., "account_id": .. }`.
+/// Returns `{ "marketplaces": [MarketplaceProbeResult] }`, each with `country_code`, `name`,
+/// `outcome` (`already_scanned` | `scanned_by_another_account` | `titles_found` | `empty` |
+/// `failed`), `title_count`, `claimed_by`, `error`. Errors carry `error_code`. The licence
+/// cooldown isn't visible here; the Kotlin binding refuses during it.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeProbeMarketplaces(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            db_path: String,
+            account_id: String,
+        }
+
+        match (move || -> crate::Result<String> {
+            let params_str = params_str_result?;
+            let params: Params = serde_json::from_str(&params_str)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+
+            let marketplaces = RUNTIME.block_on(async {
+                let db = crate::storage::Database::new(&params.db_path).await?;
+                // The stored account (it carries the extras already ticked), with a token
+                // that lasts the whole probe: a 401 halfway would fail every later store.
+                let account_json = crate::api::auth::ensure_stored_account_token(
+                    db.pool(),
+                    &params.account_id,
+                    5 * 60,
+                )
+                .await?;
+                let account: crate::api::auth::Account = serde_json::from_str(&account_json)
+                    .map_err(|e| {
+                        crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
+                    })?;
+                crate::api::marketplaces::probe(&db, &account).await
+            })?;
+
+            Ok(success_response(serde_json::json!({ "marketplaces": marketplaces })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response_coded(&e),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Set the extra stores an account's library scan covers (replacing the current list).
+///
+/// Params: `{ "db_path": .., "account_id": .., "marketplaces": ["uk", "de"] }` (country
+/// codes; the home store and unknown codes are dropped). Returns
+/// `{ "additional_marketplaces": [..] }`, the canonical list saved. A store another account
+/// of the same login already scans fails with `error_code` `marketplace_claimed`.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSetAccountMarketplaces(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            db_path: String,
+            account_id: String,
+            #[serde(default)]
+            marketplaces: Vec<String>,
+        }
+
+        match (move || -> crate::Result<String> {
+            let params_str = params_str_result?;
+            let params: Params = serde_json::from_str(&params_str)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+
+            let saved = RUNTIME.block_on(async {
+                let db = crate::storage::Database::new(&params.db_path).await?;
+                crate::storage::accounts::set_additional_marketplaces(
+                    db.pool(),
+                    &params.account_id,
+                    &params.marketplaces,
+                )
+                .await
+            })?;
+
+            Ok(success_response(serde_json::json!({ "additional_marketplaces": saved })))
         })() {
             Ok(result) => result,
             Err(e) => error_response_coded(&e),
@@ -1479,8 +1605,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncPo
                         crate::LibationError::InvalidInput(format!("Invalid account JSON: {}", e))
                     })?;
 
-                let client = crate::api::client::AudibleClient::new(account.clone())?
-                    .with_token_store(db.pool().clone());
+                // Episodes live in the store the parent was scanned from.
+                let client = book_store_client(&db, account.clone(), &params.parent_asin).await?;
 
                 client
                     .sync_podcast_episodes_page(
@@ -2730,9 +2856,13 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetCus
 /// (the licence POST is sent once and never refreshes on a 401), and any refresh — this
 /// one, or the client's after a 401 on another request — is saved to the account row.
 /// Without it, the account is used as given and a refresh lives only in this client.
+///
+/// The request goes to the book's store: with the database, the marketplace the book was
+/// scanned from (see [`book_store_client`]); without it, the account's home store.
 async fn licence_client(
     account_json: &str,
     db_path: Option<&str>,
+    asin: &str,
 ) -> crate::Result<crate::api::client::AudibleClient> {
     let parse = |json: &str| -> crate::Result<crate::api::auth::Account> {
         serde_json::from_str(json).map_err(|e| {
@@ -2744,8 +2874,7 @@ async fn licence_client(
     };
     let db = crate::storage::Database::new(db_path).await?;
     let account_json = crate::api::auth::ensure_valid_token(db.pool(), account_json, 30).await?;
-    Ok(crate::api::client::AudibleClient::new(parse(&account_json)?)?
-        .with_token_store(db.pool().clone()))
+    book_store_client(&db, parse(&account_json)?, asin).await
 }
 
 /// Download and decrypt an audiobook
@@ -2811,7 +2940,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeDownlo
 
                 // Create client (token refreshed and saved when db_path is given)
                 let client =
-                    licence_client(&params.account_json, params.db_path.as_deref()).await?;
+                    licence_client(&params.account_json, params.db_path.as_deref(), &params.asin)
+                        .await?;
 
                 // Get download license
                 let license = client
@@ -3119,7 +3249,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                 };
 
                 let client =
-                    licence_client(&params.account_json, params.db_path.as_deref()).await?;
+                    licence_client(&params.account_json, params.db_path.as_deref(), &params.asin)
+                        .await?;
                 let license = client
                     .build_download_license(&params.asin, quality, false)
                     .await?;
@@ -3774,6 +3905,78 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeStoreC
         })() {
             Ok(result) => result,
             Err(e) => error_response(&e.to_string()),
+        }
+    });
+
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Re-point a paused download task at a fresh URL and headers, keeping its partial file
+/// when a resume can verify it (see `PersistentDownloadManager::update_task_source`).
+///
+/// # Arguments (JSON string)
+/// ```json
+/// {
+///   "db_path": "/data/data/.../audible.db",
+///   "task_id": "uuid-string",
+///   "download_url": "https://...",
+///   "request_headers": { "User-Agent": "..." },
+///   "expected_total_bytes": 123456789   // optional: the new source's size, if known
+/// }
+/// ```
+///
+/// # Returns
+/// `{ "updated": bool, "restarted": bool }`. `updated` is false when the task isn't
+/// paused (queued, running or finished) and so was left alone. `restarted` is true when
+/// the partial couldn't be checked against the new source (no ETag/Last-Modified in its
+/// sidecar, or `expected_total_bytes` differs from the task's total): it was deleted and
+/// the download starts again from zero. An unknown task id is an error.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeUpdateDownloadTaskSource(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params_str_result = jstring_to_string(&mut env, params_json);
+
+    let response = catch_panic(move || {
+        #[derive(Deserialize)]
+        struct Params {
+            db_path: String,
+            task_id: String,
+            download_url: String,
+            #[serde(default)]
+            request_headers: std::collections::HashMap<String, String>,
+            #[serde(default)]
+            expected_total_bytes: Option<u64>,
+        }
+
+        match (move || -> crate::Result<String> {
+            let params_str = params_str_result?;
+            let params: Params = serde_json::from_str(&params_str)
+                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+
+            let update = RUNTIME.block_on(async {
+                let manager = get_or_create_manager(&params.db_path).await?;
+                manager
+                    .update_task_source(
+                        &params.task_id,
+                        &params.download_url,
+                        &params.request_headers,
+                        params.expected_total_bytes,
+                    )
+                    .await
+            })?;
+
+            Ok(success_response(serde_json::json!({
+                "updated": update.updated,
+                "restarted": update.restarted,
+            })))
+        })() {
+            Ok(result) => result,
+            Err(e) => error_response_coded(&e),
         }
     });
 

@@ -113,6 +113,16 @@ impl TaskStatus {
     }
 }
 
+/// What [`PersistentDownloadManager::update_task_source`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceUpdate {
+    /// The task took the new source (it was paused).
+    pub updated: bool,
+    /// Its partial couldn't be checked against the new source, so it was deleted and
+    /// the download starts again from zero.
+    pub restarted: bool,
+}
+
 /// Download task representing a book download
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
@@ -154,10 +164,11 @@ impl DownloadTask {
         )
     }
 
-    /// Check if task can be resumed
+    /// Check if task can be resumed. A total of 0 is unknown (no response has given one
+    /// yet, or a re-pointed task was reset to start over), not "nothing left to fetch".
     pub fn can_resume(&self) -> bool {
         matches!(self.status, TaskStatus::Paused | TaskStatus::Failed)
-            && self.bytes_downloaded < self.total_bytes
+            && (self.total_bytes == 0 || self.bytes_downloaded < self.total_bytes)
     }
 
     /// Check if task has stored conversion keys for retry
@@ -806,6 +817,97 @@ impl PersistentDownloadManager {
         Ok(())
     }
 
+    /// Re-point a paused task at a fresh source: a new download URL and the headers it
+    /// needs. A paused task from before a restart holds a URL that may have expired; this
+    /// keeps its partial file instead of cancelling it and starting again, when the
+    /// partial can be shown to belong to the same object.
+    ///
+    /// Only a `paused` task changes. A `queued` one can be picked up by a worker at any
+    /// moment, which reads the row (URL and partial) as it starts, so changing either under
+    /// it races; a running worker has already read its URL; a finished or failed task has
+    /// nothing left to fetch. Any other status returns `updated: false` and touches nothing.
+    ///
+    /// The partial is kept only when a resume can check it: its `.meta` sidecar holds an
+    /// ETag or Last-Modified (sent as `If-Range`, so a different object answers `200` and
+    /// the download restarts), and `expected_total_bytes`, when given, agrees with the
+    /// task's known total. Otherwise the partial and its sidecar are deleted and the task
+    /// restarts from zero (`restarted: true`): without a validator only `Content-Range`
+    /// is checked, and a different object of the same length would be appended to it.
+    pub async fn update_task_source(
+        &self,
+        task_id: &str,
+        download_url: &str,
+        request_headers: &HashMap<String, String>,
+        expected_total_bytes: Option<u64>,
+    ) -> Result<SourceUpdate> {
+        let headers_json = serde_json::to_string(request_headers)
+            .map_err(|e| LibationError::InvalidInput(format!("Invalid headers: {}", e)))?;
+        // Unknown task ids are an error; any status but paused is "not updated".
+        let task = self.get_task(task_id).await?;
+        if task.status != TaskStatus::Paused {
+            return Ok(SourceUpdate::default());
+        }
+
+        let partial = Path::new(&task.download_path);
+        let on_disk = fs::metadata(partial).await.map(|m| m.len()).unwrap_or(0);
+        let restart = if on_disk == 0 {
+            false
+        } else {
+            let meta = read_meta(partial).await;
+            let validated =
+                meta.as_ref().is_some_and(|m| m.etag.is_some() || m.last_modified.is_some());
+            let stored_total = Some(task.total_bytes)
+                .filter(|&total| total > 0)
+                .or_else(|| meta.as_ref().and_then(|m| m.total));
+            let total_differs = matches!(
+                (expected_total_bytes.filter(|&t| t > 0), stored_total),
+                (Some(expected), Some(stored)) if expected != stored
+            );
+            if !validated || total_differs {
+                log::info!(
+                    "download {task_id}: re-pointed partial can't be checked against the new \
+                     source (validator: {validated}, total differs: {total_differs}); restarting"
+                );
+            }
+            !validated || total_differs
+        };
+
+        // The status guard is repeated in the write: a resume between the read and here
+        // leaves the task alone. Progress is reset in the same statement, so a worker
+        // that starts right after it truncates whatever is on disk to zero
+        // (`reconcile_partial`) even before the files below are removed.
+        let updated = if restart {
+            sqlx::query(
+                "UPDATE DownloadTasks SET download_url = ?, request_headers = ?, \
+                 bytes_downloaded = 0, total_bytes = 0 WHERE task_id = ? AND status = ?",
+            )
+        } else {
+            sqlx::query(
+                "UPDATE DownloadTasks SET download_url = ?, request_headers = ? \
+                 WHERE task_id = ? AND status = ?",
+            )
+        }
+        .bind(download_url)
+        .bind(&headers_json)
+        .bind(task_id)
+        .bind(TaskStatus::Paused.as_str())
+        .execute(&*self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(SourceUpdate::default());
+        }
+
+        if restart {
+            if let Err(e) = fs::remove_file(partial).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("download {task_id}: could not delete the old partial: {e}");
+                }
+            }
+            remove_meta(partial).await;
+        }
+        Ok(SourceUpdate { updated: true, restarted: restart })
+    }
+
     /// Store conversion keys and output directory for a task (enables retry without re-download)
     pub async fn store_conversion_keys(&self, task_id: &str, aaxc_key: &str, aaxc_iv: &str, output_directory: &str) -> Result<()> {
         sqlx::query("UPDATE DownloadTasks SET aaxc_key = ?, aaxc_iv = ?, output_directory = ? WHERE task_id = ?")
@@ -1284,6 +1386,123 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Completed);
         assert_eq!(std::fs::read(&path).unwrap(), book, "the partial must not be appended to");
         assert_eq!(task.bytes_downloaded, book.len() as u64);
+    }
+
+    /// Only a paused task takes a new source: a queued one races the worker that reads
+    /// its row, and a running, finished or failed one has nothing to re-point.
+    #[tokio::test]
+    async fn update_task_source_changes_only_paused_tasks() {
+        let manager = test_manager(0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let headers: HashMap<String, String> =
+            [("User-Agent".to_string(), "fresh".to_string())].into_iter().collect();
+
+        let paused = enqueue(&manager, "https://old/paused", &dir.path().join("p")).await;
+        manager.pause_download(&paused).await.unwrap();
+        let update = manager.update_task_source(&paused, "https://new/p", &headers, None).await;
+        assert_eq!(update.unwrap(), SourceUpdate { updated: true, restarted: false });
+        let task = manager.get_task(&paused).await.unwrap();
+        assert_eq!(task.download_url, "https://new/p");
+        assert_eq!(task.request_headers, headers);
+        assert_eq!(task.status, TaskStatus::Paused, "the status is left alone");
+
+        for status in
+            [TaskStatus::Queued, TaskStatus::Downloading, TaskStatus::Completed, TaskStatus::Failed]
+        {
+            let id = enqueue(&manager, "https://old/x", &dir.path().join(status.as_str())).await;
+            manager.update_task_status(&id, status.clone()).await.unwrap();
+            let update = manager.update_task_source(&id, "https://new/x", &headers, None).await;
+            assert_eq!(update.unwrap(), SourceUpdate::default(), "{status:?}");
+            assert_eq!(manager.get_task(&id).await.unwrap().download_url, "https://old/x");
+        }
+
+        assert!(manager
+            .update_task_source("no-such-task", "https://new", &headers, None)
+            .await
+            .is_err());
+    }
+
+    /// A paused task whose URL has gone dead keeps its partial when re-pointed at a fresh
+    /// URL for the same object (its sidecar's ETag matches): the resume asks for the
+    /// remaining bytes only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repointed_paused_task_resumes_its_partial_from_the_new_url() {
+        let book = book_bytes(150_000);
+        let len = book.len() as u64;
+        let server = TestServer::start(book.clone(), Mode::Normal).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.aaxc");
+        let manager = test_manager(1).await;
+        // Nothing listens on port 9: the old, expired URL.
+        let task_id =
+            seed_partial(&manager, "http://127.0.0.1:9/expired.aaxc", &path, &book[..60_000], len)
+                .await;
+        let meta = PartMeta { total: Some(len), etag: Some("\"v1\"".into()), last_modified: None };
+        write_meta(&path, &meta).await.unwrap();
+
+        let update =
+            manager.update_task_source(&task_id, &server.url, &HashMap::new(), Some(len)).await;
+        assert_eq!(update.unwrap(), SourceUpdate { updated: true, restarted: false });
+        manager.resume_download(&task_id).await.unwrap();
+        let task = wait_settled(&manager, &task_id).await;
+
+        assert_eq!(server.ranges()[0].as_deref(), Some("bytes=60000-"));
+        assert_eq!(server.if_ranges.lock().unwrap()[0].as_deref(), Some("\"v1\""));
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(std::fs::read(&path).unwrap(), book);
+    }
+
+    /// A partial with no sidecar can't be checked against a new source: only
+    /// `Content-Range` would be, and a different object of the same length passes that.
+    /// Re-pointing it deletes the partial and the download starts from zero, so the new
+    /// object's bytes are never appended to the old one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repointed_partial_without_a_validator_restarts_from_zero() {
+        let new_object = book_bytes(150_000);
+        let len = new_object.len() as u64;
+        let server = TestServer::start(new_object.clone(), Mode::Normal).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.aaxc");
+        let manager = test_manager(1).await;
+        // 60 000 bytes of another object of the same length, and no sidecar.
+        let task_id =
+            seed_partial(&manager, "http://127.0.0.1:9/expired.aaxc", &path, &[0xAA; 60_000], len)
+                .await;
+
+        let update = manager.update_task_source(&task_id, &server.url, &HashMap::new(), None).await;
+        assert_eq!(update.unwrap(), SourceUpdate { updated: true, restarted: true });
+        assert!(!path.exists(), "the unverifiable partial is gone");
+        let task = manager.get_task(&task_id).await.unwrap();
+        assert_eq!((task.bytes_downloaded, task.total_bytes), (0, 0));
+
+        manager.resume_download(&task_id).await.unwrap();
+        let task = wait_settled(&manager, &task_id).await;
+
+        assert_eq!(server.ranges(), vec![None], "fetched whole, not resumed");
+        assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.error);
+        assert_eq!(std::fs::read(&path).unwrap(), new_object);
+    }
+
+    /// A sidecar with a validator, but the new source is a different size than the task
+    /// recorded: a different object, so the partial goes and the download restarts.
+    #[tokio::test]
+    async fn a_repointed_partial_of_another_size_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.aaxc");
+        let manager = test_manager(0).await;
+        let task_id =
+            seed_partial(&manager, "http://127.0.0.1:9/old.aaxc", &path, &[1; 1_000], 5_000).await;
+        let meta = PartMeta { total: Some(5_000), etag: Some("\"v1\"".into()), last_modified: None };
+        write_meta(&path, &meta).await.unwrap();
+
+        let update =
+            manager.update_task_source(&task_id, "http://new", &HashMap::new(), Some(6_000)).await;
+        assert_eq!(update.unwrap(), SourceUpdate { updated: true, restarted: true });
+        assert!(!path.exists());
+        assert!(!meta_path(&path.to_string_lossy()).exists());
+        let task = manager.get_task(&task_id).await.unwrap();
+        assert_eq!((task.bytes_downloaded, task.total_bytes), (0, 0));
+        assert_eq!(task.download_url, "http://new");
     }
 
     /// A partial from before the `.meta` sidecar existed still resumes with `Range`.

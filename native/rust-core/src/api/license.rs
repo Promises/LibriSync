@@ -949,7 +949,7 @@ impl AudibleClient {
             "/FionaCDEServiceEngine/FSDownloadContent?type=AUDI&currentTransportMethod=WIFI&key={asin}&codec={codec}"
         );
 
-        let (adp_token, private_key, store_domain) = {
+        let (adp_token, private_key) = {
             let account_lock = self.account();
             let account = account_lock.lock().await;
             let identity = account.identity.as_ref().ok_or_else(|| {
@@ -958,7 +958,6 @@ impl AudibleClient {
             (
                 identity.adp_token.clone(),
                 identity.device_private_key.clone(),
-                identity.locale.domain.clone(),
             )
         };
 
@@ -1008,10 +1007,7 @@ impl AudibleClient {
                 response_body: None,
             })?;
 
-        // The content belongs to the store it was bought from, not to whichever
-        // marketplace this identity happens to be registered with. `Locale::domain` is
-        // the full store host ("audible.co.uk"), so swap the whole host.
-        Ok(url.replace("cds.audible.com", &format!("cds.{store_domain}")))
+        Ok(localize_cds_url(url, &self.store().domain))
     }
 
     /// Build download license with decryption keys
@@ -1342,9 +1338,43 @@ impl AudibleClient {
 // TESTS
 // ============================================================================
 
+/// The content belongs to the store it was bought from, not to whichever marketplace
+/// the identity happens to be registered with (AudibleApi 05e55be, `Api.Download.cs`:
+/// `StoreLocale.TopDomain`). `Locale::domain` is the full store host
+/// ("audible.co.uk"), so the whole host is swapped.
+fn localize_cds_url(url: &str, store_domain: &str) -> String {
+    url.replace("cds.audible.com", &format!("cds.{store_domain}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cds_link_is_rewritten_to_the_store_the_title_is_read_from() {
+        let url = "https://cds.audible.com/download?asin=B0X&token=abc";
+        assert_eq!(
+            localize_cds_url(url, "audible.co.uk"),
+            "https://cds.audible.co.uk/download?asin=B0X&token=abc"
+        );
+        assert_eq!(localize_cds_url(url, "audible.com"), url);
+
+        // The client's store decides, not the identity's marketplace.
+        let mut account = crate::api::auth::Account::new("cds".into()).unwrap();
+        account.identity = Some(crate::api::auth::Identity::new(
+            crate::api::auth::AccessToken {
+                token: "Atna|x".into(),
+                expires_at: chrono::Utc::now(),
+            },
+            String::new(),
+            String::new(),
+            String::new(),
+            crate::api::auth::Locale::ca(),
+        ));
+        let client = AudibleClient::for_store(account, Some("us")).unwrap();
+        assert_eq!(client.store().domain, "audible.com");
+        assert_eq!(client.base_url(), "https://api.audible.com");
+    }
 
     #[test]
     fn test_key_data_file_type_aax() {
@@ -1916,6 +1946,7 @@ mod tests {
             library_scan: true,
             decrypt_key: String::new(),
             identity: Some(identity),
+            additional_marketplaces: Vec::new(),
         };
         AudibleClient::new(account).unwrap().with_base_url(base_url)
     }

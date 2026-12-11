@@ -243,6 +243,28 @@ pub trait Provider: Send + Sync {
         item_ref: &str,
         options: &PlanOptions,
     ) -> Result<DownloadPlan>;
+
+    /// The stores one sync of this account reads, in order: `None` is the account's
+    /// own store, `Some(code)` another one it holds a library in (Audible's extra
+    /// marketplaces, Libation 14.0.0). An account is synced as a unit across them: one
+    /// `begin_paged_sync` generation, every store's pages through
+    /// [`Provider::sync_library_page_in`], then one `mark_absent_after_paged_sync`
+    /// with the numbers summed, and only if every store reached its end.
+    fn scan_stores(&self, _creds: &CredentialBlob) -> Vec<Option<String>> {
+        vec![None]
+    }
+
+    /// [`Provider::sync_library_page`] for one of [`Provider::scan_stores`]. Providers
+    /// with one store per account ignore `store`.
+    async fn sync_library_page_in(
+        &self,
+        db: &Database,
+        creds: &CredentialBlob,
+        _store: Option<&str>,
+        page: i32,
+    ) -> Result<SyncStats> {
+        self.sync_library_page(db, creds, page).await
+    }
 }
 
 /// Enum-dispatch registry over the compile-time set of providers. This is the

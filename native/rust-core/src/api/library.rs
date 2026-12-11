@@ -917,7 +917,7 @@ fn removal_confirmed(body: &serde_json::Value) -> bool {
     body.get("error_code").is_some_and(serde_json::Value::is_null)
 }
 
-fn total_count_header(headers: &reqwest::header::HeaderMap) -> Option<i32> {
+pub(crate) fn total_count_header(headers: &reqwest::header::HeaderMap) -> Option<i32> {
     headers
         .get("total-count")
         .and_then(|value| value.to_str().ok())
@@ -964,6 +964,11 @@ pub struct SyncStats {
 
     /// Whether there are more pages to fetch (for pagination)
     pub has_more: bool,
+
+    /// The Audible marketplace (country code) this sync read, e.g. `"uk"`. Set by
+    /// every Audible sync, home store included; `None` from other providers and from
+    /// stats saved before multi-marketplace accounts existed.
+    pub marketplace: Option<String>,
 }
 
 impl SyncStats {
@@ -1021,36 +1026,100 @@ impl AudibleClient {
     ) -> Result<SyncStats> {
         let mut stats = SyncStats::new();
 
-        // Fetch all library items from API
-        let options = LibraryOptions::default();
-        let (items, total_count) = self.fetch_all_library_items(options).await?;
+        // An account is scanned as a unit across its marketplaces (Libation 14.0.0
+        // `scanAccountsAsync`): all of them or none, so a title held under one store is
+        // never marked absent because only another was read. The home store comes first,
+        // whatever store this client was built for: the order is what the tie-break
+        // relies on. This client reads its own store if it is one of them; every other
+        // store gets a sibling client (same tokens). Without an identity there is only
+        // this client.
+        let mut stores: Vec<Option<AudibleClient>> = Vec::new();
+        for locale in account.scan_marketplaces() {
+            if locale.country_code.eq_ignore_ascii_case(&self.store().country_code) {
+                stores.push(None);
+            } else {
+                stores.push(Some(self.sibling_for_store(&locale).await?));
+            }
+        }
+        if stores.is_empty() {
+            stores.push(None);
+        }
+        stats.marketplace = Some(
+            stores[0].as_ref().unwrap_or(&*self).store().country_code.clone(),
+        );
 
-        stats.total_items = items.len() as i32;
-        stats.total_library_count = total_count;
-
-        let (items, plus_skipped) = filter_library_items(items, sync_options);
-        if plus_skipped > 0 {
-            stats.notes.push(format!(
-                "Skipped {plus_skipped} Audible Plus title(s): importing Plus titles is off"
-            ));
+        // Fetch every store before importing anything: one failure fails the account.
+        let store_count = stores.len();
+        let mut fetched: Vec<(Option<String>, Vec<LibraryItem>)> = Vec::new();
+        for store in &mut stores {
+            let client = match store {
+                Some(client) => client,
+                None => &mut *self,
+            };
+            let (items, total_count) =
+                client.fetch_all_library_items(LibraryOptions::default()).await?;
+            stats.total_items += items.len() as i32;
+            stats.total_library_count += total_count;
+            if store_count > 1 {
+                stats.notes.push(format!(
+                    "{}: {} library item(s)",
+                    client.store().name,
+                    items.len()
+                ));
+            }
+            let (items, plus_skipped) = filter_library_items(items, sync_options);
+            if plus_skipped > 0 {
+                stats.notes.push(format!(
+                    "Skipped {plus_skipped} Audible Plus title(s): importing Plus titles is off"
+                ));
+            }
+            fetched.push((client.link_marketplace(), items));
         }
 
-        if items.is_empty() {
+        let all_items: Vec<LibraryItem> =
+            fetched.iter().flat_map(|(_, items)| items.iter().cloned()).collect();
+        if all_items.is_empty() {
             return Ok(stats);
         }
 
-        // Import items into database
-        let outcome = self.import_items(db, &items, &account.account_id).await?;
+        // A title held in two stores is imported once, from the store upstream's
+        // `tieBreak` picks: the first (home first) unless it is unavailable there and
+        // available in a later one.
+        let winners = tie_break_stores(&fetched, Utc::now());
+
+        // A fresh generation, so the per-link tie-break in `upsert_library_book` only
+        // compares links this sync wrote.
+        crate::storage::queries::begin_paged_sync(db.pool(), &account.account_id).await?;
+
+        let mut outcome = ImportOutcome::default();
+        for (index, store) in stores.iter().enumerate() {
+            let items: Vec<LibraryItem> = fetched[index]
+                .1
+                .iter()
+                .filter(|item| winners.get(item.asin.as_str()) == Some(&index))
+                .cloned()
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let client = store.as_ref().unwrap_or(&*self);
+            let store_outcome = client.import_items(db, &items, &account.account_id).await?;
+            outcome.new_count += store_outcome.new_count;
+            outcome.updated_count += store_outcome.updated_count;
+            outcome.failures.extend(store_outcome.failures);
+            outcome.errors.extend(store_outcome.errors);
+            outcome.notes.extend(store_outcome.notes);
+        }
         stats.books_added = outcome.new_count;
         stats.books_updated = outcome.updated_count;
         stats.items_failed = outcome.failures.len() as i32;
         stats.errors = outcome.failures;
         stats.errors.extend(outcome.errors);
-        stats.notes = outcome.notes;
+        stats.notes.extend(outcome.notes);
 
-        // Mark absent books (removed from library)
+        // Mark absent books (removed from library): absent from every store read.
         let absent_count = self
-            .mark_absent_books(db, &items, &account.account_id)
+            .mark_absent_books(db, &all_items, &account.account_id)
             .await?;
         stats.books_absent = absent_count;
 
@@ -1101,6 +1170,7 @@ impl AudibleClient {
         sync_options: &LibrarySyncOptions,
     ) -> Result<SyncStats> {
         let mut stats = SyncStats::new();
+        stats.marketplace = Some(self.store().country_code.clone());
 
         // Fetch single page from API
         let mut options = LibraryOptions::default();
@@ -1118,9 +1188,14 @@ impl AudibleClient {
         );
         if page == 1 {
             // Until a live run confirms the header, say in the sync report whether it came.
+            // Prefixed with the store, so a multi-marketplace account's report says
+            // which library each count is for.
+            let store = &self.store().name;
             stats.notes.push(match header_total {
-                Some(total) => format!("Audible reported {total} library items (Total-Count)"),
-                None => "Audible sent no Total-Count header".to_string(),
+                Some(total) => {
+                    format!("{store}: Audible reported {total} library items (Total-Count)")
+                }
+                None => format!("{store}: Audible sent no Total-Count header"),
             });
         }
         let mut raw_items = Self::take_raw_items(&mut raw);
@@ -1520,9 +1595,19 @@ impl AudibleClient {
         account_id: &str,
     ) -> Result<ImportOutcome> {
         let mut outcome = ImportOutcome::default();
+        let marketplace = self.link_marketplace();
 
         let mut tx = WriteTransaction::begin(db.pool()).await?;
-        match import_page(&mut tx, items, account_id, Utc::now(), &mut outcome).await {
+        match import_page(
+            &mut tx,
+            items,
+            account_id,
+            marketplace.as_deref(),
+            Utc::now(),
+            &mut outcome,
+        )
+        .await
+        {
             Ok(()) => tx.commit().await?,
             Err(e) => {
                 // The page's own error wins over a failed rollback (which closes the
@@ -1599,6 +1684,7 @@ impl AudibleClient {
     ) -> Result<EpisodeImport> {
         let pool = db.pool();
         let mut result = EpisodeImport::default();
+        let marketplace = self.link_marketplace();
 
         for chunk in child_asins.chunks(crate::api::client::BATCH_SIZE) {
             let mut products = self.get_catalog_products_batch(chunk.to_vec()).await?;
@@ -1657,6 +1743,7 @@ impl AudibleClient {
                     parent_asin,
                     sorts_from_parent.get(&product.asin).copied(),
                     account_id,
+                    marketplace.as_deref(),
                 )
                 .await;
                 let is_new = match imported {
@@ -1851,6 +1938,7 @@ async fn import_page(
     tx: &mut WriteTransaction,
     items: &[LibraryItem],
     account_id: &str,
+    marketplace: Option<&str>,
     now: DateTime<Utc>,
     outcome: &mut ImportOutcome,
 ) -> Result<()> {
@@ -1917,18 +2005,19 @@ async fn import_page(
             tx.conn(),
             item,
             account_id,
+            marketplace,
             &contributor_cache,
             &series_cache,
             now,
         )
         .await
         {
-            Ok(is_new) => {
+            Ok(imported) => {
                 tx.release(BOOK_SAVEPOINT).await?;
-                if is_new {
-                    outcome.new_count += 1;
-                } else {
-                    outcome.updated_count += 1;
+                match imported {
+                    BookImport::New => outcome.new_count += 1,
+                    BookImport::Updated => outcome.updated_count += 1,
+                    BookImport::LostTieBreak => {}
                 }
             }
             Err(e) => {
@@ -1973,6 +2062,7 @@ async fn import_episode(
     parent_asin: &str,
     sort_from_parent: Option<i64>,
     account_id: &str,
+    marketplace: Option<&str>,
 ) -> Result<bool> {
     let existing: Option<(i64,)> =
         sqlx::query_as("SELECT book_id FROM Books WHERE audible_product_id = ?")
@@ -2084,7 +2174,7 @@ async fn import_episode(
     let unreleased = date_published
         .and_then(|date| date.and_hms_opt(0, 0, 0))
         .is_some_and(|start| start.and_utc() > now);
-    upsert_library_book(conn, book_id, account_id, &date_added, unreleased).await?;
+    upsert_library_book(conn, book_id, account_id, marketplace, &date_added, unreleased).await?;
 
     sqlx::query(
         r#"
@@ -2140,41 +2230,63 @@ async fn import_episode(
     Ok(is_new)
 }
 
+/// What [`import_book`] did with one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookImport {
+    /// A book new to the database.
+    New,
+    /// An existing book, updated from this item.
+    Updated,
+    /// This sync already linked the title from another of the account's stores, and
+    /// that copy wins the tie-break: nothing was written.
+    LostTieBreak,
+}
+
 /// Import a single book into database
+///
+/// When this account's sync already linked the title from another store and that
+/// copy wins upstream's tie-break ([`existing_link_wins`]), the item is dropped before
+/// anything is written: the `Books` row, its contributors, series, categories and user
+/// state describe the winning store's copy, and a losing copy must not overwrite them.
 ///
 /// # Reference
 /// Based on `BookImporter.DoImport()` - DtoImporterService/BookImporter.cs:28-72
 /// and `LibraryBookImporter.upsertLibraryBooks()` (IncludedUntil, set every scan).
-///
-/// # Returns
-/// `true` if book was newly created, `false` if updated
+/// Upstream resolves the tie-break before importing anything (`ToDictionarySafe(...,
+/// tieBreak)`); a paged sync meets the copies a page at a time, so it is decided here,
+/// per item, before the first write.
 async fn import_book(
     conn: &mut SqliteConnection,
     item: &LibraryItem,
     account_id: &str,
+    marketplace: Option<&str>,
     contributor_cache: &HashMap<String, i64>,
     series_cache: &HashMap<String, i64>,
     now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<BookImport> {
     // Check if book exists
     let existing: Option<(i64,)> =
         sqlx::query_as("SELECT book_id FROM Books WHERE audible_product_id = ?")
             .bind(item.asin.as_str())
             .fetch_optional(&mut *conn)
             .await?;
+    let unavailable = item.is_unavailable(now);
 
-    let (book_id, is_new) = match existing {
+    let (book_id, outcome) = match existing {
         Some((id,)) => {
+            if existing_link_wins(conn, id, account_id, marketplace, unavailable).await? {
+                return Ok(BookImport::LostTieBreak);
+            }
             update_book(conn, id, item).await?;
-            (id, false)
+            (id, BookImport::Updated)
         }
-        None => (create_book(conn, item).await?, true),
+        None => (create_book(conn, item).await?, BookImport::New),
     };
 
     // No purchase date (or an unusable one) still deserves a library row; use the
     // moment we first saw the book so ordering by "date added" stays sane.
     let date_added = item.purchase_date.unwrap_or(now);
-    upsert_library_book(conn, book_id, account_id, &date_added, item.is_unavailable(now)).await?;
+    upsert_library_book(conn, book_id, account_id, marketplace, &date_added, unavailable).await?;
 
     // Re-set on every scan: a Plus title's end date moves, and a title bought outright
     // after being borrowed loses it (Libation fcd79c55). Plus status is per account
@@ -2195,7 +2307,7 @@ async fn import_book(
     link_categories(conn, book_id, item).await?;
     update_user_defined_item(conn, book_id, item).await?;
 
-    Ok(is_new)
+    Ok(outcome)
 }
 
 /// Link category ladders to a book for the genre filter.
@@ -2441,6 +2553,13 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
 /// unless the account can't use it yet ([`LibraryItem::is_unavailable`]). It is set on
 /// every scan, so it clears once the condition ends.
 ///
+/// `marketplace` is the store the book was read from (`None` = the account's home
+/// store), recorded on the link (`BookAccounts.marketplace`) so a download later asks
+/// that store. When this account's sync has already linked the book from **another**
+/// store, upstream's `tieBreak` decides (LibraryBookImporter.cs:134): the earlier copy
+/// (home first) stays unless it is unavailable and this one isn't. A link that stays is
+/// left untouched and `Ok(false)` returned; otherwise the link is written, `Ok(true)`.
+///
 /// # Reference
 /// Based on `LibraryBookImporter.upsertLibraryBooks()` - DtoImporterService/LibraryBookImporter.cs:30-96
 /// (`AbsentFromLastScan = isUnavailable(item)`).
@@ -2448,26 +2567,33 @@ async fn upsert_library_book(
     conn: &mut SqliteConnection,
     book_id: i64,
     account_id: &str,
+    marketplace: Option<&str>,
     date_added: &DateTime<Utc>,
     unavailable: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    if existing_link_wins(conn, book_id, account_id, marketplace, unavailable).await? {
+        return Ok(false);
+    }
+
     sqlx::query(&format!(
         r#"
         INSERT INTO BookAccounts (book_id, account, date_added, is_deleted, absent_from_last_scan,
-                                  last_seen_at, last_seen_sync)
-        VALUES (?1, ?2, ?3, 0, ?4, {SEEN_NOW}, {CURRENT_SYNC_OF_ACCOUNT_2})
+                                  last_seen_at, last_seen_sync, marketplace)
+        VALUES (?1, ?2, ?3, 0, ?4, {SEEN_NOW}, {CURRENT_SYNC_OF_ACCOUNT_2}, ?5)
         ON CONFLICT(book_id, account) DO UPDATE SET
             date_added = excluded.date_added,
             is_deleted = 0,
             absent_from_last_scan = excluded.absent_from_last_scan,
             last_seen_at = excluded.last_seen_at,
-            last_seen_sync = excluded.last_seen_sync
+            last_seen_sync = excluded.last_seen_sync,
+            marketplace = excluded.marketplace
         "#
     ))
     .bind(book_id)
     .bind(account_id)
     .bind(date_added)
     .bind(unavailable)
+    .bind(marketplace)
     .execute(&mut *conn)
     .await?;
 
@@ -2499,7 +2625,89 @@ async fn upsert_library_book(
         .await?;
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// Whether this account's sync already linked `book_id` from **another** store and that
+/// link wins upstream's `tieBreak` ([`keeps_existing_link`]) over a copy from
+/// `marketplace`. Only links this sync wrote count (`last_seen_sync` is the account's
+/// current generation): a link left by an earlier sync is simply rewritten.
+async fn existing_link_wins(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    account_id: &str,
+    marketplace: Option<&str>,
+    unavailable: bool,
+) -> Result<bool> {
+    let existing: Option<(Option<String>, bool, Option<i64>, Option<i64>)> =
+        sqlx::query_as(&format!(
+            r#"
+            SELECT marketplace, absent_from_last_scan, last_seen_sync, {CURRENT_SYNC_OF_ACCOUNT_2}
+            FROM BookAccounts WHERE book_id = ?1 AND account = ?2
+            "#
+        ))
+        .bind(book_id)
+        .bind(account_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(existing.is_some_and(|(existing_store, existing_unavailable, seen_by, current)| {
+        seen_by.is_some()
+            && seen_by == current
+            && keeps_existing_link(
+                existing_store.as_deref(),
+                existing_unavailable,
+                marketplace,
+                unavailable,
+            )
+    }))
+}
+
+/// Upstream's `tieBreak` for one title linked twice in one scan of an account, from
+/// two different stores: the existing link (read first; the home store is read first)
+/// is kept unless it is unavailable and the new copy isn't. The same store seen again
+/// (a page fetched twice) always rewrites the link.
+fn keeps_existing_link(
+    existing_store: Option<&str>,
+    existing_unavailable: bool,
+    store: Option<&str>,
+    unavailable: bool,
+) -> bool {
+    let same_store = match (existing_store, store) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    !same_store && !(existing_unavailable && !unavailable)
+}
+
+/// The full sync's version of the tie-break, over every store's items at once
+/// (upstream's `ToDictionarySafe(importItems, …, tieBreak)`): for each ASIN, the index
+/// of the store whose copy is imported.
+fn tie_break_stores<'a>(
+    stores: &'a [(Option<String>, Vec<LibraryItem>)],
+    now: DateTime<Utc>,
+) -> HashMap<&'a str, usize> {
+    let mut winners: HashMap<&str, usize> = HashMap::new();
+    let mut unavailable: HashMap<&str, bool> = HashMap::new();
+    for (index, (_, items)) in stores.iter().enumerate() {
+        for item in items {
+            let asin = item.asin.as_str();
+            let this_unavailable = item.is_unavailable(now);
+            match winners.get(asin) {
+                Some(&winner) if winner != index => {
+                    if unavailable[asin] && !this_unavailable {
+                        winners.insert(asin, index);
+                        unavailable.insert(asin, this_unavailable);
+                    }
+                }
+                _ => {
+                    winners.insert(asin, index);
+                    unavailable.insert(asin, this_unavailable);
+                }
+            }
+        }
+    }
+    winners
 }
 
 /// Link contributors to book (authors, narrators, publisher)
@@ -4308,8 +4516,8 @@ mod tests {
         let empty = HashMap::new();
         let now = Utc::now();
         // The owner syncs first, the Plus account last: the shared flag now says Plus.
-        import_book(&mut conn, &item(false), "owner", &empty, &empty, now).await.unwrap();
-        import_book(&mut conn, &item(true), "plus", &empty, &empty, now).await.unwrap();
+        import_book(&mut conn, &item(false), "owner", None, &empty, &empty, now).await.unwrap();
+        import_book(&mut conn, &item(true), "plus", None, &empty, &empty, now).await.unwrap();
         drop(conn);
         let shared: bool =
             sqlx::query_scalar("SELECT is_ayce FROM Books WHERE audible_product_id = 'B0SHARED'")
@@ -4436,5 +4644,321 @@ mod tests {
         let blank = client.remove_plus_title_from_library(&db, "acct", "  ").await;
         assert_eq!(blank.unwrap_err().error_code(), "invalid_input");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached Audible");
+    }
+
+    // ------------------------------------------------------------------ marketplaces
+
+    #[test]
+    fn the_tie_break_keeps_the_first_store_unless_only_the_later_one_is_usable() {
+        // (existing store, existing unavailable, new store, new unavailable) → keep?
+        assert!(keeps_existing_link(None, false, Some("uk"), false), "home first");
+        assert!(keeps_existing_link(None, false, Some("uk"), true));
+        assert!(keeps_existing_link(None, true, Some("uk"), true), "both unusable: first");
+        assert!(!keeps_existing_link(None, true, Some("uk"), false), "only the later is usable");
+        assert!(!keeps_existing_link(Some("uk"), false, Some("UK"), true), "same store rewrites");
+        assert!(!keeps_existing_link(None, false, None, true), "same (home) store rewrites");
+    }
+
+    #[test]
+    fn the_full_sync_tie_break_picks_one_store_per_title() {
+        let now = Utc::now();
+        let home = items(serde_json::json!([
+            {"asin": "BOTH", "title": "x", "content_type": "Product"},
+            {"asin": "SOON_HOME", "title": "x", "content_type": "Product", "issue_date": "2999-01-01"}
+        ]));
+        let uk = items(serde_json::json!([
+            {"asin": "BOTH", "title": "x", "content_type": "Product"},
+            {"asin": "SOON_HOME", "title": "x", "content_type": "Product"},
+            {"asin": "UK_ONLY", "title": "x", "content_type": "Product"}
+        ]));
+        let stores = vec![(None, home), (Some("uk".to_string()), uk)];
+        let winners = tie_break_stores(&stores, now);
+        assert_eq!(winners["BOTH"], 0);
+        assert_eq!(winners["SOON_HOME"], 1);
+        assert_eq!(winners["UK_ONLY"], 1);
+    }
+
+    /// A store that answers page 1 with `items` (and `Total-Count`) and every later page
+    /// with nothing.
+    async fn store_server(items: &'static str) -> String {
+        let (url, _) = test_support::serve(move |request| {
+            if page_of(test_support::path(request)) == 1 {
+                json_with_headers("Total-Count: 3\r\n", items)
+            } else {
+                test_support::json(200, r#"{"items":[]}"#)
+            }
+        })
+        .await;
+        url
+    }
+
+    const HOME_ITEMS: &str = r#"{"items":[
+        {"asin":"BOTH","title":"Both","content_type":"Product"},
+        {"asin":"SOON_HOME","title":"Soon","content_type":"Product","issue_date":"2999-01-01"},
+        {"asin":"HOME_ONLY","title":"Home","content_type":"Product"}]}"#;
+    const UK_ITEMS: &str = r#"{"items":[
+        {"asin":"BOTH","title":"Both","content_type":"Product"},
+        {"asin":"SOON_HOME","title":"Soon","content_type":"Product","issue_date":"2001-01-01"},
+        {"asin":"UK_ONLY","title":"UK","content_type":"Product"}]}"#;
+
+    async fn link_store(db: &Database, asin: &str, account: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT ba.marketplace FROM BookAccounts ba JOIN Books b ON b.book_id = ba.book_id \
+             WHERE b.audible_product_id = ? AND ba.account = ?",
+        )
+        .bind(asin)
+        .bind(account)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+    }
+
+    fn multi_store_account(id: &str) -> Account {
+        let mut account = test_support::account(id, "Atna|stores", 3600);
+        account.additional_marketplaces = vec!["uk".into()];
+        account
+    }
+
+    #[tokio::test]
+    async fn a_paged_sync_of_two_stores_records_each_links_store_with_the_tie_break() {
+        let db = Database::new_in_memory().await.unwrap();
+        let home_url = store_server(HOME_ITEMS).await;
+        let uk_url = store_server(UK_ITEMS).await;
+        let account = multi_store_account("amzn1.account.PAGED:us");
+        let id = account.account_id.clone();
+
+        for _ in 0..2 {
+            // One generation for the account, home first (as Kotlin/TS and the server do).
+            crate::storage::queries::begin_paged_sync(db.pool(), &id).await.unwrap();
+            let mut home = AudibleClient::for_store(account.clone(), None)
+                .unwrap()
+                .with_base_url(&home_url);
+            let stats = home.sync_library_page(&db, &account, 1).await.unwrap();
+            assert_eq!(stats.marketplace.as_deref(), Some("us"));
+            assert!(
+                stats.notes.iter().any(|n| n.starts_with("United States: Audible reported 3")),
+                "{:?}",
+                stats.notes
+            );
+
+            let mut uk = AudibleClient::for_store(account.clone(), Some("uk"))
+                .unwrap()
+                .with_base_url(&uk_url);
+            let stats = uk.sync_library_page(&db, &account, 1).await.unwrap();
+            assert_eq!(stats.marketplace.as_deref(), Some("uk"));
+            assert!(
+                stats.notes.iter().any(|n| n.starts_with("United Kingdom: Audible reported 3")),
+                "{:?}",
+                stats.notes
+            );
+
+            assert_eq!(link_store(&db, "BOTH", &id).await, None, "home first");
+            assert_eq!(link_store(&db, "HOME_ONLY", &id).await, None);
+            assert_eq!(
+                link_store(&db, "SOON_HOME", &id).await.as_deref(),
+                Some("uk"),
+                "unavailable at home, available in the UK"
+            );
+            assert!(!absent(&db, "SOON_HOME", &id).await);
+            assert_eq!(link_store(&db, "UK_ONLY", &id).await.as_deref(), Some("uk"));
+        }
+
+        // The serialised stats carry the store; stats from before it existed read as none.
+        let old: SyncStats = serde_json::from_str(r#"{"total_items":1}"#).unwrap();
+        assert_eq!(old.marketplace, None);
+    }
+
+    #[tokio::test]
+    async fn the_full_sync_scans_every_store_as_one_and_marks_only_what_none_holds() {
+        let db = Database::new_in_memory().await.unwrap();
+        let home_url = store_server(HOME_ITEMS).await;
+        let uk_url = store_server(UK_ITEMS).await;
+        test_support::route_store("uk", &uk_url);
+        let account = multi_store_account("amzn1.account.FULL:us");
+        let id = account.account_id.clone();
+        let gone = insert_book(&db, "GONE", 1, None, 60).await;
+        link(&db, gone, &id, None).await;
+
+        let mut client = AudibleClient::new(account.clone()).unwrap().with_base_url(&home_url);
+        let stats = client.sync_library(&db, &account).await.unwrap();
+
+        assert_eq!(stats.marketplace.as_deref(), Some("us"));
+        assert_eq!(stats.total_items, 6, "both stores were read");
+        assert_eq!(stats.books_added, 4, "a title in both stores is imported once");
+        assert_eq!(stats.books_absent, 1);
+        assert!(absent(&db, "GONE", &id).await);
+        assert!(!absent(&db, "UK_ONLY", &id).await, "held in an extra store, not absent");
+        assert_eq!(link_store(&db, "BOTH", &id).await, None);
+        assert_eq!(link_store(&db, "SOON_HOME", &id).await.as_deref(), Some("uk"));
+        assert_eq!(link_store(&db, "UK_ONLY", &id).await.as_deref(), Some("uk"));
+    }
+
+    /// A full sync started from a client for one of the extras still reads the home
+    /// store first, so the tie-break keeps its order.
+    #[tokio::test]
+    async fn a_full_sync_from_an_extra_stores_client_still_reads_home_first() {
+        let db = Database::new_in_memory().await.unwrap();
+        let home_url = store_server(HOME_ITEMS).await;
+        let uk_url = store_server(UK_ITEMS).await;
+        test_support::route_store("us", &home_url);
+        test_support::route_store("uk", &uk_url);
+        let account = multi_store_account("amzn1.account.FROMUK:us");
+        let id = account.account_id.clone();
+
+        let mut client =
+            AudibleClient::for_store(account.clone(), Some("uk")).unwrap().with_base_url(&uk_url);
+        let stats = client.sync_library(&db, &account).await.unwrap();
+
+        assert_eq!(stats.marketplace.as_deref(), Some("us"), "the account's scan is home-first");
+        assert_eq!(stats.total_items, 6, "both stores were read");
+        assert_eq!(link_store(&db, "BOTH", &id).await, None, "home won the tie");
+        assert_eq!(link_store(&db, "HOME_ONLY", &id).await, None);
+        assert_eq!(link_store(&db, "SOON_HOME", &id).await.as_deref(), Some("uk"));
+        assert_eq!(link_store(&db, "UK_ONLY", &id).await.as_deref(), Some("uk"));
+    }
+
+    /// The copy of a title that loses the tie-break in a paged sync writes nothing: the
+    /// shared `Books` row, its contributors and the link keep the winning copy's data.
+    #[tokio::test]
+    async fn a_losing_paged_copy_leaves_the_book_untouched() {
+        let db = Database::new_in_memory().await.unwrap();
+        let home_url = store_server(
+            r#"{"items":[{"asin":"BOTH","title":"Home Title","content_type":"Product",
+                "is_finished":false,"authors":[{"name":"Home Author"}]}]}"#,
+        )
+        .await;
+        let uk_url = store_server(
+            r#"{"items":[{"asin":"BOTH","title":"UK Title","content_type":"Product",
+                "is_ayce":true,"is_finished":true,"is_downloadable":false,
+                "authors":[{"name":"UK Author"}]}]}"#,
+        )
+        .await;
+        let account = multi_store_account("amzn1.account.LOSER:us");
+        let id = account.account_id.clone();
+
+        crate::storage::queries::begin_paged_sync(db.pool(), &id).await.unwrap();
+        let mut home =
+            AudibleClient::for_store(account.clone(), None).unwrap().with_base_url(&home_url);
+        assert_eq!(home.sync_library_page(&db, &account, 1).await.unwrap().books_added, 1);
+        let mut uk =
+            AudibleClient::for_store(account.clone(), Some("uk")).unwrap().with_base_url(&uk_url);
+        let stats = uk.sync_library_page(&db, &account, 1).await.unwrap();
+        assert_eq!((stats.books_added, stats.books_updated), (0, 0), "the losing copy counts as neither");
+
+        let (title, is_ayce, is_finished, is_downloadable): (String, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT title, is_ayce, is_finished, is_downloadable FROM Books \
+                 WHERE audible_product_id = 'BOTH'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            (title.as_str(), is_ayce, is_finished, is_downloadable),
+            ("Home Title", false, false, true)
+        );
+        let authors: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT c.name FROM BookContributors bc \
+             JOIN Contributors c ON c.contributor_id = bc.contributor_id \
+             JOIN Books b ON b.book_id = bc.book_id WHERE b.audible_product_id = 'BOTH'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(authors, ["Home Author"]);
+        let finished: bool = sqlx::query_scalar(
+            "SELECT u.is_finished FROM UserDefinedItems u \
+             JOIN Books b ON b.book_id = u.book_id WHERE b.audible_product_id = 'BOTH'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(!finished);
+        let link_ayce: bool = sqlx::query_scalar(
+            "SELECT ba.is_ayce FROM BookAccounts ba JOIN Books b ON b.book_id = ba.book_id \
+             WHERE b.audible_product_id = 'BOTH' AND ba.account = ?",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(!link_ayce);
+        assert_eq!(link_store(&db, "BOTH", &id).await, None);
+    }
+
+    /// Licence, remove-Plus DELETE and podcast-episode requests about a book go to the
+    /// store its link names; a link with no store, or an unknown one, goes home.
+    #[tokio::test]
+    async fn requests_about_a_book_go_to_the_store_its_link_names() {
+        let db = Database::new_in_memory().await.unwrap();
+        let serve_store = || {
+            test_support::serve(|request| {
+                if test_support::path(request).contains("/licenserequest") {
+                    // A rate limit: answered at once, with no AAX fallback to chase.
+                    test_support::json(429, r#"{"message":"slow down"}"#)
+                } else {
+                    test_support::json(200, "{}")
+                }
+            })
+        };
+        let (home_url, home_seen) = serve_store().await;
+        let (uk_url, uk_seen) = serve_store().await;
+        test_support::route_store("us", &home_url);
+        test_support::route_store("uk", &uk_url);
+        let account = multi_store_account("amzn1.account.ROUTE:us");
+        let id = account.account_id.clone();
+
+        for (asin, store) in
+            [("UKBOOK", Some("uk")), ("UKPOD", Some("uk")), ("HOMEBOOK", None), ("ODD", Some("narnia"))]
+        {
+            let book = insert_book(&db, asin, 1, None, 60).await;
+            sqlx::query(
+                "INSERT INTO BookAccounts (book_id, account, marketplace, is_ayce) VALUES (?, ?, ?, 1)",
+            )
+            .bind(book)
+            .bind(&id)
+            .bind(store)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let requests = |seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let method = r.split_whitespace().next().unwrap_or("");
+                    format!("{method} {}", test_support::path(r).split('?').next().unwrap_or(""))
+                })
+                .collect()
+        };
+
+        let client = AudibleClient::for_book(db.pool(), account.clone(), "UKBOOK").await.unwrap();
+        assert_eq!(client.store().country_code, "uk");
+        let _ = client.build_download_license("UKBOOK", crate::api::content::DownloadQuality::High, false).await;
+        let _ = client.remove_plus_title_from_library(&db, &id, "UKBOOK").await;
+        let client = AudibleClient::for_book(db.pool(), account.clone(), "UKPOD").await.unwrap();
+        let _ = client.sync_podcast_episodes_page(&db, &account, "UKPOD", 0, 10).await;
+
+        let uk = requests(&uk_seen);
+        assert!(uk.contains(&"POST /1.0/content/UKBOOK/licenserequest".to_string()), "{uk:?}");
+        assert!(
+            uk.contains(&"DELETE /1.0/library/item/UKBOOK/default_iphone_loan_id".to_string()),
+            "{uk:?}"
+        );
+        assert!(uk.iter().any(|r| r.starts_with("GET /1.0/catalog/products/UKPOD")), "{uk:?}");
+        assert!(requests(&home_seen).is_empty(), "nothing about a UK book went home");
+
+        for asin in ["HOMEBOOK", "ODD"] {
+            let client = AudibleClient::for_book(db.pool(), account.clone(), asin).await.unwrap();
+            assert!(client.is_home_store(), "{asin}");
+            let _ = client.build_download_license(asin, crate::api::content::DownloadQuality::High, false).await;
+            let home = requests(&home_seen);
+            assert!(
+                home.contains(&format!("POST /1.0/content/{asin}/licenserequest")),
+                "{asin}: {home:?}"
+            );
+        }
+        assert_eq!(uk_seen.lock().unwrap().len(), uk.len(), "no home book reached the UK");
     }
 }

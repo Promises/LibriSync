@@ -690,6 +690,7 @@ impl Provider for LibrivoxProvider {
             notes: Vec::new(),
             items_failed: 0,
             has_more: false,
+            marketplace: None,
         })
     }
 

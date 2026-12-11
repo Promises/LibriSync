@@ -94,4 +94,4 @@ pub mod persistent_manager;
 
 // Re-export commonly used types
 pub use progress::DownloadProgress;
-pub use persistent_manager::{PersistentDownloadManager, DownloadTask, TaskStatus};
+pub use persistent_manager::{PersistentDownloadManager, DownloadTask, SourceUpdate, TaskStatus};

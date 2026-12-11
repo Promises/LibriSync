@@ -185,6 +185,18 @@ pub struct Account {
     /// Maps to C# Account.IdentityTokens (type: Identity)
     /// None if account hasn't been authenticated yet
     pub identity: Option<Identity>,
+
+    /// Further marketplaces (country codes) this same login holds a library in, beyond
+    /// the registered one. Maps to C# `Account.AdditionalLocaleNames` (Libation 14.0.0).
+    ///
+    /// A title bought while an Amazon address was briefly set to another country stays
+    /// in that country's library, and only a scan of that marketplace sees it. One
+    /// device registration is honoured by every marketplace, so these are read with the
+    /// very tokens the home marketplace issued; no credentials live here. Omitted from
+    /// the JSON when empty, so an account with one marketplace serialises exactly as
+    /// before. Read it through [`Account::scan_marketplaces`], which canonicalises.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_marketplaces: Vec<String>,
 }
 
 // ============================================================================
@@ -453,6 +465,7 @@ impl Account {
             library_scan: true,
             decrypt_key: String::new(),
             identity: None,
+            additional_marketplaces: Vec::new(),
         })
     }
 
@@ -523,6 +536,43 @@ impl Account {
     /// ```
     pub fn locale(&self) -> Option<&Locale> {
         self.identity.as_ref().map(|i| &i.locale)
+    }
+
+    /// Every marketplace a scan of this account reads: its own first, then each extra.
+    /// Extras are canonicalised; unknown codes, duplicates and the home marketplace are
+    /// dropped (a stored list naming the home store must not scan it twice). An account
+    /// is scanned as a unit across these, so a title found in one marketplace is never
+    /// counted absent because another was scanned.
+    ///
+    /// Port of `Account.ScanLocales` / `AdditionalLocales` (Libation 14.0.0 #1983).
+    pub fn scan_marketplaces(&self) -> Vec<Locale> {
+        let home = self.locale();
+        let home_code = home.and_then(|l| Locale::canonical_code(&l.country_code));
+        let mut codes: Vec<&'static str> = Vec::new();
+        for code in self
+            .additional_marketplaces
+            .iter()
+            .filter_map(|name| Locale::canonical_code(name))
+        {
+            if Some(code) != home_code && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        home.cloned()
+            .into_iter()
+            .chain(codes.into_iter().filter_map(Locale::from_country_code))
+            .collect()
+    }
+
+    /// Whether `name` is this account's own marketplace or one of its extras
+    /// (`Account.HasMarketplace`).
+    pub fn has_marketplace(&self, name: &str) -> bool {
+        let Some(code) = Locale::canonical_code(name) else {
+            return false;
+        };
+        self.scan_marketplaces()
+            .iter()
+            .any(|l| Locale::canonical_code(&l.country_code) == Some(code))
     }
 
     /// Check if access token needs refresh
@@ -835,6 +885,37 @@ impl Locale {
             Self::jp(),
             Self::br(),
         ]
+    }
+
+    /// The canonical country code for a marketplace name, so that a country code
+    /// (`"de"`), upstream's internal name (`"germany"`) and the display name
+    /// (`"Germany"`) can never be stored as three marketplaces. Case and surrounding
+    /// space are ignored; `"gb"` is taken as `"uk"`. `None` for anything unknown.
+    ///
+    /// Counterpart of `Account.canonicalize` (Libation), which stores the locale's
+    /// canonical name; LibriSync stores country codes.
+    pub fn canonical_code(name: &str) -> Option<&'static str> {
+        const CODES: [(&str, &str, &str); 11] = [
+            ("us", "us", "united states"),
+            ("uk", "uk", "united kingdom"),
+            ("de", "germany", "germany"),
+            ("fr", "france", "france"),
+            ("ca", "canada", "canada"),
+            ("au", "australia", "australia"),
+            ("it", "italy", "italy"),
+            ("es", "spain", "spain"),
+            ("in", "india", "india"),
+            ("jp", "japan", "japan"),
+            ("br", "brazil", "brazil"),
+        ];
+        let key = name.trim().to_ascii_lowercase();
+        if key == "gb" {
+            return Some("uk");
+        }
+        CODES
+            .iter()
+            .find(|(code, internal, display)| key == *code || key == *internal || key == *display)
+            .map(|(code, _, _)| *code)
     }
 
     /// Find a locale by country code
@@ -2148,7 +2229,16 @@ pub(crate) async fn persist_refreshed_tokens(
         }
         None => (account_id.to_string(), fallback_json.to_string()),
     };
-    save_account(pool, &row_id, &json).await
+    match save_account(pool, &row_id, &json).await {
+        // No row to write the tokens to, and adding one would scan a store another
+        // account of this login already scans. The refresh itself succeeded; the tokens
+        // live on in the caller's account.
+        Err(e @ LibationError::MarketplaceClaimed { .. }) => {
+            log::warn!("Refreshed tokens for '{account_id}' not saved: {e}");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Set `identity.access_token` and `identity.refresh_token` inside an account JSON value,
@@ -2653,6 +2743,60 @@ mod tests {
         let locale = Locale::from_country_code("uk").unwrap();
         assert_eq!(locale.country_code, "uk");
         assert_eq!(locale.domain, "audible.co.uk");
+    }
+
+    #[test]
+    fn a_marketplace_has_one_canonical_code_whatever_it_is_called() {
+        for name in ["de", " DE ", "germany", "Germany"] {
+            assert_eq!(Locale::canonical_code(name), Some("de"), "{name:?}");
+        }
+        assert_eq!(Locale::canonical_code("United Kingdom"), Some("uk"));
+        assert_eq!(Locale::canonical_code("gb"), Some("uk"));
+        assert_eq!(Locale::canonical_code("australia"), Some("au"));
+        for unknown in ["", "xx", "narnia", "audible.de"] {
+            assert_eq!(Locale::canonical_code(unknown), None, "{unknown:?}");
+        }
+        for locale in Locale::all() {
+            assert_eq!(Locale::canonical_code(&locale.country_code), Some(locale.country_code.as_str()));
+            assert_eq!(Locale::canonical_code(&locale.name), Some(locale.country_code.as_str()));
+        }
+    }
+
+    #[test]
+    fn scan_marketplaces_lead_with_home_and_drop_repeats_unknowns_and_home() {
+        let mut account = Account::new("amzn1.account.X:us".into()).unwrap();
+        account.identity = Some(Identity::new(
+            AccessToken { token: "Atna|x".into(), expires_at: Utc::now() },
+            String::new(),
+            String::new(),
+            String::new(),
+            Locale::us(),
+        ));
+        account.additional_marketplaces =
+            ["UK", "united kingdom", "us", "narnia", "germany"].map(String::from).to_vec();
+        let codes: Vec<String> =
+            account.scan_marketplaces().into_iter().map(|l| l.country_code).collect();
+        assert_eq!(codes, ["us", "uk", "de"]);
+        assert!(account.has_marketplace("US"));
+        assert!(account.has_marketplace("Germany"));
+        assert!(!account.has_marketplace("fr"));
+        assert!(!account.has_marketplace("narnia"));
+    }
+
+    #[test]
+    fn extra_marketplaces_are_left_out_of_the_json_when_there_are_none() {
+        let account = Account::new("someone".into()).unwrap();
+        let json = serde_json::to_value(&account).unwrap();
+        assert!(json.get("additional_marketplaces").is_none(), "{json}");
+
+        // Older stored accounts lack the key.
+        let back: Account = serde_json::from_value(json).unwrap();
+        assert!(back.additional_marketplaces.is_empty());
+
+        let mut extra = account.clone();
+        extra.additional_marketplaces = vec!["uk".into()];
+        let json = serde_json::to_value(&extra).unwrap();
+        assert_eq!(json["additional_marketplaces"], serde_json::json!(["uk"]));
     }
 
     #[test]
@@ -3297,6 +3441,7 @@ mod tests {
                     given_name: "Test".to_string(),
                 },
             }),
+            additional_marketplaces: Vec::new(),
         };
 
         let mut account_json_value: serde_json::Value = serde_json::to_value(&account).unwrap();
@@ -3363,6 +3508,7 @@ mod tests {
                     given_name: "Test".to_string(),
                 },
             }),
+            additional_marketplaces: Vec::new(),
         };
 
         let mut account_json_value: serde_json::Value = serde_json::to_value(&account).unwrap();

@@ -273,12 +273,48 @@ impl Provider for AudibleProvider {
         creds: &CredentialBlob,
         page: i32,
     ) -> Result<SyncStats> {
+        self.sync_library_page_in(db, creds, None, page).await
+    }
+
+    /// The home marketplace, then each extra the account was given
+    /// (`Account.ScanLocales`).
+    fn scan_stores(&self, creds: &CredentialBlob) -> Vec<Option<String>> {
+        let account = match serde_json::from_value::<Account>(creds.clone()) {
+            Ok(account) => account,
+            Err(e) => {
+                // The sync itself will fail on the same credentials and say why; here
+                // the extras would otherwise vanish from the scan without a word.
+                log::warn!("Audible credentials don't parse ({e}); scanning the home store only");
+                return vec![None];
+            }
+        };
+        let home = account.locale().map(|locale| locale.country_code.to_ascii_lowercase());
+        std::iter::once(None)
+            .chain(
+                account
+                    .scan_marketplaces()
+                    .into_iter()
+                    .map(|locale| locale.country_code)
+                    .filter(|code| Some(code.to_ascii_lowercase()) != home)
+                    .map(Some),
+            )
+            .collect()
+    }
+
+    async fn sync_library_page_in(
+        &self,
+        db: &Database,
+        creds: &CredentialBlob,
+        store: Option<&str>,
+        page: i32,
+    ) -> Result<SyncStats> {
         // Just-in-time token refresh before the API call (matches the behaviour
         // the JNI sync path had inline).
         let account = Self::valid_account(db, creds).await?;
         // The token store persists a token refreshed after a 401, so it survives
         // the process instead of being refreshed again next time.
-        let mut client = AudibleClient::new(account.clone())?.with_token_store(db.pool().clone());
+        let mut client =
+            AudibleClient::for_store(account.clone(), store)?.with_token_store(db.pool().clone());
         // Default options, so `import_plus_titles` is always on here: the generic provider
         // path (the LibriSync Server's sync) imports Plus titles unconditionally. Only the
         // app's JNI sync honours the setting (`sync_library_page_with`).
@@ -293,7 +329,10 @@ impl Provider for AudibleProvider {
         _options: &PlanOptions,
     ) -> Result<DownloadPlan> {
         let account = Self::valid_account(db, creds).await?;
-        let client = AudibleClient::new(account)?.with_token_store(db.pool().clone());
+        // The licence comes from the store the book was scanned in: a title bought in
+        // another marketplace is unknown to the home store's licence endpoint. No store
+        // on the link means the identity's home.
+        let client = AudibleClient::for_book(db.pool(), account, item_ref).await?;
         let license = client
             .build_download_license(item_ref, DownloadQuality::High, false)
             .await?;
@@ -312,6 +351,22 @@ impl Provider for AudibleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_scans_its_home_store_then_its_extras() {
+        let mut account =
+            crate::api::client::test_support::account("amzn1.account.S:us", "Atna|x", 3600);
+        let creds = serde_json::to_value(&account).unwrap();
+        assert_eq!(AudibleProvider.scan_stores(&creds), vec![None]);
+
+        account.additional_marketplaces = vec!["United Kingdom".into(), "US".into(), "xx".into()];
+        let creds = serde_json::to_value(&account).unwrap();
+        assert_eq!(AudibleProvider.scan_stores(&creds), vec![None, Some("uk".to_string())]);
+
+        // Other providers keep the default: one store.
+        let librofm = super::super::AnyProvider::get(ProviderId::Librofm).unwrap();
+        assert_eq!(librofm.as_provider().scan_stores(&creds), vec![None]);
+    }
 
     #[test]
     fn download_parts_carry_the_audible_download_user_agent() {

@@ -66,7 +66,7 @@ pub mod models;
 pub mod queries;
 
 // Re-export commonly used types
-pub use database::{Database, DatabaseStats};
+pub use database::{Database, DatabaseStats, WriteTransaction};
 pub use models::{
     AudioFormat, Book, BookCategory, BookContributor, Category, CategoryLadder, Codec,
     ContentType, Contributor, LiberatedStatus, LibraryBook, NewBook, NewCategory,

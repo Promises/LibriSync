@@ -370,8 +370,10 @@ pub extern "C" fn rust_refresh_access_token(
         let locale = crate::api::auth::Locale::from_country_code(&locale_code)
             .ok_or_else(|| crate::LibationError::InvalidInput(format!("Invalid locale: {}", locale_code)))?;
 
+        // Single-flight with every other refresh of this device: a token another caller
+        // just minted is returned instead of asking Amazon again.
         let result = RUNTIME.block_on(async {
-            crate::api::auth::refresh_access_token(
+            crate::api::auth::refresh_access_token_shared(
                 &locale,
                 &refresh_token,
                 &device_serial,
@@ -598,7 +600,8 @@ pub extern "C" fn rust_sync_library(
                     account_id: Some(account.account_id.clone()),
                 })?;
 
-            let mut client = crate::api::client::AudibleClient::new(account.clone())?;
+            let mut client = crate::api::client::AudibleClient::new(account.clone())?
+                .with_token_store(db.pool().clone());
 
             client.sync_library(&db, &account).await
         })?;
@@ -660,7 +663,8 @@ pub extern "C" fn rust_sync_library_page(
                     account_id: Some(account.account_id.clone()),
                 })?;
 
-            let mut client = crate::api::client::AudibleClient::new(account.clone())?;
+            let mut client = crate::api::client::AudibleClient::new(account.clone())?
+                .with_token_store(db.pool().clone());
 
             client.sync_library_page(&db, &account, page).await
         })?;

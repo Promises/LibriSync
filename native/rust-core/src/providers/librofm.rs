@@ -18,7 +18,7 @@ use crate::client_profiles;
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
+    ChaptersFrom, CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
     ProviderId,
 };
 
@@ -303,6 +303,7 @@ impl Provider for LibrofmProvider {
             books_updated: updated,
             books_absent: 0,
             errors: Vec::new(),
+            notes: Vec::new(),
             items_failed: 0,
             has_more: page < lib.total_pages,
         })
@@ -353,6 +354,7 @@ impl Provider for LibrofmProvider {
                 chapters: Self::chapters_from(&manifest.tracks),
                 join_parts: false,
                 licence_throttled: false,
+                chapters_from: ChaptersFrom::Unspecified,
             });
         }
 
@@ -380,6 +382,7 @@ impl Provider for LibrofmProvider {
             chapters: Vec::new(),
             join_parts: false,
             licence_throttled: false,
+            chapters_from: ChaptersFrom::Unspecified,
         })
     }
 }

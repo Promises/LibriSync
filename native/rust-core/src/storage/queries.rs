@@ -181,13 +181,20 @@ pub struct BookWithRelations {
     /// The store's real ISBN-13, when known (`Books.isbn`).
     #[sqlx(default)]
     pub isbn: Option<String>,
+    /// The publisher's copyright line, when the store gives one (`Books.copyright`).
+    #[sqlx(default)]
+    pub copyright: Option<String>,
+    /// When this title leaves the library (Audible Plus / free titles), across every
+    /// owning account: NULL as soon as one account holds it without an end date.
+    #[sqlx(default)]
+    pub included_until: Option<String>,
 
     // Related data (comma-separated strings)
     pub authors_str: Option<String>,
     pub narrators_str: Option<String>,
     pub publisher: Option<String>,
     pub series_name: Option<String>,
-    pub series_sequence: Option<f32>,
+    pub series_sequence: Option<f64>,
     pub purchase_date: Option<String>,
     #[sqlx(default)]
     pub account: Option<String>,
@@ -281,7 +288,7 @@ pub async fn list_books_with_relations(
             SELECT
                 sb.book_id,
                 s.name as series_name,
-                sb."index" as series_sequence,
+                ROUND(sb."index", 6) as series_sequence,
                 ROW_NUMBER() OVER (PARTITION BY sb.book_id ORDER BY sb."index") as rn
             FROM SeriesBooks sb
             JOIN Series s ON sb.series_id = s.series_id
@@ -315,6 +322,9 @@ pub async fn list_books_with_relations(
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
             b.isbn as isbn,
+            b.copyright as copyright,
+            (SELECT CASE WHEN COUNT(*) = COUNT(ba_iu.included_until) THEN MAX(ba_iu.included_until) END
+             FROM BookAccounts ba_iu WHERE ba_iu.book_id = b.book_id AND ba_iu.is_deleted = 0) as included_until,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -376,7 +386,7 @@ pub async fn find_book_with_relations_by_asin(
             SELECT
                 sb.book_id,
                 s.name as series_name,
-                sb."index" as series_sequence,
+                ROUND(sb."index", 6) as series_sequence,
                 ROW_NUMBER() OVER (PARTITION BY sb.book_id ORDER BY sb."index") as rn
             FROM SeriesBooks sb
             JOIN Series s ON sb.series_id = s.series_id
@@ -410,6 +420,9 @@ pub async fn find_book_with_relations_by_asin(
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
             b.isbn as isbn,
+            b.copyright as copyright,
+            (SELECT CASE WHEN COUNT(*) = COUNT(ba_iu.included_until) THEN MAX(ba_iu.included_until) END
+             FROM BookAccounts ba_iu WHERE ba_iu.book_id = b.book_id AND ba_iu.is_deleted = 0) as included_until,
             ba.authors as authors_str,
             bn.narrators as narrators_str,
             bp.publisher,
@@ -592,8 +605,8 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
              AND ba_filter.is_deleted = 0)",
             placeholders
         ));
-        for a in accounts {
-            bind_values.push(a.clone());
+        for a in &accounts {
+            bind_values.push((*a).clone());
         }
     }
 
@@ -609,7 +622,29 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
     }
 
     if !has_origin_filter {
-        where_clauses.push("b.content_type != 2".to_string());
+        // Episodes are listed under their parent. One whose parent isn't in the library
+        // (Audible omitted it, or it was never imported) has no parent row to open, so
+        // it is listed on its own rather than vanishing. Reference: Libation 4e6bba54.
+        // With an account filter, a parent that none of the selected accounts holds is
+        // filtered out of the list too, so it counts as missing.
+        let parent_visible = if accounts.is_empty() {
+            String::new()
+        } else {
+            for a in &accounts {
+                bind_values.push((*a).clone());
+            }
+            format!(
+                " AND EXISTS (SELECT 1 FROM BookAccounts parent_link \
+                   WHERE parent_link.book_id = parent.book_id AND parent_link.is_deleted = 0 \
+                   AND parent_link.account IN ({}))",
+                vec!["?"; accounts.len()].join(", ")
+            )
+        };
+        where_clauses.push(format!(
+            "(b.content_type != 2 OR b.origin_asin IS NULL OR b.origin_asin = b.audible_product_id \
+             OR NOT EXISTS (SELECT 1 FROM Books parent \
+                            WHERE parent.audible_product_id = b.origin_asin{parent_visible}))"
+        ));
     }
 
     if params.podcasts_only {
@@ -697,17 +732,17 @@ pub async fn list_books_with_filters(
         book_publishers AS (
             SELECT
                 bc.book_id,
-                c.name as publisher
+                MIN(c.name) as publisher
             FROM BookContributors bc
             JOIN Contributors c ON bc.contributor_id = c.contributor_id
             WHERE bc.role = 3
-            LIMIT 1
+            GROUP BY bc.book_id
         ),
         book_series AS (
             SELECT
                 sb.book_id,
                 s.name as series_name,
-                sb."index" as series_sequence,
+                ROUND(sb."index", 6) as series_sequence,
                 ROW_NUMBER() OVER (PARTITION BY sb.book_id ORDER BY sb."index", s.name) as rn
             FROM SeriesBooks sb
             JOIN Series s ON sb.series_id = s.series_id
@@ -727,7 +762,9 @@ pub async fn list_books_with_filters(
             SELECT
                 book_id,
                 GROUP_CONCAT(account, ',') as accounts,
-                MIN(date_added) as date_added
+                MIN(date_added) as date_added,
+                CASE WHEN COUNT(*) = COUNT(included_until) THEN MAX(included_until) END
+                    as included_until
             FROM BookAccounts
             WHERE is_deleted = 0
             GROUP BY book_id
@@ -761,6 +798,8 @@ pub async fn list_books_with_filters(
             b.updated_at,
             COALESCE(b.source, 'audible') as source,
             b.isbn as isbn,
+            b.copyright as copyright,
+            book_accounts.included_until as included_until,
             book_authors.authors as authors_str,
             book_narrators.narrators as narrators_str,
             book_publishers.publisher,
@@ -934,21 +973,7 @@ pub async fn insert_library_book(pool: &SqlitePool, library_book: &NewLibraryBoo
     .execute(pool)
     .await?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO BookAccounts (book_id, account)
-        VALUES (?, ?)
-        ON CONFLICT(book_id, account) DO UPDATE SET
-            is_deleted = 0,
-            absent_from_last_scan = 0
-        "#,
-    )
-    .bind(library_book.book_id)
-    .bind(&library_book.account)
-    .execute(pool)
-    .await?;
-
-    Ok(())
+    link_book_account(pool, library_book.book_id, &library_book.account).await
 }
 
 /// Find library book by book_id
@@ -1175,7 +1200,7 @@ pub async fn add_book_to_series(
     series_id: i64,
     book_id: i64,
     order: Option<String>,
-    index: f32,
+    index: f64,
 ) -> Result<()> {
     sqlx::query(
         r#"
@@ -1199,7 +1224,7 @@ pub async fn find_series_by_book(
     book_id: i64,
 ) -> Result<Vec<(Series, SeriesBook)>> {
     let results =
-        sqlx::query_as::<_, (i64, String, Option<String>, i64, i64, Option<String>, f32)>(
+        sqlx::query_as::<_, (i64, String, Option<String>, i64, i64, Option<String>, f64)>(
             r#"
         SELECT s.series_id, s.audible_series_id, s.name,
                sb.series_id, sb.book_id, sb."order", sb."index"
@@ -1266,16 +1291,35 @@ pub async fn upsert_category(pool: &SqlitePool, category: &NewCategory) -> Resul
 }
 
 /// Upsert category ladder
-pub async fn upsert_category_ladder(pool: &SqlitePool, ladder: &NewCategoryLadder) -> Result<i64> {
+///
+/// An existing ladder (same category ids) takes the names it is given: Audible renames
+/// categories, and the names are what the genre filter shows and matches on.
+/// Reference: Libation b8616a6d (`CategoryImporter`: `category.Name = name`).
+///
+/// Takes a connection so a sync can run it inside its page transaction (pass
+/// `&mut *pool.acquire().await?` otherwise). Deliberately not generic over
+/// `sqlx::Acquire`: that made the sync's future fail rustc's "`Send` is not general
+/// enough" check inside the `async_trait` Provider.
+pub async fn upsert_category_ladder(
+    conn: &mut sqlx::SqliteConnection,
+    ladder: &NewCategoryLadder,
+) -> Result<i64> {
     // Try to find existing ladder
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT category_ladder_id FROM CategoryLadders WHERE audible_ladder_id = ?",
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT category_ladder_id, ladder FROM CategoryLadders WHERE audible_ladder_id = ?",
     )
     .bind(&ladder.audible_ladder_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
-    if let Some(id) = existing {
+    if let Some((id, names)) = existing {
+        if names != ladder.ladder {
+            sqlx::query("UPDATE CategoryLadders SET ladder = ? WHERE category_ladder_id = ?")
+                .bind(&ladder.ladder)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
         return Ok(id);
     }
 
@@ -1284,7 +1328,7 @@ pub async fn upsert_category_ladder(pool: &SqlitePool, ladder: &NewCategoryLadde
         sqlx::query("INSERT INTO CategoryLadders (audible_ladder_id, ladder) VALUES (?, ?)")
             .bind(&ladder.audible_ladder_id)
             .bind(&ladder.ladder)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
     Ok(result.last_insert_rowid())
@@ -1292,14 +1336,14 @@ pub async fn upsert_category_ladder(pool: &SqlitePool, ladder: &NewCategoryLadde
 
 /// Link book to category ladder
 pub async fn add_book_category(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     book_id: i64,
     category_ladder_id: i64,
 ) -> Result<()> {
     sqlx::query("INSERT OR IGNORE INTO BookCategories (book_id, category_ladder_id) VALUES (?, ?)")
         .bind(book_id)
         .bind(category_ladder_id)
-        .execute(pool)
+        .execute(conn)
         .await?;
 
     Ok(())
@@ -1714,7 +1758,22 @@ pub struct StoreSeries<'a> {
 /// metadata (matching the Libro.fm behaviour this replaced), but is linked to the
 /// account through `BookAccounts`: a second account owning the same title must not be
 /// dropped just because the first one synced it already.
+///
+/// The description is flattened from the store's HTML to plain text (Libro.fm, Chirp and
+/// Audiobooks.com hand out markup), and a description an older import stored as markup
+/// is replaced. LibriVox flattens its own (keeping blank lines between paragraphs), and a
+/// LibriSync server sends text it already flattened, so those are stored as given.
 pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Result<(i64, bool)> {
+    use crate::providers::ProviderId;
+    let already_plain = [ProviderId::Librivox, ProviderId::Librisync]
+        .iter()
+        .any(|id| id.as_str() == book.source);
+    let description = if already_plain {
+        book.description.to_string()
+    } else {
+        crate::text::html_to_plain_text(book.description)
+    };
+
     if let Some(existing) = find_book_by_asin(pool, book.product_id).await? {
         link_book_account(pool, existing.book_id, book.account).await?;
         // Books synced before the column existed get their ISBN on the next sync.
@@ -1724,6 +1783,15 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
                 .bind(existing.book_id)
                 .execute(pool)
                 .await?;
+        }
+        if !description.is_empty() && description != book.description {
+            sqlx::query(
+                "UPDATE Books SET description = ? WHERE book_id = ? AND description LIKE '%<%>%'",
+            )
+            .bind(&description)
+            .bind(existing.book_id)
+            .execute(pool)
+            .await?;
         }
         return Ok((existing.book_id, false));
     }
@@ -1742,7 +1810,7 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
     .bind(book.product_id)
     .bind(book.title)
     .bind(book.subtitle)
-    .bind(book.description)
+    .bind(&description)
     .bind(book.length_in_minutes)
     .bind("us")
     .bind(book.cover_url)
@@ -1791,7 +1859,7 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
             },
         )
         .await?;
-        let index = series.order.and_then(|o| o.parse::<f32>().ok()).unwrap_or(0.0);
+        let index = series.order.and_then(|o| o.trim().parse::<f64>().ok()).unwrap_or(0.0);
         add_book_to_series(pool, series_id, book_id, series.order.map(String::from), index)
             .await?;
     }
@@ -1799,23 +1867,168 @@ pub async fn insert_store_book(pool: &SqlitePool, book: &StoreBook<'_>) -> Resul
     Ok((book_id, true))
 }
 
-/// Record that `account` owns `book_id` (idempotent). Revives a link a previous scan
-/// marked deleted or absent.
+/// Record that `account` owns `book_id` (idempotent), stamped as seen by the account's
+/// current sync. Revives a link a previous scan marked deleted or absent.
 pub async fn link_book_account(pool: &SqlitePool, book_id: i64, account: &str) -> Result<()> {
-    sqlx::query(
+    sqlx::query(&format!(
         r#"
-        INSERT INTO BookAccounts (book_id, account)
-        VALUES (?, ?)
+        INSERT INTO BookAccounts (book_id, account, last_seen_at, last_seen_sync)
+        VALUES (?1, ?2, strftime('%Y-%m-%d %H:%M:%f', 'now'), {CURRENT_SYNC_OF_ACCOUNT_2})
         ON CONFLICT(book_id, account) DO UPDATE SET
             is_deleted = 0,
-            absent_from_last_scan = 0
-        "#,
-    )
+            absent_from_last_scan = 0,
+            last_seen_at = excluded.last_seen_at,
+            last_seen_sync = excluded.last_seen_sync
+        "#
+    ))
     .bind(book_id)
     .bind(account)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// SQL for the current paged-sync generation of the account bound as `?2` (NULL before
+/// its first [`begin_paged_sync`]). Every place that records a book as seen stores it in
+/// `BookAccounts.last_seen_sync`.
+pub const CURRENT_SYNC_OF_ACCOUNT_2: &str =
+    "(SELECT generation FROM SyncGenerations WHERE account = ?2)";
+
+/// Start a paged library sync for `account`: bumps and returns the account's sync
+/// generation. Books the sync sees from now on are stamped with it (or a later one), so
+/// [`mark_absent_after_paged_sync`] can tell what this sync did not see without
+/// comparing clock times.
+pub async fn begin_paged_sync(pool: &SqlitePool, account: &str) -> Result<i64> {
+    let generation: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO SyncGenerations (account, generation, started_at)
+        VALUES (?, 1, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+        ON CONFLICT(account) DO UPDATE SET
+            generation = generation + 1,
+            started_at = excluded.started_at
+        RETURNING generation
+        "#,
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    Ok(generation)
+}
+
+/// What a finished paged library sync saw, as its caller counted it. Only a sync that
+/// reached the end of the library with nothing skipped or lost may mark books absent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PagedSyncReport {
+    /// What [`begin_paged_sync`] returned when the sync started, before page 1 was
+    /// requested.
+    pub generation: i64,
+    /// The sync ended on a page with `has_more == false`, not at a page limit, a fatal
+    /// error or a run of failed pages.
+    pub reached_end: bool,
+    /// Pages given up on after retries.
+    pub pages_skipped: u32,
+    /// Sum of `SyncStats::items_failed` over every page.
+    pub items_failed: u32,
+    /// Sum of `SyncStats::total_items` over every page.
+    pub items_seen: u32,
+}
+
+/// The result of [`mark_absent_after_paged_sync`]: how many books were flagged, or why
+/// nothing was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsentMarking {
+    pub marked: i64,
+    /// Set when the guard refused to mark anything.
+    pub skipped: Option<String>,
+}
+
+/// After a paged sync, flag the account's books that the sync did not see
+/// (`BookAccounts.absent_from_last_scan = 1`).
+///
+/// Call sequence, per account:
+/// 1. `generation = begin_paged_sync(account)`, before requesting page 1;
+/// 2. sync every page (`sync_library_page` / a provider's `sync_library_page`), summing
+///    `total_items` and `items_failed` and counting pages given up on;
+/// 3. `mark_absent_after_paged_sync(account, report)` with that generation.
+///
+/// Every sync path stamps the account's current generation into
+/// `BookAccounts.last_seen_sync` on the books it sees, so "not seen" is "stamped with an
+/// older generation, or never". A generation is a counter, not a time: a clock that steps
+/// back during the sync can't make every book look unseen. A sync begun later for the same
+/// account only stamps newer generations, which still count as seen. Episodes count as
+/// seen when their parent was (their episode list is synced separately). Nothing is
+/// deleted, and the next sync that sees a book clears the flag again.
+///
+/// Guarded, because a partial sync must never mark anything: the sync has to have reached
+/// the end of the library, skipped no page, lost no item, seen at least one item, and
+/// actually stamped this account with its generation. Reference: Libation 94cf665b,
+/// 240454ef ("don't offer to remove books based on a scan that failed").
+pub async fn mark_absent_after_paged_sync(
+    pool: &SqlitePool,
+    account: &str,
+    report: &PagedSyncReport,
+) -> Result<AbsentMarking> {
+    let skip = |reason: String| Ok(AbsentMarking { marked: 0, skipped: Some(reason) });
+
+    if !report.reached_end {
+        return skip("the sync did not reach the end of the library".into());
+    }
+    if report.pages_skipped > 0 {
+        return skip(format!("{} page(s) were skipped", report.pages_skipped));
+    }
+    if report.items_failed > 0 {
+        return skip(format!("{} item(s) could not be read or imported", report.items_failed));
+    }
+    if report.items_seen == 0 {
+        return skip("the sync saw no items".into());
+    }
+
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT generation FROM SyncGenerations WHERE account = ?")
+            .bind(account)
+            .fetch_optional(pool)
+            .await?;
+    if report.generation <= 0 || current.map_or(true, |current| report.generation > current) {
+        return skip(format!(
+            "sync generation {} was not started for this account",
+            report.generation
+        ));
+    }
+
+    let stamped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM BookAccounts WHERE account = ? AND last_seen_sync >= ?",
+    )
+    .bind(account)
+    .bind(report.generation)
+    .fetch_one(pool)
+    .await?;
+    if stamped == 0 {
+        return skip("no book was recorded as seen by this sync".into());
+    }
+
+    let result = sqlx::query(
+        r#"
+        UPDATE BookAccounts SET absent_from_last_scan = 1
+        WHERE account = ?1 AND is_deleted = 0
+          AND (last_seen_sync IS NULL OR last_seen_sync < ?2)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM Books episode
+              JOIN Books parent ON parent.audible_product_id = episode.origin_asin
+              JOIN BookAccounts parent_link
+                ON parent_link.book_id = parent.book_id AND parent_link.account = ?1
+              WHERE episode.book_id = BookAccounts.book_id
+                AND episode.content_type = 2
+                AND parent_link.last_seen_sync >= ?2
+          )
+        "#,
+    )
+    .bind(account)
+    .bind(report.generation)
+    .execute(pool)
+    .await?;
+
+    Ok(AbsentMarking { marked: result.rows_affected() as i64, skipped: None })
 }
 
 ///
@@ -2065,8 +2278,9 @@ mod tests {
             }
 
             if let Some(category_name) = category {
+                let mut conn = db.pool().acquire().await.expect("Failed to get a connection");
                 let ladder_id = upsert_category_ladder(
-                    db.pool(),
+                    &mut conn,
                     &NewCategoryLadder {
                         audible_ladder_id: format!("LAD-{}", category_name),
                         ladder: format!("[\"{}\"]", category_name),
@@ -2074,7 +2288,7 @@ mod tests {
                 )
                 .await
                 .expect("Failed to upsert ladder");
-                add_book_category(db.pool(), book_id, ladder_id)
+                add_book_category(&mut conn, book_id, ladder_id)
                     .await
                     .expect("Failed to link category");
             }
@@ -2302,5 +2516,64 @@ mod tests {
                 "Downloaded Long"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn store_descriptions_are_flattened_unless_already_plain() {
+        let db = Database::new_in_memory().await.unwrap();
+        let book = |source: &'static str, id: &'static str, description: &'static str| StoreBook {
+            source,
+            product_id: id,
+            isbn: None,
+            title: "Title",
+            subtitle: None,
+            authors: &[],
+            narrators: &[],
+            publisher: None,
+            description,
+            length_in_minutes: 60,
+            cover_url: None,
+            language: "english",
+            date_published: None,
+            is_abridged: false,
+            is_downloadable: true,
+            series: Some(StoreSeries { series_key: "chirp:s", name: "Saga", order: Some("2.5") }),
+            account: "acct",
+        };
+        let description = |id: &str| {
+            let pool = db.pool().clone();
+            let id = id.to_string();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT description FROM Books WHERE audible_product_id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        insert_store_book(db.pool(), &book("chirp", "chirp_1", "<p>Caf&eacute;</p><p>Two</p>"))
+            .await
+            .unwrap();
+        assert_eq!(description("chirp_1").await, "Caf\u{e9}\nTwo");
+        insert_store_book(db.pool(), &book("librivox", "librivox_1", "One\n\nTwo &amp; <3"))
+            .await
+            .unwrap();
+        assert_eq!(description("librivox_1").await, "One\n\nTwo &amp; <3", "stored as given");
+
+        // An existing book's description stored as markup by an older import is replaced.
+        sqlx::query("UPDATE Books SET description = '<p>Old</p>' WHERE audible_product_id = 'chirp_1'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        insert_store_book(db.pool(), &book("chirp", "chirp_1", "<p>New</p>"))
+            .await
+            .unwrap();
+        assert_eq!(description("chirp_1").await, "New");
+
+        let (_, series) = find_series_by_book(db.pool(), 1).await.unwrap().remove(0);
+        assert_eq!(series.index, 2.5);
     }
 }

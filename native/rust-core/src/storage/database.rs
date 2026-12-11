@@ -404,6 +404,84 @@ impl Database {
     }
 }
 
+/// A transaction that holds SQLite's write lock from its first statement
+/// (`BEGIN IMMEDIATE`).
+///
+/// sqlx 0.7's `begin()` issues a plain (deferred) `BEGIN`. In WAL mode a deferred
+/// transaction whose first statement is a read takes a read snapshot; if another
+/// connection (the download manager updating `DownloadTasks`, a background sync) commits
+/// before this one's first write, the upgrade to a writer fails with
+/// `SQLITE_BUSY_SNAPSHOT`. `busy_timeout` doesn't apply to that error, so every statement
+/// after it fails too. Starting as a writer waits for the lock under `busy_timeout`
+/// instead, and nothing can commit underneath it afterwards.
+///
+/// sqlx doesn't know about this transaction, so it must not be nested with
+/// `Connection::begin`; use [`WriteTransaction::savepoint`] instead. End it with
+/// [`commit`](Self::commit) or [`rollback`](Self::rollback). If it is dropped instead
+/// (cancelled future, panic), the connection is closed rather than returned to the pool,
+/// which makes SQLite roll the transaction back.
+pub struct WriteTransaction {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
+}
+
+impl WriteTransaction {
+    /// Acquire a connection from `pool` and start an immediate transaction on it.
+    pub async fn begin(pool: &SqlitePool) -> Result<Self> {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        Ok(Self { conn: Some(conn) })
+    }
+
+    /// The connection the transaction runs on.
+    pub fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        self.conn
+            .as_mut()
+            .expect("a WriteTransaction is only used before commit/rollback")
+    }
+
+    /// Start the (single, non-nested) savepoint `name`. End it with
+    /// [`release`](Self::release) or [`rollback_to`](Self::rollback_to).
+    pub async fn savepoint(&mut self, name: &str) -> Result<()> {
+        sqlx::query(&format!("SAVEPOINT {name}")).execute(self.conn()).await?;
+        Ok(())
+    }
+
+    /// Keep what was done since savepoint `name`.
+    pub async fn release(&mut self, name: &str) -> Result<()> {
+        sqlx::query(&format!("RELEASE {name}")).execute(self.conn()).await?;
+        Ok(())
+    }
+
+    /// Undo what was done since savepoint `name`, and end it.
+    pub async fn rollback_to(&mut self, name: &str) -> Result<()> {
+        sqlx::query(&format!("ROLLBACK TO {name}")).execute(self.conn()).await?;
+        self.release(name).await
+    }
+
+    pub async fn commit(mut self) -> Result<()> {
+        // On failure `self` still holds the connection, and dropping it rolls back.
+        sqlx::query("COMMIT").execute(self.conn()).await?;
+        self.conn = None;
+        Ok(())
+    }
+
+    pub async fn rollback(mut self) -> Result<()> {
+        sqlx::query("ROLLBACK").execute(self.conn()).await?;
+        self.conn = None;
+        Ok(())
+    }
+}
+
+impl Drop for WriteTransaction {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            // Still inside the transaction: never hand this connection back to the pool.
+            // Closing it rolls the transaction back.
+            drop(conn.detach());
+        }
+    }
+}
+
 /// Database statistics
 #[derive(Debug, Clone)]
 pub struct DatabaseStats {
@@ -467,5 +545,92 @@ mod tests {
         let is_ok = db.check_integrity().await.expect("Failed to check integrity");
 
         assert!(is_ok, "Database integrity check failed");
+    }
+
+    /// Two pools on one file, the second with a short busy timeout so a refused write
+    /// shows up quickly.
+    async fn two_pools(dir: &tempfile::TempDir) -> (Database, SqlitePool) {
+        let path = dir.path().join("tx.db");
+        let db = Database::new(&path).await.unwrap();
+        let other = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE Ticks (n INTEGER)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        (db, other)
+    }
+
+    #[tokio::test]
+    async fn a_deferred_transaction_loses_its_first_write_to_another_writer() {
+        // The failure WriteTransaction exists for, shown with sqlx's own begin().
+        let dir = tempfile::tempdir().unwrap();
+        let (db, other) = two_pools(&dir).await;
+
+        let mut tx = db.pool().begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM Ticks")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO Ticks VALUES (1)").execute(&other).await.unwrap();
+        let write = sqlx::query("INSERT INTO Ticks VALUES (2)").execute(&mut *tx).await;
+        assert!(write.is_err(), "read snapshot is stale: SQLITE_BUSY_SNAPSHOT");
+    }
+
+    #[tokio::test]
+    async fn a_write_transaction_holds_the_lock_from_its_first_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, other) = two_pools(&dir).await;
+
+        let mut tx = WriteTransaction::begin(db.pool()).await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM Ticks")
+            .fetch_one(tx.conn())
+            .await
+            .unwrap();
+        let blocked = sqlx::query("INSERT INTO Ticks VALUES (1)").execute(&other).await;
+        assert!(blocked.is_err(), "another writer waits, it can't commit underneath");
+
+        tx.savepoint("item").await.unwrap();
+        sqlx::query("INSERT INTO Ticks VALUES (2)").execute(tx.conn()).await.unwrap();
+        tx.rollback_to("item").await.unwrap();
+        tx.savepoint("item").await.unwrap();
+        sqlx::query("INSERT INTO Ticks VALUES (3)").execute(tx.conn()).await.unwrap();
+        tx.release("item").await.unwrap();
+        let before_commit: Vec<i64> = sqlx::query_scalar("SELECT n FROM Ticks ORDER BY n")
+            .fetch_all(tx.conn())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(before_commit, [3]);
+
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT n FROM Ticks ORDER BY n")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, [3]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_transaction_rolls_back_and_frees_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, other) = two_pools(&dir).await;
+
+        let mut tx = WriteTransaction::begin(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO Ticks VALUES (1)").execute(tx.conn()).await.unwrap();
+        drop(tx);
+
+        sqlx::query("INSERT INTO Ticks VALUES (2)").execute(&other).await.unwrap();
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT n FROM Ticks")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, [2]);
     }
 }

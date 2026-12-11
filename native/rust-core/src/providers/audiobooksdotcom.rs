@@ -34,7 +34,7 @@ use crate::{LibationError, Result};
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
+    ChaptersFrom, CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
     ProviderId,
 };
 
@@ -251,6 +251,7 @@ impl AudiobooksdotcomProvider {
             chapters,
             join_parts,
             licence_throttled: false,
+            chapters_from: ChaptersFrom::Unspecified,
         }
     }
 }
@@ -358,6 +359,7 @@ impl Provider for AudiobooksdotcomProvider {
             books_updated: 0,
             books_absent: 0,
             errors: Vec::new(),
+            notes: Vec::new(),
             items_failed: 0,
             // An empty page always ends it. The total ends it too, but only as a second
             // opinion: a library that grew mid-sync still gets its last page.

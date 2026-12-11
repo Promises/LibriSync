@@ -325,7 +325,7 @@ fn display_books(library: &LibraryResponse) {
         }
 
         // Purchase date
-        println!("   Purchased: {}", book.purchase_date.format("%Y-%m-%d"));
+        println!("   Purchased: {}", book.purchase_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "unknown".into()));
 
         // ASIN
         println!("   ASIN: {}", book.asin);

@@ -642,8 +642,10 @@ impl AudibleClient {
     ) -> Result<ContentLicense> {
         let endpoint = format!("/1.0/content/{}/licenserequest", asin);
 
-        // post_once, not post: a licence request must never be retried automatically.
-        // Audible counts every one of them, and retrying is how an account gets throttled.
+        // post_once, not post: a licence request Audible answered must never be retried
+        // automatically. Audible counts every one of them, and retrying is how an account
+        // gets throttled. post_once re-sends only when the request provably never left
+        // (DNS, connect or TLS failure); never after a timeout or any part of an answer.
         let response: serde_json::Value = self.post_once(&endpoint, request).await?;
 
         // The API may wrap in "content_license" or return directly

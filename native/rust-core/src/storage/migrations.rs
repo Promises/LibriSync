@@ -57,6 +57,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     run_migration(pool, 7, "add_provider_column", add_provider_column(pool)).await?;
     run_migration(pool, 8, "client_profiles", create_client_profiles_table(pool)).await?;
     run_migration(pool, 9, "add_isbn_column", add_isbn_column(pool)).await?;
+    run_migration(pool, 10, "add_copyright_column", add_copyright_column(pool)).await?;
+    run_migration(pool, 11, "book_accounts_scan_columns", add_book_accounts_scan_columns(pool))
+        .await?;
+    run_migration(pool, 12, "paged_sync_generations", add_paged_sync_generations(pool)).await?;
 
     Ok(())
 }
@@ -387,6 +391,7 @@ mod tests {
             "Series",
             "SeriesBooks",
             "Supplements",
+            "SyncGenerations",
             "UserDefinedItems",
         ];
 
@@ -644,6 +649,68 @@ async fn add_isbn_column(pool: &SqlitePool) -> Result<()> {
     }
     pool.execute("UPDATE Books SET isbn = audible_product_id WHERE source = 'librofm' AND isbn IS NULL")
         .await?;
+    Ok(())
+}
+
+/// The publisher's copyright line (`©2024 Author (P)2025 Publisher`) from the library's
+/// `product_details` response group. Filled in on each book's next sync.
+/// Reference: Libation 178b7ee1 (`Books.Copyright`).
+async fn add_copyright_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('Books')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.contains(&"copyright".to_string()) {
+        pool.execute("ALTER TABLE Books ADD COLUMN copyright TEXT").await?;
+    }
+    Ok(())
+}
+
+/// Per-account scan state on `BookAccounts`:
+/// - `included_until`: when an Audible Plus / free title leaves this account's library
+///   (`plans[].end_date`); NULL when it doesn't expire. Reference: Libation fa8f7617,
+///   ba988209, 07e51f21 (`LibraryBooks.IncludedUntil`).
+/// - `last_seen_at`: when a sync last saw the book for this account
+///   (`%Y-%m-%d %H:%M:%f`, UTC). Informational: absent marking goes by
+///   `last_seen_sync` (migration 12), which a clock step can't upset.
+async fn add_book_accounts_scan_columns(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"included_until".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN included_until TEXT").await?;
+    }
+    if !columns.contains(&"last_seen_at".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN last_seen_at TEXT").await?;
+    }
+    Ok(())
+}
+
+/// Which paged library sync last saw each book, per account, so the end of a sync can
+/// mark what it did not see as absent (`queries::mark_absent_after_paged_sync`).
+/// - `SyncGenerations`: one row per account, its current sync generation, bumped by
+///   `queries::begin_paged_sync`. A counter rather than a time, so a clock step during a
+///   sync can't make every book look unseen.
+/// - `BookAccounts.last_seen_sync`: the account's generation when a sync last saw the
+///   book; NULL when no paged sync has seen it.
+async fn add_paged_sync_generations(pool: &SqlitePool) -> Result<()> {
+    pool.execute(
+        r#"
+CREATE TABLE IF NOT EXISTS SyncGenerations (
+    account TEXT PRIMARY KEY NOT NULL,
+    generation INTEGER NOT NULL,
+    started_at TEXT
+);
+        "#,
+    )
+    .await?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"last_seen_sync".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN last_seen_sync INTEGER").await?;
+    }
     Ok(())
 }
 

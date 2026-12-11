@@ -41,7 +41,7 @@ use crate::{LibationError, Result};
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
+    ChaptersFrom, CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
     ProviderId,
 };
 
@@ -81,7 +81,7 @@ pub struct LibrivoxBook {
     pub authors: Vec<String>,
     /// Every reader of any section, in order of first appearance.
     pub readers: Vec<String>,
-    /// Plain text (LibriVox descriptions are HTML).
+    /// Plain text, paragraphs separated by a blank line (LibriVox descriptions are HTML).
     pub description: String,
     /// As LibriVox gives it ("English").
     pub language: String,
@@ -289,7 +289,11 @@ impl ApiBook {
             title,
             authors,
             readers,
-            description: strip_html(self.description.as_deref().unwrap_or_default()),
+            // A blank line between paragraphs, as LibriVox's own stripper always gave.
+            description: crate::text::html_to_plain_text_with(
+                self.description.as_deref().unwrap_or_default(),
+                "\n\n",
+            ),
             language: non_empty(self.language).unwrap_or_else(|| "English".into()),
             total_secs,
             cover_url,
@@ -308,92 +312,6 @@ impl ApiBook {
 pub fn parse_books(body: &str) -> Result<Vec<LibrivoxBook>> {
     let page: ApiPage = serde_json::from_str(body)?;
     Ok(page.books.into_iter().filter_map(ApiBook::into_book).collect())
-}
-
-/// Reduce LibriVox's HTML descriptions to plain text: `<br>`/`<p>` become line breaks,
-/// other tags go, common entities are decoded.
-pub fn strip_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let after = &rest[lt + 1..];
-        let looks_like_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        match after.find('>') {
-            Some(gt) if looks_like_tag => {
-                let name: String = after[..gt]
-                    .trim_start_matches('/')
-                    .chars()
-                    .take_while(char::is_ascii_alphanumeric)
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                if matches!(name.as_str(), "br" | "p" | "div" | "li") {
-                    out.push('\n');
-                }
-                rest = &after[gt + 1..];
-            }
-            _ => {
-                out.push('<');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-
-    let decoded = decode_entities(&out);
-    let mut text = String::new();
-    let mut blank = 0;
-    for line in decoded.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")) {
-        if line.is_empty() {
-            blank += 1;
-            if blank > 1 || text.is_empty() {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        text.push_str(&line);
-        text.push('\n');
-    }
-    text.trim_end().to_string()
-}
-
-fn decode_entities(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        let decoded = after.find(';').filter(|semi| *semi <= 8).and_then(|semi| {
-            let entity = &after[..semi];
-            let c = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
-                e if e.starts_with("#x") || e.starts_with("#X") => {
-                    u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
-                }
-                e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            c.map(|c| (c, semi))
-        });
-        match decoded {
-            Some((c, semi)) => {
-                out.push(c);
-                rest = &after[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 // ---------------------------------------------------------------- catalogue
@@ -728,7 +646,7 @@ pub fn plan_from_book(book: &LibrivoxBook) -> Result<DownloadPlan> {
         chapters.push(PlanChapter { title: section.title.clone(), start_ms: cursor, end_ms: end });
         cursor = end;
     }
-    Ok(DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false })
+    Ok(DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, chapters_from: ChaptersFrom::Unspecified })
 }
 
 fn audio_extension(url: &str) -> &'static str {
@@ -769,6 +687,7 @@ impl Provider for LibrivoxProvider {
             books_updated: 0,
             books_absent: 0,
             errors: Vec::new(),
+            notes: Vec::new(),
             items_failed: 0,
             has_more: false,
         })
@@ -906,15 +825,6 @@ mod tests {
         );
         assert_eq!(id_from_archive_metadata(&json!({ "result": { "title": "x" } })), None);
         assert!(same_page("https://librivox.org/x/", "http://www.librivox.org/x"));
-    }
-
-    #[test]
-    fn html_descriptions_become_plain_text() {
-        assert_eq!(
-            strip_html("Letters &amp; more.<br /><br />Read by <i>K</i> &#8212; ok"),
-            "Letters & more.\n\nRead by K \u{2014} ok"
-        );
-        assert_eq!(strip_html("3 < 4 &nope; end"), "3 < 4 &nope; end");
     }
 
     #[test]

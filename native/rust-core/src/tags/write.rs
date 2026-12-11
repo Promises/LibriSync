@@ -55,6 +55,33 @@ impl IdentityTags {
     }
 }
 
+/// The `mean` of iTunes freeform atoms, where the identity tags go.
+pub const ITUNES_MEAN: &str = "com.apple.iTunes";
+
+/// The `mean` of the freeform atoms the `tone` tagger writes and Audiobookshelf reads
+/// (`SUBTITLE`, `PUBLISHER`, `SERIES`, …), as Libation writes them.
+pub const PILABOR_MEAN: &str = "com.pilabor.tone";
+
+/// An `ilst` item to set besides the identity tags. Text values only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtraTag {
+    /// A freeform `----` atom: `mean` (the tagger's domain), `name`, value.
+    Freeform { mean: &'static str, name: &'static str, value: String },
+    /// A plain item atom holding text, e.g. `asin`.
+    Text { atom: [u8; 4], value: String },
+}
+
+/// Every item a retag sets: the identity tags (iTunes freeform), then `extra`.
+fn items(tags: &IdentityTags, extra: &[ExtraTag]) -> Vec<ExtraTag> {
+    let mut items: Vec<ExtraTag> = tags
+        .pairs()
+        .into_iter()
+        .map(|(name, value)| ExtraTag::Freeform { mean: ITUNES_MEAN, name, value })
+        .collect();
+    items.extend(extra.iter().cloned());
+    items
+}
+
 /// How [`write_m4b`] puts the new `moov` in place. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
@@ -106,7 +133,7 @@ pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement
     let moovs: Vec<&Box_> = layout.boxes.iter().filter(|b| &b.typ == b"moov").collect();
     let moov = *moovs.first().ok_or_else(|| unsupported("no moov box"))?;
     let old = read_moov(file, moov)?;
-    let new = retag_moov(&old, &tags.pairs(), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
+    let new = retag_moov(&old, &items(tags, &[]), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
 
     let is_last = layout.boxes.last().map(|b| b.offset) == Some(moov.offset);
     if placement == Placement::Compact && is_last && moovs.len() == 1 {
@@ -158,6 +185,12 @@ pub fn write_m4b_file(file: &mut File, tags: &IdentityTags, placement: Placement
 /// kept and nothing is left behind. The original is never modified; if it changes while
 /// the copy is made (a download replaced it), the copy is discarded.
 pub fn rewrite_m4b(path: &Path, tags: &IdentityTags, drop_grouping: bool) -> io::Result<()> {
+    rewrite_m4b_with(path, tags, &[], drop_grouping)
+}
+
+/// [`rewrite_m4b`], also setting the `extra` items: each replaces an item with the same
+/// mean and name (freeform) or the same atom (text) where the file has one.
+pub fn rewrite_m4b_with(path: &Path, tags: &IdentityTags, extra: &[ExtraTag], drop_grouping: bool) -> io::Result<()> {
     let before = std::fs::metadata(path)?;
     let mut src = File::open(path)?;
     let len = src.seek(SeekFrom::End(0))?;
@@ -170,7 +203,7 @@ pub fn rewrite_m4b(path: &Path, tags: &IdentityTags, drop_grouping: bool) -> io:
         return Err(unsupported("expected exactly one moov box"));
     };
     let old = read_moov(&mut src, moov)?;
-    let mut new = retag_moov(&old, &tags.pairs(), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
+    let mut new = retag_moov(&old, &items(tags, extra), if drop_grouping { Some(tags.id.as_str()) } else { None })?;
     let old_end = moov.offset + moov.size;
     let delta = new.len() as i64 - moov.size as i64;
     if delta != 0 && layout.boxes.iter().any(|b| b.offset >= old_end) {
@@ -450,11 +483,37 @@ fn boxed(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn freeform(name: &str, value: &str) -> Vec<u8> {
-    let mean = boxed(b"mean", &[&[0u8; 4][..], b"com.apple.iTunes"].concat());
+/// A UTF-8 `data` atom.
+fn text_data(value: &str) -> Vec<u8> {
+    boxed(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], value.as_bytes()].concat())
+}
+
+fn freeform(mean: &str, name: &str, value: &str) -> Vec<u8> {
+    let mean = boxed(b"mean", &[&[0u8; 4][..], mean.as_bytes()].concat());
     let name = boxed(b"name", &[&[0u8; 4][..], name.as_bytes()].concat());
-    let data = boxed(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], value.as_bytes()].concat());
-    boxed(b"----", &[mean, name, data].concat())
+    boxed(b"----", &[mean, name, text_data(value)].concat())
+}
+
+impl ExtraTag {
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            ExtraTag::Freeform { mean, name, value } => freeform(mean, name, value),
+            ExtraTag::Text { atom, value } => boxed(atom, &text_data(value)),
+        }
+    }
+
+    /// Whether this item takes the place of the file's `----` item `mean`:`name`. An
+    /// iTunes-domain key (the identity tags) replaces the name in any domain, because
+    /// readers, ours included, match freeform keys by name alone.
+    fn replaces_freeform(&self, mean: Option<&str>, name: &str) -> bool {
+        match self {
+            ExtraTag::Freeform { mean: ours, name: our_name, .. } => {
+                our_name.eq_ignore_ascii_case(name.trim())
+                    && (*ours == ITUNES_MEAN || mean.map_or(true, |m| m.trim().eq_ignore_ascii_case(ours)))
+            }
+            ExtraTag::Text { .. } => false,
+        }
+    }
 }
 
 /// The `name` of a `----` item, and the text of a `©grp` item's data.
@@ -466,35 +525,38 @@ fn item_text(buf: &[u8], body: usize, end: usize, child: &[u8; 4], skip: usize) 
 }
 
 /// A new `ilst` body: the old items minus the ones we replace, then ours.
-fn new_ilst_body(buf: &[u8], ilst: Option<(usize, usize)>, pairs: &[(&str, String)], drop_grouping: Option<&str>) -> io::Result<Vec<u8>> {
+fn new_ilst_body(buf: &[u8], ilst: Option<(usize, usize)>, items: &[ExtraTag], drop_grouping: Option<&str>) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     if let Some((start, end)) = ilst {
         for (typ, off, size) in children(buf, start, end)? {
             let keep = match &typ {
                 b"----" => match item_text(buf, off + 8, off + size, b"name", 4) {
-                    Some(name) => !pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name.trim())),
+                    Some(name) => {
+                        let mean = item_text(buf, off + 8, off + size, b"mean", 4);
+                        !items.iter().any(|item| item.replaces_freeform(mean.as_deref(), &name))
+                    }
                     None => true,
                 },
                 b"\xa9grp" => match (drop_grouping, item_text(buf, off + 8, off + size, b"data", 8)) {
                     (Some(id), Some(value)) => !value.trim().eq_ignore_ascii_case(id.trim()),
                     _ => true,
                 },
-                _ => true,
+                other => !items.iter().any(|item| matches!(item, ExtraTag::Text { atom, .. } if atom == other)),
             };
             if keep {
                 body.extend_from_slice(&buf[off..off + size]);
             }
         }
     }
-    for (key, value) in pairs {
-        body.extend_from_slice(&freeform(key, value));
+    for item in items {
+        body.extend_from_slice(&item.encode());
     }
     Ok(body)
 }
 
 /// `moov` with our tags set, every enclosing box resized; missing `udta`/`meta`/`ilst`
 /// boxes are created.
-fn retag_moov(moov: &[u8], pairs: &[(&str, String)], drop_grouping: Option<&str>) -> io::Result<Vec<u8>> {
+fn retag_moov(moov: &[u8], items: &[ExtraTag], drop_grouping: Option<&str>) -> io::Result<Vec<u8>> {
     let find = |start: usize, end: usize, typ: &[u8; 4]| -> io::Result<Option<(usize, usize)>> {
         Ok(children(moov, start, end)?.into_iter().find(|(t, _, _)| t == typ).map(|(_, o, s)| (o, s)))
     };
@@ -502,7 +564,7 @@ fn retag_moov(moov: &[u8], pairs: &[(&str, String)], drop_grouping: Option<&str>
     let meta = match udta { Some((o, s)) => find(o + 8, o + s, b"meta")?, None => None };
     let ilst = match meta { Some((o, s)) => find(o + 12, o + s, b"ilst")?, None => None };
 
-    let ilst_body = new_ilst_body(moov, ilst.map(|(o, s)| (o + 8, o + s)), pairs, drop_grouping)?;
+    let ilst_body = new_ilst_body(moov, ilst.map(|(o, s)| (o + 8, o + s)), items, drop_grouping)?;
     let new_ilst = boxed(b"ilst", &ilst_body);
 
     // Rebuild from the inside out, keeping every sibling as it was.
@@ -687,7 +749,7 @@ mod tests {
     fn retagging_replaces_our_keys_and_drops_the_old_grouping_marker() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b.m4b");
-        let items = [atom(b"\xa9grp", &data("B00I2VWW5U")), freeform("ASIN", "WRONG"), freeform("MY_TAG", "keep me")];
+        let items = [atom(b"\xa9grp", &data("B00I2VWW5U")), freeform(ITUNES_MEAN, "ASIN", "WRONG"), freeform(ITUNES_MEAN, "MY_TAG", "keep me")];
         std::fs::write(&path, book(true, &items)).unwrap();
 
         write_m4b(&path, &tags(), Placement::CrashSafe, true).unwrap();
@@ -699,6 +761,61 @@ mod tests {
         assert_eq!(id.grouping, None, "©grp product-id marker dropped");
         assert!(bytes.windows(6).any(|w| w == b"MY_TAG"), "someone else's tag kept");
         assert_eq!(bytes.windows(4).filter(|w| *w == b"moov").count(), 1, "one active moov; retired ones are free");
+    }
+
+    /// The `ilst` items of the file at `path`, as (atom, mean, name, value).
+    fn ilst_items(path: &Path) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
+        let bytes = std::fs::read(path).unwrap();
+        let ilst = bytes.windows(4).position(|w| w == b"ilst").unwrap() - 4;
+        let size = u32::from_be_bytes(bytes[ilst..ilst + 4].try_into().unwrap()) as usize;
+        children(&bytes, ilst + 8, ilst + size)
+            .unwrap()
+            .into_iter()
+            .filter(|(typ, _, _)| typ != b"covr")
+            .map(|(typ, off, size)| {
+                let end = off + size;
+                (
+                    String::from_utf8_lossy(&typ).into_owned(),
+                    item_text(&bytes, off + 8, end, b"mean", 4),
+                    item_text(&bytes, off + 8, end, b"name", 4),
+                    item_text(&bytes, off + 8, end, b"data", 8),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extra_items_replace_their_own_kind_and_leave_other_domains_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.m4b");
+        let items = [
+            freeform(PILABOR_MEAN, "SERIES", "Old Saga"),
+            freeform(ITUNES_MEAN, "SERIES", "someone else's"),
+            atom(b"asin", &data("B0OLD")),
+        ];
+        std::fs::write(&path, book(false, &items)).unwrap();
+        let extra = [
+            ExtraTag::Freeform { mean: PILABOR_MEAN, name: "SERIES", value: "Saga".into() },
+            ExtraTag::Freeform { mean: PILABOR_MEAN, name: "AUDIBLE_ASIN", value: "B00I2VWW5U".into() },
+            ExtraTag::Text { atom: *b"asin", value: "B00I2VWW5U".into() },
+        ];
+        rewrite_m4b_with(&path, &tags(), &extra, true).unwrap();
+        rewrite_m4b_with(&path, &tags(), &extra, true).unwrap(); // twice: still one of each
+
+        let found = ilst_items(&path);
+        let item = |typ: &str, mean: Option<&str>, name: Option<&str>| {
+            found
+                .iter()
+                .filter(|(t, m, n, _)| t == typ && m.as_deref() == mean && n.as_deref() == name)
+                .map(|(_, _, _, v)| v.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(item("----", Some(PILABOR_MEAN), Some("SERIES")), vec!["Saga"]);
+        assert_eq!(item("----", Some(ITUNES_MEAN), Some("SERIES")), vec!["someone else's"]);
+        assert_eq!(item("----", Some(PILABOR_MEAN), Some("AUDIBLE_ASIN")), vec!["B00I2VWW5U"]);
+        assert_eq!(item("asin", None, None), vec!["B00I2VWW5U"]);
+        assert_eq!(item("----", Some(ITUNES_MEAN), Some("LIBRISYNC_ID")), vec!["B00I2VWW5U"]);
+        assert_eq!(read(&path).asin.as_deref(), Some("B00I2VWW5U"));
     }
 
     #[test]

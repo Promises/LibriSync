@@ -71,6 +71,42 @@ pub(crate) fn retime_per_part(chapters: &[PlanChapter], durations: &[Option<u64>
     Some(normalise(out))
 }
 
+/// Chapters shorter than this are merged into the next one before a book is split into
+/// one MP3 per chapter. Libation's `MinimumFileDuration` default (3 s, 068f3731).
+pub(crate) const MIN_SPLIT_CHAPTER_MS: u64 = 3_000;
+
+/// Port of Libation's `combineShortChapters` (`FileLiberator/DownloadOptions.Factory.cs`):
+/// a chapter shorter than `min_ms` absorbs the chapters after it until it is long
+/// enough, titles joined with a space ("Part 1" + "Chapter 1" → "Part 1 Chapter 1").
+/// A short final chapter has nothing to absorb and stays. Only for splitting: a
+/// chapter marker inside one file costs nothing, a two-second file is clutter.
+pub(crate) fn combine_short(chapters: &[Chapter], min_ms: u64) -> Vec<Chapter> {
+    let mut out: Vec<Chapter> = Vec::with_capacity(chapters.len());
+    let mut iter = chapters.iter().cloned();
+    while let Some(mut chapter) = iter.next() {
+        while chapter.duration_ms() < min_ms {
+            let Some(next) = iter.next() else { break };
+            chapter.title = format!("{} {}", chapter.title, next.title);
+            chapter.end_ms = next.end_ms;
+        }
+        out.push(chapter);
+    }
+    out
+}
+
+/// Make the last chapter end where the audio does. Audible's chapter data is sometimes
+/// short of (or past) the real file length; split by it, the tail of the book would be
+/// lost. Port of the "prevent erroneous truncation" step in Libation's
+/// `DownloadDecryptBook.Converter_RetrievedMetadata`. Unknown duration: unchanged.
+pub(crate) fn end_at_duration(mut chapters: Vec<Chapter>, duration_ms: Option<u64>) -> Vec<Chapter> {
+    if let (Some(last), Some(duration)) = (chapters.last_mut(), duration_ms) {
+        if duration > last.start_ms {
+            last.end_ms = duration;
+        }
+    }
+    chapters
+}
+
 /// Escape a value for an FFMETADATA file: `=`, `;`, `#`, `\` and newline are prefixed
 /// with a backslash. Carriage returns and NULs are dropped — they have no escaped form.
 pub(crate) fn escape_ffmetadata(value: &str) -> String {
@@ -178,6 +214,57 @@ mod tests {
         assert_eq!(retime_per_part(&chapters, &[Some(1), None]), None, "an unknown duration");
         assert_eq!(retime_per_part(&chapters, &[Some(1)]), None, "not one chapter per part");
         assert_eq!(retime_per_part(&[], &[]), None);
+    }
+
+    #[test]
+    fn short_chapters_merge_into_the_next_as_libation_does() {
+        // The example in Libation's combineShortChapters comment.
+        let book = [
+            ch("Part 1", 0, 2_000),
+            ch("Chapter 1", 2_000, 2_100_000),
+            ch("Chapter 2", 2_100_000, 3_720_000),
+            ch("Part 2", 3_720_000, 3_722_000),
+            ch("Chapter 3", 3_722_000, 6_060_000),
+            ch("Chapter 4", 6_060_000, 7_500_000),
+        ];
+        assert_eq!(
+            combine_short(&book, MIN_SPLIT_CHAPTER_MS),
+            vec![
+                ch("Part 1 Chapter 1", 0, 2_100_000),
+                ch("Chapter 2", 2_100_000, 3_720_000),
+                ch("Part 2 Chapter 3", 3_720_000, 6_060_000),
+                ch("Chapter 4", 6_060_000, 7_500_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_of_short_chapters_merges_until_long_enough_and_a_short_last_one_stays() {
+        let book = [
+            ch("A", 0, 1_000),
+            ch("B", 1_000, 2_000),
+            ch("C", 2_000, 3_500),
+            ch("D", 3_500, 60_000),
+            ch("End", 60_000, 61_000),
+        ];
+        assert_eq!(
+            combine_short(&book, 3_000),
+            vec![ch("A B C", 0, 3_500), ch("D", 3_500, 60_000), ch("End", 60_000, 61_000)]
+        );
+        // Exactly the minimum is long enough; zero disables merging.
+        assert_eq!(combine_short(&[ch("A", 0, 3_000), ch("B", 3_000, 4_000)], 3_000).len(), 2);
+        assert_eq!(combine_short(&book, 0), book.to_vec());
+        assert!(combine_short(&[], 3_000).is_empty());
+    }
+
+    #[test]
+    fn the_last_chapter_ends_with_the_audio() {
+        let book = vec![ch("One", 0, 1_000), ch("Two", 1_000, 2_000)];
+        assert_eq!(end_at_duration(book.clone(), Some(2_500))[1], ch("Two", 1_000, 2_500));
+        assert_eq!(end_at_duration(book.clone(), Some(1_800))[1], ch("Two", 1_000, 1_800));
+        assert_eq!(end_at_duration(book.clone(), None), book);
+        assert_eq!(end_at_duration(book.clone(), Some(900)), book, "ends before the last starts");
+        assert!(end_at_duration(Vec::new(), Some(5)).is_empty());
     }
 
     #[test]

@@ -10,15 +10,18 @@
 //!   `"<Series>, Book 3.0"`;
 //! - series go in `show`/`episode_id` (M4B) or `series`/`series-part` (MP3), which is
 //!   where Audiobookshelf looks, with the sequence exactly as the store gave it;
-//! - `copyright` is written only when both a year and a publisher are known (Android
-//!   invented the year 2024);
+//! - `copyright` is the store's own line when known, else made up only when both a
+//!   year and a publisher are known (Android invented the year 2024), normalised as
+//!   Libation does ("(P)" → "℗", "&#169;" → "©");
 //! - ASIN/ISBN are not stuffed into `grouping` (Audiobookshelf doesn't read them there;
 //!   they go in MP3 TXXX frames and in `metadata.opf`).
 //!
-//! The mp4 muxer only writes the iTunes atoms it knows, so `publisher`, `asin`, `isbn`
-//! and `language` cannot be stored in an M4B without switching the whole file to
-//! QuickTime `mdta` keys (which iTunes-style readers ignore). Those reach
-//! Audiobookshelf through `metadata.opf`.
+//! The mp4 muxer only writes the iTunes atoms it knows (QuickTime `mdta` keys, which
+//! iTunes-style readers ignore, are the alternative), so `subtitle`, `publisher`,
+//! `language`, series and `asin` go into an M4B afterwards, as `com.pilabor.tone`
+//! freeform atoms and an iTunes `asin` atom ([`m4b_extra_tags`], written with the
+//! identity tags). `isbn` reaches Audiobookshelf through the identity tags and
+//! `metadata.opf`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -82,6 +85,50 @@ fn comment(meta: &BookMeta) -> Option<String> {
     }
 }
 
+/// Libation's copyright fixup: "(P)" → "℗" and "&#169;" → "©"
+/// (`AaxcDownloadConvertBase.Step_GetMetadata`).
+fn normalise_copyright(text: &str) -> String {
+    text.replace("(P)", "℗").replace("&#169;", "©")
+}
+
+/// The store's copyright line when known, else one made from the year and publisher
+/// (only when both are known: Android invented the year 2024). Normalised either way.
+fn copyright(meta: &BookMeta, year: Option<&str>) -> Option<String> {
+    let text = match non_empty(meta.copyright.as_ref()) {
+        Some(copyright) => copyright,
+        None => {
+            let (year, publisher) = (year?, non_empty(meta.publisher.as_ref())?);
+            format!("©{year} {publisher};(P){year} {publisher}")
+        }
+    };
+    Some(normalise_copyright(&text))
+}
+
+/// The tags an M4B gets beyond what ffmpeg's mp4 muxer can write, added afterwards by
+/// `tags::rewrite_m4b_with`: the `com.pilabor.tone` freeform atoms Audiobookshelf reads
+/// (advplyr/audiobookshelf#1794), and the iTunes `asin` atom. Port of the fixup in
+/// Libation's `AaxcDownloadConvertBase.Step_GetMetadata`. The product id never goes in
+/// `grouping` (Audiobookshelf reads that as the series).
+pub(crate) fn m4b_extra_tags(meta: &BookMeta) -> Vec<crate::tags::ExtraTag> {
+    use crate::tags::{ExtraTag, PILABOR_MEAN};
+    let tone = |name: &'static str, value: Option<String>| {
+        value.map(|value| ExtraTag::Freeform { mean: PILABOR_MEAN, name, value })
+    };
+    let asin = non_empty(meta.asin.as_ref());
+    [
+        tone("SUBTITLE", non_empty(meta.subtitle.as_ref())),
+        tone("PUBLISHER", non_empty(meta.publisher.as_ref())),
+        tone("LANGUAGE", non_empty(meta.language.as_ref())),
+        asin.clone().map(|value| ExtraTag::Text { atom: *b"asin", value }),
+        tone("AUDIBLE_ASIN", asin),
+        tone("SERIES", non_empty(meta.series.as_ref())),
+        tone("PART", non_empty(meta.series.as_ref()).and(non_empty(meta.series_sequence.as_ref()))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// Book-level tags for an M4B (iTunes atoms the mp4 muxer writes).
 pub(crate) fn m4b_tags(meta: &BookMeta) -> Tags {
     let mut tags: Tags = Vec::new();
@@ -104,11 +151,14 @@ pub(crate) fn m4b_tags(meta: &BookMeta) -> Tags {
     if let Some(year) = &year {
         tags.push(("date", year.clone()));
     }
-    if let (Some(year), Some(publisher)) = (&year, non_empty(meta.publisher.as_ref())) {
-        tags.push(("copyright", format!("©{year} {publisher};(P){year} {publisher}")));
+    if let Some(copyright) = copyright(meta, year.as_deref()) {
+        tags.push(("copyright", copyright));
     }
     if let Some(description) = non_empty(meta.description.as_ref()) {
-        tags.push(("description", description));
+        // `desc` holds 255 bytes in many players; `ldes` is the long description, which
+        // Libation also fills from the book's description (`LongDescription ??= Comment`).
+        tags.push(("description", description.clone()));
+        tags.push(("synopsis", description));
     }
     if let Some(comment) = comment(meta) {
         tags.push(("comment", comment));
@@ -474,6 +524,7 @@ mod tests {
             series: Some("Saga".into()),
             series_sequence: Some("2.5".into()),
             publisher: Some("Pub House".into()),
+            copyright: None,
             release_date: Some("2019-05-01".into()),
             description: Some("Line one\nback\\slash = ok".into()),
             language: Some("english".into()),
@@ -517,7 +568,8 @@ mod tests {
         assert_eq!(get(&tags, "show"), Some("Saga"));
         assert_eq!(get(&tags, "episode_id"), Some("2.5"));
         assert_eq!(get(&tags, "date"), Some("2019"));
-        assert_eq!(get(&tags, "copyright"), Some("©2019 Pub House;(P)2019 Pub House"));
+        assert_eq!(get(&tags, "copyright"), Some("©2019 Pub House;℗2019 Pub House"));
+        assert_eq!(get(&tags, "synopsis"), get(&tags, "description"), "ldes carries the long description");
         assert_eq!(get(&tags, "genre"), Some("Fantasy; Epic"));
         assert_eq!(get(&tags, "media_type"), Some("2"));
         assert_eq!(
@@ -525,6 +577,40 @@ mod tests {
             Some("Line one\nback\\slash = ok\n\nSubtitle: A Subtitle")
         );
         assert_eq!(get(&tags, "grouping"), None);
+    }
+
+    #[test]
+    fn the_store_copyright_wins_and_is_normalised_as_libation_does() {
+        let mut m = meta();
+        m.copyright = Some("&#169;2024 Bentley Little (P)2025 Journalstone".into());
+        assert_eq!(get(&m4b_tags(&m), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
+        // Without a year or publisher, the store's line still stands.
+        m.release_date = None;
+        m.publisher = None;
+        assert_eq!(get(&m4b_tags(&m), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
+        m.copyright = Some("   ".into());
+        assert_eq!(get(&m4b_tags(&m), "copyright"), None);
+    }
+
+    #[test]
+    fn m4b_extra_tags_are_the_ones_libation_adds_for_audiobookshelf() {
+        use crate::tags::{ExtraTag, PILABOR_MEAN};
+        let tone = |name: &'static str, value: &str| ExtraTag::Freeform { mean: PILABOR_MEAN, name, value: value.into() };
+        assert_eq!(
+            m4b_extra_tags(&meta()),
+            vec![
+                tone("SUBTITLE", "A Subtitle"),
+                tone("PUBLISHER", "Pub House"),
+                tone("LANGUAGE", "english"),
+                ExtraTag::Text { atom: *b"asin", value: "B0TEST".into() },
+                tone("AUDIBLE_ASIN", "B0TEST"),
+                tone("SERIES", "Saga"),
+                tone("PART", "2.5"),
+            ]
+        );
+        // Nothing known, nothing written; a sequence without a series isn't a part.
+        let bare = BookMeta { series_sequence: Some("3".into()), ..Default::default() };
+        assert!(m4b_extra_tags(&bare).is_empty());
     }
 
     #[test]

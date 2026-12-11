@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{DownloadPart, DownloadPlan};
+use crate::providers::{ChaptersFrom, DownloadPart, DownloadPlan};
 
 use super::args::{
     self, drm_input_args, AudioCodec, ChapterSource, Container, Cover, Drm, Input, MetaSource,
@@ -410,10 +410,9 @@ impl Executor<'_> {
             }
         };
         let plan_chapters = chapters::from_plan(&self.plan().chapters);
-        let inject = if info.chapters.is_empty() && !plan_chapters.is_empty() {
-            Some(self.write_chapter_file(&plan_chapters).await?)
-        } else {
-            None
+        let inject = match self.chapters_to_write(&info, &plan_chapters) {
+            Some(list) => Some(self.write_chapter_file(&list).await?),
+            None => None,
         };
 
         let target = self.intermediate_or_final(Container::M4b);
@@ -489,7 +488,7 @@ impl Executor<'_> {
                 duration_ms: info.duration_ms(),
             }),
             OutputFormat::Mp3 => {
-                let list = if plan_chapters.is_empty() { info.chapters.clone() } else { plan_chapters.to_vec() };
+                let list = self.split_chapters(info, plan_chapters);
                 if list.is_empty() {
                     log::info!("pipeline: no chapters; keeping a single file");
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4b");
@@ -513,14 +512,14 @@ impl Executor<'_> {
         let plan_chapters = chapters::from_plan(&self.plan().chapters);
 
         if info.is_mp4() {
-            let list = if plan_chapters.is_empty() { info.chapters.clone() } else { plan_chapters.clone() };
+            let list = self.split_chapters(&info, &plan_chapters);
             if self.job.format == OutputFormat::Mp3 && !list.is_empty() {
                 return self.split_to_mp3(&source.path, &info, &list).await;
             }
-            let inject = if info.chapters.is_empty() && !plan_chapters.is_empty() {
-                Some(self.write_chapter_file(&plan_chapters).await?)
-            } else {
-                None
+            let written = self.chapters_to_write(&info, &plan_chapters);
+            let inject = match &written {
+                Some(list) => Some(self.write_chapter_file(list).await?),
+                None => None,
             };
             let staged = self.audio.stage(self.job.dest_dir.join(format!("{}.m4b", self.file_stem)));
             if self.apply_tags || inject.is_some() {
@@ -539,7 +538,7 @@ impl Executor<'_> {
             } else {
                 self.copy_into_place(&source.path, &staged).await?;
             }
-            let chapter_count = if inject.is_some() { plan_chapters.len() } else { info.chapters.len() };
+            let chapter_count = written.as_ref().map_or(info.chapters.len(), Vec::len);
             return Ok(Produced { chapter_count, duration_ms: info.duration_ms() });
         }
 
@@ -744,6 +743,41 @@ impl Executor<'_> {
         self.output_from_m4b(&target, &joined, &chapter_list).await
     }
 
+    /// The plan's chapters to write into an M4B made from one file whose own markers are
+    /// `info.chapters`, or `None` to keep the file's. They go in when the file has none,
+    /// or when they are timed for this very file ([`ChaptersFrom::replaces_embedded`]:
+    /// Audible's licence, or the licensed version's metadata that corrects it), which
+    /// Libation writes over the file's own markers too. The last chapter then runs to
+    /// the end of the audio, as in Libation's `Converter_RetrievedMetadata`.
+    fn chapters_to_write(&self, info: &ProbeInfo, plan_chapters: &[Chapter]) -> Option<Vec<Chapter>> {
+        if plan_chapters.is_empty() {
+            return None;
+        }
+        let from = self.plan().chapters_from;
+        if !info.chapters.is_empty() && !from.replaces_embedded() {
+            return None;
+        }
+        log::info!(
+            "pipeline: writing {} chapters from the plan ({from:?}) over the file's {}",
+            plan_chapters.len(),
+            info.chapters.len()
+        );
+        Some(chapters::end_at_duration(plan_chapters.to_vec(), info.duration_ms()))
+    }
+
+    /// The chapters to split one file by for MP3 output: the plan's, unless they are only
+    /// Audible's default-version chapters and the file has markers of its own (the AAX
+    /// fallback's file knows its own chapters better).
+    fn split_chapters(&self, info: &ProbeInfo, plan_chapters: &[Chapter]) -> Vec<Chapter> {
+        let file_knows_better = self.plan().chapters_from == ChaptersFrom::DefaultVersionMetadata
+            && !info.chapters.is_empty();
+        if plan_chapters.is_empty() || file_knows_better {
+            info.chapters.clone()
+        } else {
+            plan_chapters.to_vec()
+        }
+    }
+
     async fn write_chapter_file(&mut self, list: &[Chapter]) -> Result<PathBuf, PipelineError> {
         let path = self.work("chapters.ffmeta");
         tokio::fs::write(&path, chapters::ffmetadata(list))
@@ -757,12 +791,19 @@ impl Executor<'_> {
 
     /// Port of `encodeChaptersToMp3`: one `NN - Title.mp3` per chapter, ID3v2.3 tags,
     /// cover as APIC. An MP3 source is cut with a stream copy (no lossy re-encode).
+    /// Chapters under [`chapters::MIN_SPLIT_CHAPTER_MS`] are merged into the next, and
+    /// the last one runs to the end of the audio, as Libation splits.
     async fn split_to_mp3(
         &mut self,
         source: &Path,
         info: &ProbeInfo,
         list: &[Chapter],
     ) -> Result<Produced, PipelineError> {
+        let list = chapters::end_at_duration(
+            chapters::combine_short(list, chapters::MIN_SPLIT_CHAPTER_MS),
+            info.duration_ms(),
+        );
+        let list = list.as_slice();
         let total = list.len();
         let audio = if info.audio.as_ref().map(|a| a.codec.as_str()) == Some("mp3") {
             AudioCodec::Copy
@@ -928,10 +969,15 @@ impl Executor<'_> {
     /// are kept, ours are added. Files ffmpeg already tagged here are only read. A failure
     /// leaves that file as it was, untagged, and is logged: the server's tag task retries
     /// it, and a good book isn't failed over its tags.
+    ///
+    /// When the pipeline applies its own tags, an M4B also gets the book tags ffmpeg can't
+    /// write (`args::m4b_extra_tags`: Audiobookshelf's `com.pilabor.tone` atoms, `asin`)
+    /// in the same rewrite. A store's file delivered as it is gets only the identity tags.
     async fn write_identity_tags(&self) {
         let Some(identity) = self.job.meta.identity() else { return };
+        let extra = if self.apply_tags { args::m4b_extra_tags(&self.job.meta) } else { Vec::new() };
         for (temp, final_path) in self.audio.staged() {
-            match super::tagging::ensure_tagged(self.tools, temp, &self.job.meta, &identity).await {
+            match super::tagging::ensure_tagged_with(self.tools, temp, &self.job.meta, &identity, &extra).await {
                 Ok(_) => {}
                 Err(e) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
             }
@@ -953,7 +999,7 @@ mod tests {
     }
 
     fn plan(parts: Vec<DownloadPart>, join: bool) -> DownloadPlan {
-        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false }
+        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, chapters_from: Default::default() }
     }
 
     #[test]

@@ -152,10 +152,39 @@ pub enum DownloadPart {
     },
 }
 
+/// Where a plan's [`DownloadPlan::chapters`] came from. It decides whether they replace
+/// the chapter markers the downloaded file already carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChaptersFrom {
+    /// Not stated: plans from before this field existed, and stores whose chapters only
+    /// stand in for a file that has none. The file's own markers win.
+    #[default]
+    Unspecified,
+    /// Audible's download licence: timed for exactly the file it grants.
+    Licence,
+    /// Audible's content metadata for the licensed version (`acr`, `drm_type`,
+    /// `file_version`), whose content reference matched the licence's. It corrects a
+    /// licence whose chapters are wrong.
+    LicensedVersionMetadata,
+    /// Audible's content metadata for its default version, which need not be the file
+    /// downloaded (the AAX fallback, or a licence without chapters).
+    DefaultVersionMetadata,
+}
+
+impl ChaptersFrom {
+    /// The chapters are timed for the very file downloaded, so an M4B gets them in place
+    /// of its own markers. Libation writes its (corrected) `ChapterInfo` into every
+    /// output the same way (`AaxcDownloadSingleConverter.decryptAsync`, fixup on).
+    pub fn replaces_embedded(self) -> bool {
+        matches!(self, ChaptersFrom::Licence | ChaptersFrom::LicensedVersionMetadata)
+    }
+}
+
 /// A provider-agnostic download plan for one book. The engine downloads each
 /// part, applies its per-`kind` post-processing (decrypt/unzip), then copies to
 /// the user's chosen directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadPlan {
     pub parts: Vec<DownloadPart>,
     /// Whether to embed metadata/cover during conversion (Audible = true;
@@ -165,6 +194,10 @@ pub struct DownloadPlan {
     /// Chapter markers, when the provider supplies them.
     #[serde(default)]
     pub chapters: Vec<PlanChapter>,
+    /// Where `chapters` came from (see [`ChaptersFrom`]). Plans without it read as
+    /// [`ChaptersFrom::Unspecified`] and behave as before.
+    #[serde(default)]
+    pub chapters_from: ChaptersFrom,
     /// The parts are consecutive slices of one recording (Chirp's per-track files), not
     /// independent files. The engine downloads all of them, then joins them into a
     /// single book before applying the user's output format, using `chapters` as the

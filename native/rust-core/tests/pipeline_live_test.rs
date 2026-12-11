@@ -119,6 +119,7 @@ async fn chirp_book_through_the_pipeline() {
         asin: None,
         isbn: None,
         cover_url: book.picture_large.clone(),
+        ..Default::default()
     };
 
     let temp = tempfile::tempdir().unwrap();

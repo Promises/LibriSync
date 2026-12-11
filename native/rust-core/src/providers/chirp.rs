@@ -34,7 +34,7 @@ use crate::{LibationError, Result};
 
 use super::http;
 use super::{
-    CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
+    ChaptersFrom, CredentialBlob, DownloadPart, DownloadPlan, LoginInput, PlanChapter, PlanOptions, Provider,
     ProviderId,
 };
 
@@ -402,6 +402,7 @@ impl ChirpProvider {
             chapters,
             join_parts: true,
             licence_throttled: false,
+            chapters_from: ChaptersFrom::Unspecified,
         })
     }
 
@@ -505,6 +506,7 @@ impl Provider for ChirpProvider {
             books_updated: 0,
             books_absent: 0,
             errors: Vec::new(),
+            notes: Vec::new(),
             items_failed: 0,
             // No total either, and a short page might just be a server-side cap, so
             // only an empty page ends the library.

@@ -106,6 +106,19 @@ where
     }
 }
 
+fn optional_i64_from_string_or_number<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        Some(serde_json::Value::Number(number)) => Ok(number.as_i64()),
+        Some(serde_json::Value::String(value)) => Ok(value.trim().parse::<i64>().ok()),
+        _ => Ok(None),
+    }
+}
+
 fn optional_string_from_any<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error>
@@ -175,6 +188,76 @@ impl DrmType {
     pub fn is_widevine(&self) -> bool {
         matches!(self, DrmType::Widevine)
     }
+
+    /// The name Audible uses for this DRM type in query strings and JSON (the
+    /// reference formats the enum by name: `drm_type={drmType.Value}`).
+    pub fn api_name(&self) -> &'static str {
+        match self {
+            DrmType::Adrm => "Adrm",
+            DrmType::Widevine => "Widevine",
+            DrmType::Mpeg => "Mpeg",
+            DrmType::None => "None",
+        }
+    }
+}
+
+/// Which recording of a title to ask the content-metadata endpoint about: the one a
+/// licence was granted for. Without it the endpoint describes Audible's default
+/// version, whose chapters may not fit the file actually downloaded.
+/// Reference: AudibleApi/ApiUnauthenticated.Content.cs:14-28 (`drmType` and `acr` must
+/// be given together, which this type enforces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentVersion<'a> {
+    pub drm_type: DrmType,
+    pub acr: &'a str,
+    /// Sent as 0 when the licence gave none: Libation passes the reference's
+    /// `FileVersion`, a non-nullable `long`, so its request always carries one.
+    pub file_version: Option<i64>,
+}
+
+impl<'a> ContentVersion<'a> {
+    /// The version a licence was granted for, when its content reference names one.
+    pub fn of(drm_type: DrmType, reference: Option<&'a ContentReference>) -> Option<Self> {
+        let reference = reference?;
+        let acr = reference.acr.as_deref().map(str::trim).filter(|a| !a.is_empty())?;
+        Some(Self { drm_type, acr, file_version: reference.file_version })
+    }
+}
+
+/// Path and query of the content-metadata request for `asin`, optionally for one
+/// version. Reference: AudibleApi/ApiUnauthenticated.Content.cs:14-28 (6d315bb, same at
+/// master), as Libation calls it: `acr`, `drm_type` and `file_version` together, the
+/// `acr` unencoded.
+pub fn content_metadata_path(asin: &str, version: Option<ContentVersion<'_>>) -> String {
+    // Without response_groups this endpoint returns a bare envelope — no chapters, no
+    // content reference — and the caller silently gets nothing.
+    let mut path = format!(
+        "/1.0/content/{}/metadata?response_groups=chapter_info,content_reference&chapter_titles_type=Tree",
+        asin.trim().to_ascii_uppercase()
+    );
+    if let Some(version) = version {
+        path.push_str("&acr=");
+        path.push_str(&query_value(version.acr));
+        path.push_str("&drm_type=");
+        path.push_str(version.drm_type.api_name());
+        path.push_str(&format!("&file_version={}", version.file_version.unwrap_or(0)));
+    }
+    path
+}
+
+/// `value` as the reference interpolates it — unencoded — for every character a real
+/// ACR uses (`CR!` and alphanumerics). Anything that would end or split the query
+/// (`&`, `#`, `=`, space, …) is percent-encoded instead of being sent raw.
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '!') {
+            out.push(c);
+        } else {
+            out.push_str(&urlencoding::encode(c.encode_utf8(&mut [0u8; 4])));
+        }
+    }
+    out
 }
 
 /// Audio codec types
@@ -333,35 +416,67 @@ pub struct ChapterInfo {
 /// - Version (string) - Content version
 /// - Codec (Codec) - Audio codec
 ///
-/// Every field is optional: Audible omits parts of this block for some titles, and a
-/// missing `sku` must not fail the whole license. The reference DTO types them the same
-/// way (`AudibleApi.Common/MetadataDtoV10.generated.cs:61-86`), including `codec` as a
+/// Every field is optional and lenient: Audible omits parts of this block for some
+/// titles, and a missing `sku` — or a number where a string was expected — must not
+/// fail the whole licence (every download would break). Strings accept numbers and
+/// booleans as their text; numbers accept numeric strings. The reference DTO types
+/// them as strings too (`AudibleApi.Common/MetadataDtoV10.generated.cs:61-86`), including `codec` as a
 /// plain string — its values ("LC_128_44100_stereo", "aac", …) do not match the codec
 /// names used when *requesting* a license.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+///
+/// Equality compares every field, as the reference's `record ContentReference` does:
+/// it is how a licence and a content-metadata response are recognised as the same
+/// recording (`FileLiberator/DownloadOptions.Factory.cs`, `GetDownloadLicenseAsync`).
+/// So every field the reference declares is declared here, even ones nothing reads.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ContentReference {
     /// Audible Content Reference (unique content identifier)
-    #[serde(rename = "acr", default)]
+    #[serde(rename = "acr", default, deserialize_with = "optional_string_from_any")]
     pub acr: Option<String>,
 
+    /// The title's ASIN.
+    #[serde(rename = "asin", default, deserialize_with = "optional_string_from_any")]
+    pub asin: Option<String>,
+
+    /// Container/DRM format, e.g. `AAX_44_128`, `MPEG`.
+    #[serde(rename = "content_format", default, deserialize_with = "optional_string_from_any")]
+    pub content_format: Option<String>,
+
+    /// Version of this recording's file. Audible sends it as a string; the reference
+    /// parses it into a number, so `"3"` and `3` compare equal here too.
+    #[serde(
+        rename = "file_version",
+        default,
+        deserialize_with = "optional_i64_from_string_or_number"
+    )]
+    pub file_version: Option<i64>,
+
+    /// Playback tempo of the recording (`"1.0"`).
+    #[serde(rename = "tempo", default, deserialize_with = "optional_string_from_any")]
+    pub tempo: Option<String>,
+
     /// Stock Keeping Unit
-    #[serde(rename = "sku", default)]
+    #[serde(rename = "sku", default, deserialize_with = "optional_string_from_any")]
     pub sku: Option<String>,
 
     /// Content version (for tracking updates)
-    #[serde(rename = "version", default)]
+    #[serde(rename = "version", default, deserialize_with = "optional_string_from_any")]
     pub version: Option<String>,
 
     /// Audio codec, as reported by Audible.
-    #[serde(rename = "codec", default)]
+    #[serde(rename = "codec", default, deserialize_with = "optional_string_from_any")]
     pub codec: Option<String>,
 
     /// Size of the encrypted asset, when reported.
-    #[serde(rename = "content_size_in_bytes", default)]
+    #[serde(
+        rename = "content_size_in_bytes",
+        default,
+        deserialize_with = "optional_i64_from_string_or_number"
+    )]
     pub content_size_in_bytes: Option<i64>,
 
     /// Marketplace the content is served from.
-    #[serde(rename = "marketplace", default)]
+    #[serde(rename = "marketplace", default, deserialize_with = "optional_string_from_any")]
     pub marketplace: Option<String>,
 }
 
@@ -872,14 +987,24 @@ impl AudibleClient {
     /// # }
     /// ```
     pub async fn get_content_metadata(&self, asin: &str) -> Result<ContentMetadata> {
-        // Without response_groups this endpoint returns a bare envelope — no chapters,
-        // no content reference — and the caller silently gets nothing.
-        // Reference: AudibleApi/ApiUnauthenticated.Content.cs:20-28
-        let endpoint = format!(
-            "/1.0/content/{}/metadata?response_groups=chapter_info,content_reference&chapter_titles_type=Tree",
-            asin
-        );
+        self.get_content_metadata_for(asin, None).await
+    }
 
+    /// Content metadata for one version of a title (see [`ContentVersion`]), or for
+    /// Audible's default version when `version` is `None`.
+    /// Reference: AudibleApi/ApiUnauthenticated.Content.cs:14-28 (AudibleApi 6d315bb).
+    pub async fn get_content_metadata_for(
+        &self,
+        asin: &str,
+        version: Option<ContentVersion<'_>>,
+    ) -> Result<ContentMetadata> {
+        let endpoint = content_metadata_path(asin, version);
+
+        // TODO(unauth): upstream sends this request without credentials
+        // (`ApiUnauthenticated.AdHocNonAuthenticatedGetAsync`), so it doesn't count against
+        // the account. Switch to the unauthenticated GET helper being added to
+        // `AudibleClient` (api/client.rs) once it lands; it then needs no token refresh
+        // either.
         let response: serde_json::Value = self.get(&endpoint).await?;
 
         // Parse metadata
@@ -1045,7 +1170,153 @@ mod tests {
     }
 
 
-    use super::*;
+    #[test]
+    fn content_metadata_path_names_the_licensed_version() {
+        let base = "/1.0/content/B0TEST/metadata?response_groups=chapter_info,content_reference&chapter_titles_type=Tree";
+        assert_eq!(content_metadata_path(" b0test ", None), base);
+
+        let reference = ContentReference {
+            acr: Some("CR!ABC123".into()),
+            file_version: Some(7),
+            ..Default::default()
+        };
+        let version = ContentVersion::of(DrmType::Adrm, Some(&reference)).unwrap();
+        assert_eq!(
+            content_metadata_path("B0TEST", Some(version)),
+            format!("{base}&acr=CR!ABC123&drm_type=Adrm&file_version=7")
+        );
+
+        // Like the reference (a non-nullable `long`), a missing file version is sent as 0.
+        let no_file_version = ContentReference { file_version: None, ..reference.clone() };
+        let version = ContentVersion::of(DrmType::Mpeg, Some(&no_file_version)).unwrap();
+        assert_eq!(
+            content_metadata_path("B0TEST", Some(version)),
+            format!("{base}&acr=CR!ABC123&drm_type=Mpeg&file_version=0")
+        );
+
+        // The acr goes unencoded, as the reference sends it, unless a character would
+        // break the query.
+        let odd = ContentReference { acr: Some("CR!A&b=c #d".into()), ..reference.clone() };
+        let version = ContentVersion::of(DrmType::Adrm, Some(&odd)).unwrap();
+        assert_eq!(
+            content_metadata_path("B0TEST", Some(version)),
+            format!("{base}&acr=CR!A%26b%3Dc%20%23d&drm_type=Adrm&file_version=7")
+        );
+
+        // drm_type and acr go together: no acr, no version.
+        let no_acr = ContentReference { acr: Some("  ".into()), ..reference };
+        assert!(ContentVersion::of(DrmType::Adrm, Some(&no_acr)).is_none());
+        assert!(ContentVersion::of(DrmType::Adrm, None).is_none());
+    }
+
+    #[test]
+    fn content_reference_parses_every_field_and_compares_them_all() {
+        let json = serde_json::json!({
+            "acr": "CR!A", "asin": "B0TEST", "codec": "mp4a.40.2", "content_format": "AAX_44_128",
+            "content_size_in_bytes": 123, "file_version": "3", "marketplace": "AF2M0KC94RCEA",
+            "sku": "BK_1", "tempo": "1.0", "version": "2"
+        });
+        let a: ContentReference = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(a.file_version, Some(3));
+        assert_eq!(a.content_format.as_deref(), Some("AAX_44_128"));
+        assert_eq!(a.tempo.as_deref(), Some("1.0"));
+
+        let mut numeric = json.clone();
+        numeric["file_version"] = serde_json::json!(3);
+        assert_eq!(serde_json::from_value::<ContentReference>(numeric).unwrap(), a);
+
+        let mut other_tempo = json;
+        other_tempo["tempo"] = serde_json::json!("1.5");
+        assert_ne!(serde_json::from_value::<ContentReference>(other_tempo).unwrap(), a);
+
+        // A sparse reference (the AAX fallback's) still parses.
+        serde_json::from_value::<ContentReference>(serde_json::json!({"acr": "CR!A"})).unwrap();
+    }
+
+    /// A granted `licenserequest` answer, shaped as `AudibleApi.Common`'s
+    /// `ContentLicenseDtoV10` and `MetadataDtoV10` describe it (the request asks for
+    /// `last_position_heard,pdf_url,content_reference,chapter_info`).
+    const GRANTED_LICENCE: &str = include_str!("../../test_fixtures/audible_license_granted.json");
+
+    fn granted_licence_json() -> serde_json::Value {
+        serde_json::from_str(GRANTED_LICENCE).unwrap()
+    }
+
+    fn parse_licence(json: &serde_json::Value) -> crate::api::license::ContentLicense {
+        serde_json::from_value(json["content_license"].clone()).expect("the licence must parse")
+    }
+
+    #[test]
+    fn a_granted_licence_parses_with_its_content_reference_and_chapters() {
+        let licence = parse_licence(&granted_licence_json());
+        assert_eq!(licence.drm_type, DrmType::Adrm);
+        let metadata = &licence.content_metadata;
+        let reference = metadata.content_reference.as_ref().unwrap();
+        assert_eq!(reference.acr.as_deref(), Some("CR!0A1B2C3D4E5F60718293A4B5C6D7E8F9"));
+        assert_eq!(reference.asin.as_deref(), Some("B0TESTASIN"));
+        assert_eq!(reference.content_format.as_deref(), Some("AAX_44_128"));
+        assert_eq!(reference.file_version, Some(3));
+        assert_eq!(reference.content_size_in_bytes, Some(47_816_210));
+        assert_eq!(reference.tempo.as_deref(), Some("1.0"));
+        assert_eq!(reference.version.as_deref(), Some("2"));
+        assert_eq!(reference.sku.as_deref(), Some("BK_TEST_000001"));
+
+        let info = metadata.chapter_info.as_ref().unwrap();
+        assert_eq!(info.brand_intro_duration_ms, 2043);
+        assert_eq!(info.chapters.len(), 3);
+        assert_eq!(info.chapters[1].chapters.as_ref().map(Vec::len), Some(2));
+        assert!(metadata.content_url.as_ref().unwrap().offline_url.is_some());
+
+        // The versioned metadata request built from it names exactly this recording.
+        let version = ContentVersion::of(licence.drm_type, Some(reference)).unwrap();
+        assert!(content_metadata_path("B0TESTASIN", Some(version)).ends_with(
+            "&acr=CR!0A1B2C3D4E5F60718293A4B5C6D7E8F9&drm_type=Adrm&file_version=3"
+        ));
+    }
+
+    #[test]
+    fn numbers_where_the_reference_has_strings_do_not_fail_the_licence() {
+        let strings = parse_licence(&granted_licence_json());
+        let strings = strings.content_metadata.content_reference.unwrap();
+
+        let mut json = granted_licence_json();
+        let reference = &mut json["content_license"]["content_metadata"]["content_reference"];
+        reference["version"] = serde_json::json!(2);
+        reference["tempo"] = serde_json::json!(1.0);
+        reference["file_version"] = serde_json::json!(3);
+        reference["content_size_in_bytes"] = serde_json::json!("47816210");
+        reference["sku"] = serde_json::json!(12345);
+        reference["asin"] = serde_json::json!(42);
+        reference["content_format"] = serde_json::json!(128);
+        reference["acr"] = serde_json::json!(7);
+        reference["codec"] = serde_json::json!(true);
+        reference["marketplace"] = serde_json::json!(null);
+        let licence = parse_licence(&json);
+        let numbers = licence.content_metadata.content_reference.unwrap();
+        assert_eq!(numbers.version.as_deref(), Some("2"));
+        assert_eq!(numbers.tempo.as_deref(), Some("1.0"));
+        assert_eq!(numbers.file_version, Some(3));
+        assert_eq!(numbers.content_size_in_bytes, Some(47_816_210));
+        assert_eq!(numbers.sku.as_deref(), Some("12345"));
+        assert_eq!(numbers.asin.as_deref(), Some("42"));
+        assert_eq!(numbers.content_format.as_deref(), Some("128"));
+        assert_eq!(numbers.acr.as_deref(), Some("7"));
+        assert_eq!(numbers.codec.as_deref(), Some("true"));
+        assert_eq!(numbers.marketplace, None);
+
+        // A number and its string form are the same recording: equality still holds.
+        let mut same = granted_licence_json();
+        let reference = &mut same["content_license"]["content_metadata"]["content_reference"];
+        reference["version"] = serde_json::json!(2);
+        reference["content_size_in_bytes"] = serde_json::json!("47816210");
+        assert_eq!(parse_licence(&same).content_metadata.content_reference.unwrap(), strings);
+
+        // A shape nothing can read (an object) is dropped, not fatal.
+        let mut object = granted_licence_json();
+        object["content_license"]["content_metadata"]["content_reference"]["tempo"] =
+            serde_json::json!({"value": "1.0"});
+        assert_eq!(parse_licence(&object).content_metadata.content_reference.unwrap().tempo, None);
+    }
 
     #[test]
     fn test_drm_type_checks() {

@@ -452,6 +452,23 @@ fn display_args(args: &[OsString]) -> String {
         .join(" ")
 }
 
+/// Whether lower-cased error text says the disk (or the user's quota on it) is full.
+/// The phrases of Libation's `DiskSpaceHelper.ErrorMessageIndicatesDiskFull`
+/// (b9490966): ENOSPC and EDQUOT ("Disk quota exceeded") as ffmpeg prints them, and
+/// the Windows wording.
+pub(crate) fn indicates_disk_full(lower: &str) -> bool {
+    [
+        "no space left",
+        "not enough space on the disk",
+        "disk was full",
+        "disk quota",
+        "quota exceeded",
+        "storage quota",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Port of Android's `ffmpegFailureMessage`: turn a failed run's stderr into an error.
 /// `context` names the step ("Decrypting", "Joining tracks", …).
 pub(crate) fn ffmpeg_failure(context: &str, outcome: &FfmpegOutcome, decrypting: bool) -> PipelineError {
@@ -461,7 +478,7 @@ pub(crate) fn ffmpeg_failure(context: &str, outcome: &FfmpegOutcome, decrypting:
     } else {
         last_lines(&outcome.stderr_tail, 4)
     };
-    if lower.contains("no space left") {
+    if indicates_disk_full(&lower) {
         return PipelineError::new(
             FailureKind::DiskFull,
             format!("{context} failed: ran out of storage ({detail})"),
@@ -584,6 +601,18 @@ mod tests {
             ffmpeg_failure("Joining", &outcome("Error writing: No space left on device"), false).kind,
             FailureKind::DiskFull
         );
+        for quota in [
+            "av_interleaved_write_frame(): Disk quota exceeded",
+            "Error closing file book.m4b: Disk quota exceeded",
+            "Write failed: disk quota has been exceeded.",
+            "Storage quota reached",
+        ] {
+            assert_eq!(
+                ffmpeg_failure("Decrypting", &outcome(quota), true).kind,
+                FailureKind::DiskFull,
+                "{quota}"
+            );
+        }
         assert_eq!(
             ffmpeg_failure("Decrypting", &outcome("x.aaxc: Invalid data found when processing input"), true).kind,
             FailureKind::Validation

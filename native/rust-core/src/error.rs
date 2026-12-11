@@ -85,6 +85,26 @@ pub enum LibationError {
         response_body: Option<String>,
     },
 
+    /// Audible (or something between us and Audible) answered with a web page where
+    /// JSON was expected: a captcha, a sign-in page, a VPN/proxy block page, a gateway
+    /// error page. Reported by the page's `<title>` rather than as a JSON parse error.
+    /// Reference: AudibleApi.Common/NonJsonResponseException.cs,
+    /// Libation AudibleUtilities/NonJsonResponseExceptionExtensions.cs
+    #[error(
+        "Audible returned a web page{} instead of data (HTTP {status}, {endpoint}). \
+         A VPN, proxy or captcha check is the usual cause: turn off any VPN or proxy, \
+         or try again in a few minutes.",
+        title.as_deref().map(|t| format!(" (\"{t}\")")).unwrap_or_default()
+    )]
+    HtmlResponse {
+        /// The page's `<title>`, if it has one
+        title: Option<String>,
+        /// HTTP status of the response that carried the page
+        status: u16,
+        /// Endpoint path that was requested
+        endpoint: String,
+    },
+
     /// API rate limiting (HTTP 429)
     #[error("API rate limit exceeded. Retry after {retry_after_seconds} seconds")]
     RateLimitExceeded {
@@ -447,7 +467,7 @@ impl LibationError {
     /// | `license_throttled` | Audible `CustomerThrottled`: back off the account, don't retry |
     /// | `license_denied` | any other licence refusal |
     /// | `auth_expired` | the store refused the credential (refresh token rejected, device deregistered, session expired) — sign in again. From a *sign-in* call it means the sign-in itself was refused. |
-    /// | `network` | transient: transport failure, timeout, interrupted download, HTTP 429 or 5xx |
+    /// | `network` | transient: transport failure, timeout, interrupted download, HTTP 429 or 5xx (a 5xx web page included; a web page on any other status is `internal`) |
     /// | `not_found` | the account, record, file or remote resource (HTTP 404) does not exist |
     /// | `invalid_input` | the caller passed something malformed (bad JSON, path, URL, locale) |
     /// | `cancelled` | the operation was cancelled |
@@ -469,6 +489,14 @@ impl LibationError {
             | Timeout(_)
             | DownloadInterrupted
             | RateLimitExceeded { .. } => "network",
+            // A web page instead of JSON. Classified by its status, as the same
+            // response without the page would be: a gateway or maintenance page (5xx)
+            // is transient; a block, captcha or sign-in page on a 200/4xx is not
+            // something an automatic retry fixes, and treating it as `network` would
+            // make callers that retry (the server's licence queue) ask again and again.
+            HtmlResponse { status: 404, .. } => "not_found",
+            HtmlResponse { status: 500..=599, .. } => "network",
+            HtmlResponse { .. } => "internal",
             ApiRequestFailed { status_code: Some(status), .. }
             | UnexpectedStatusCode { status_code: status, .. } => match status {
                 404 => "not_found",
@@ -585,12 +613,16 @@ impl LibationError {
     /// - Timeouts
     /// - Some API failures (rate limiting will have retry_after info)
     /// - Download interruptions (can resume)
+    ///
+    /// Never true for anything [`Self::error_code`] does not call `network`; an HTML
+    /// page is retryable exactly when it is (a 5xx gateway page).
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             LibationError::NetworkError { is_transient: true, .. }
                 | LibationError::Timeout(_)
                 | LibationError::ApiRequestFailed { status_code: Some(500..=599), .. }
+                | LibationError::HtmlResponse { status: 500..=599, .. }
                 | LibationError::DownloadInterrupted
                 | LibationError::RateLimitExceeded { .. }
         )
@@ -981,5 +1013,27 @@ mod tests {
             .error_code(),
             "internal"
         );
+    }
+
+    #[test]
+    fn a_web_page_is_classified_by_its_status_and_retryable_only_when_network() {
+        let page = |status| LibationError::HtmlResponse {
+            title: Some("Robot Check".into()),
+            status,
+            endpoint: "/1.0/content/B0X/licenserequest".into(),
+        };
+        // A captcha or block page is not fixed by asking again: a caller that retries
+        // `network` failures (the server's licence queue) must not see one as such.
+        for status in [200u16, 400, 403] {
+            assert_eq!(page(status).error_code(), "internal", "HTTP {status}");
+        }
+        assert_eq!(page(404).error_code(), "not_found");
+        for status in [500u16, 502, 503] {
+            assert_eq!(page(status).error_code(), "network", "HTTP {status}");
+        }
+        for status in [200u16, 400, 403, 404, 500, 502, 503] {
+            let error = page(status);
+            assert_eq!(error.is_retryable(), error.error_code() == "network", "HTTP {status}");
+        }
     }
 }

@@ -76,8 +76,14 @@ pub struct BookMeta {
     pub series: Option<String>,
     /// As the store gives it ("1", "2.5"), never reformatted as a float.
     pub series_sequence: Option<String>,
-    /// Publisher (MP3 `publisher` tag, OPF, and the M4B `copyright` line with a year).
+    /// Publisher (MP3 `publisher` tag, OPF, the M4B's `PUBLISHER` freeform atom, and
+    /// the M4B `copyright` line with a year when `copyright` is unknown).
     pub publisher: Option<String>,
+    /// The store's copyright line (`Books.copyright`, e.g. "&#169;2024 Author (P)2025
+    /// Publisher"), written as the M4B `copyright` tag with "(P)" → "℗" and "&#169;" →
+    /// "©". Absent → synthesised from the year and publisher.
+    #[serde(default)]
+    pub copyright: Option<String>,
     /// `YYYY-MM-DD` or `YYYY`.
     pub release_date: Option<String>,
     /// Description (`description`/`comment` tags, `desc.txt`, OPF).

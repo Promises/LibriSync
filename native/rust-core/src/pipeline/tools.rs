@@ -158,6 +158,8 @@ pub(crate) struct ProbeInfo {
     pub bit_rate: Option<u64>,
     pub audio: Option<AudioStreamInfo>,
     pub chapters: Vec<Chapter>,
+    /// The container's own copyright tag (an M4B's `cprt`), when it has a non-blank one.
+    pub copyright: Option<String>,
 }
 
 impl ProbeInfo {
@@ -253,7 +255,19 @@ pub(crate) fn parse_probe_json(text: &str) -> Result<ProbeInfo, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let copyright = format
+        .get("tags")
+        .and_then(|tags| tags.as_object())
+        .and_then(|tags| {
+            tags.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("copyright"))
+                .and_then(|(_, value)| value.as_str())
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
     Ok(ProbeInfo {
+        copyright,
         format_name: format
             .get("format_name")
             .and_then(|f| f.as_str())
@@ -569,9 +583,11 @@ mod tests {
                 {"start_time": "12.500000", "end_time": "12.500000", "tags": {"title": "Empty"}},
                 {"start_time": "12.500000", "end_time": "30.000000"}
             ],
-            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30.000000", "bit_rate": "128000"}
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30.000000", "bit_rate": "128000",
+                       "tags": {"title": "T", "copyright": "(P)2019 Studio"}}
         }"#;
         let info = parse_probe_json(json).unwrap();
+        assert_eq!(info.copyright.as_deref(), Some("(P)2019 Studio"));
         assert!(info.is_mp4());
         assert!(!info.is_mp3());
         assert_eq!(info.duration_ms(), Some(30_000));

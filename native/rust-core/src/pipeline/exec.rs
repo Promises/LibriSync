@@ -150,6 +150,14 @@ fn part_url_headers(part: &DownloadPart) -> (&str, &crate::providers::Headers) {
     }
 }
 
+/// The size the plan states for a part, where it states one (an Audible AAXC licence).
+fn part_expected_len(part: &DownloadPart) -> Option<u64> {
+    match part {
+        DownloadPart::Aaxc { content_size, .. } => *content_size,
+        _ => None,
+    }
+}
+
 struct Executor<'a> {
     job: &'a PipelineJob,
     tools: &'a MediaTools,
@@ -311,7 +319,13 @@ impl Executor<'_> {
             log::info!("pipeline: part {}/{} → {}", i + 1, names.len(), target.display());
             let fetched = fetch_part(
                 self.http,
-                &PartRequest { url, headers, target: &target, part: i + 1 },
+                &PartRequest {
+                    url,
+                    headers,
+                    target: &target,
+                    part: i + 1,
+                    expected_len: part_expected_len(part),
+                },
                 &self.reporter,
                 self.cancel,
             )
@@ -426,7 +440,11 @@ impl Executor<'_> {
             chapters: inject.as_deref().map_or(ChapterSource::KeepSource, ChapterSource::File),
             cover: self.cover_arg(),
             keep_source_cover: true,
-            tags: if self.apply_tags { args::m4b_tags(&self.job.meta) } else { Vec::new() },
+            tags: if self.apply_tags {
+                args::m4b_tags(&self.job.meta, info.copyright.as_deref())
+            } else {
+                Vec::new()
+            },
             audio: AudioCodec::Copy,
             container: Container::M4b,
             segment: None,
@@ -523,7 +541,11 @@ impl Executor<'_> {
             };
             let staged = self.audio.stage(self.job.dest_dir.join(format!("{}.m4b", self.file_stem)));
             if self.apply_tags || inject.is_some() {
-                let tags = if self.apply_tags { args::m4b_tags(&self.job.meta) } else { Vec::new() };
+                let tags = if self.apply_tags {
+                    args::m4b_tags(&self.job.meta, info.copyright.as_deref())
+                } else {
+                    Vec::new()
+                };
                 let spec = OutputSpec {
                     metadata: MetaSource::KeepSource,
                     chapters: inject.as_deref().map_or(ChapterSource::KeepSource, ChapterSource::File),
@@ -550,7 +572,7 @@ impl Executor<'_> {
                     chapters: ChapterSource::KeepSource,
                     cover: self.cover_arg(),
                     keep_source_cover: true,
-                    tags: args::mp3_book_tags(&self.job.meta),
+                    tags: args::mp3_book_tags(&self.job.meta, args::Provenance::of(&self.job.plan)),
                     audio: AudioCodec::Copy,
                     container: Container::Mp3,
                     segment: None,
@@ -708,8 +730,9 @@ impl Executor<'_> {
         log::info!("pipeline: joining {} parts", paths.len());
 
         let tags = match container {
-            Container::M4b => args::m4b_tags(&self.job.meta),
-            Container::Mp3 => args::mp3_book_tags(&self.job.meta),
+            // The parts' metadata is dropped (`MetaSource::Reset`): the store's line.
+            Container::M4b => args::m4b_tags(&self.job.meta, None),
+            Container::Mp3 => args::mp3_book_tags(&self.job.meta, args::Provenance::of(&self.job.plan)),
         };
         let spec = OutputSpec {
             metadata: MetaSource::Reset,
@@ -826,7 +849,7 @@ impl Executor<'_> {
                 chapters: ChapterSource::Drop,
                 cover: self.cover_arg(),
                 keep_source_cover: false,
-                tags: args::mp3_chapter_tags(&self.job.meta, &chapter.title, n, total),
+                tags: args::mp3_chapter_tags(&self.job.meta, args::Provenance::of(&self.job.plan), &chapter.title, n, total),
                 audio,
                 container: Container::Mp3,
                 segment: Some((
@@ -975,7 +998,7 @@ impl Executor<'_> {
     /// in the same rewrite. A store's file delivered as it is gets only the identity tags.
     async fn write_identity_tags(&self) {
         let Some(identity) = self.job.meta.identity() else { return };
-        let extra = if self.apply_tags { args::m4b_extra_tags(&self.job.meta) } else { Vec::new() };
+        let extra = if self.apply_tags { args::m4b_extra_tags(&self.job.meta, args::Provenance::of(&self.job.plan)) } else { Vec::new() };
         for (temp, final_path) in self.audio.staged() {
             match super::tagging::ensure_tagged_with(self.tools, temp, &self.job.meta, &identity, &extra).await {
                 Ok(_) => {}
@@ -999,7 +1022,7 @@ mod tests {
     }
 
     fn plan(parts: Vec<DownloadPart>, join: bool) -> DownloadPlan {
-        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, chapters_from: Default::default() }
+        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, acr: None, locale: None, chapters_from: Default::default() }
     }
 
     #[test]

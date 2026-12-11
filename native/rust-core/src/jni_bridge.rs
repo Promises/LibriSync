@@ -121,6 +121,20 @@ fn result_to_json<T: Serialize>(result: crate::Result<T>) -> String {
     }
 }
 
+/// Relative path of a podcast episode's MP3: `<podcast>/<episode>/<episode>.mp3`, or
+/// `<podcast>/<episode>.mp3` for the flat patterns. Each part is one sanitised component
+/// with the same length caps as book paths (a long episode title would otherwise exceed
+/// the file system's 255-byte name limit).
+fn podcast_episode_path(podcast_title: &str, episode_name: &str, pattern: &str) -> String {
+    use crate::file::paths::sanitize_relative_components;
+    match pattern {
+        "podcast_flat_file" | "flat_file" => {
+            sanitize_relative_components(&[podcast_title], episode_name, "mp3")
+        }
+        _ => sanitize_relative_components(&[podcast_title, episode_name], episode_name, "mp3"),
+    }
+}
+
 /// Create success response JSON
 fn success_response<T: Serialize>(data: T) -> String {
     serde_json::json!({
@@ -146,6 +160,10 @@ fn error_response(error: &str) -> String {
 /// A licence refusal also carries its two flags, `throttled` and `not_entitled`, so the
 /// caller can tell "Audible is rate-limiting the account" from "this account doesn't own
 /// the title" (a Plus title without membership) without matching on the message.
+///
+/// An error that came from an HTTP response also carries `http_status` (a number), so the
+/// caller can recognise a 401 without matching on the message. The field is only added,
+/// never required: older readers ignore it, and it is absent when there is no status.
 fn error_response_coded(error: &crate::LibationError) -> String {
     let mut envelope = serde_json::json!({
         "success": false,
@@ -155,6 +173,9 @@ fn error_response_coded(error: &crate::LibationError) -> String {
     if let crate::LibationError::LicenseDenied { throttled, not_entitled, .. } = error {
         envelope["throttled"] = serde_json::Value::Bool(*throttled);
         envelope["not_entitled"] = serde_json::Value::Bool(*not_entitled);
+    }
+    if let Some(status) = error.http_status() {
+        envelope["http_status"] = serde_json::Value::from(status);
     }
     envelope.to_string()
 }
@@ -882,62 +903,6 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSyncLi
 // ============================================================================
 // These dispatch to the provider registry (crate::providers) by `provider` id,
 // so a new provider needs no new native functions. See providers/mod.rs.
-
-/// Build the sign-in cookies (`frc`, `map-md`, `sid`) for a device serial.
-///
-/// Params: `{ "device_serial": "...", "language": "en-US", "timezone_offset": "+02:00",
-/// "device_profile": { ... } }`. Returns `{ "frc": "...", "map_md": "...", "sid": "" }`.
-/// See api::signin_cookies for why these matter.
-#[no_mangle]
-pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSignInCookies(
-    mut env: JNIEnv,
-    _class: JClass,
-    params_json: JString,
-) -> jstring {
-    let params_str_result = jstring_to_string(&mut env, params_json);
-
-    let response = catch_panic(move || {
-        #[derive(Deserialize)]
-        struct Params {
-            device_serial: String,
-            #[serde(default = "default_language")]
-            language: String,
-            #[serde(default = "default_timezone")]
-            timezone_offset: String,
-            #[serde(default)]
-            device_profile: Option<crate::api::auth::DeviceProfile>,
-        }
-        fn default_language() -> String {
-            "en-US".to_string()
-        }
-        fn default_timezone() -> String {
-            "+00:00".to_string()
-        }
-
-        match (move || -> crate::Result<String> {
-            let params_str = params_str_result?;
-            let params: Params = serde_json::from_str(&params_str)
-                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
-
-            let profile = params.device_profile.unwrap_or_default();
-            let cookies = crate::api::signin_cookies::build(
-                &params.device_serial,
-                &profile,
-                &params.language,
-                &params.timezone_offset,
-            )?;
-
-            Ok(success_response(cookies))
-        })() {
-            Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
-        }
-    });
-
-    env.new_string(response)
-        .expect("Failed to create Java string")
-        .into_raw()
-}
 
 /// Log in to a provider with credential fields (password providers).
 /// Params: `{ "provider": "librofm", "fields": { "username": .., "password": .. } }`
@@ -2710,22 +2675,11 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeBuildF
                         .filter(|date| !date.trim().is_empty())
                         .unwrap_or_else(|| "0000-00-00".to_string());
                     let episode_name = format!("{} - {}", date_prefix, book.title);
-                    let podcast_folder = crate::file::paths::sanitize_path_component(&parent_title);
-                    let episode_folder = crate::file::paths::sanitize_path_component(&episode_name);
-                    let episode_file = crate::file::paths::sanitize_filename(&episode_name);
                     let podcast_pattern = params
                         .podcast_naming_pattern
                         .as_deref()
                         .unwrap_or("podcast_episode_folder");
-
-                    match podcast_pattern {
-                        "podcast_flat_file" | "flat_file" => {
-                            format!("{}/{}.mp3", podcast_folder, episode_file)
-                        }
-                        _ => {
-                            format!("{}/{}/{}.mp3", podcast_folder, episode_folder, episode_file)
-                        }
-                    }
+                    podcast_episode_path(&parent_title, &episode_name, podcast_pattern)
                 } else {
                     // Convert to AudioMetadata
                     let metadata = book.to_audio_metadata();
@@ -3142,6 +3096,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeDownlo
                     aaxc_iv: String,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     metadata: Option<BookMetadata>,
+                    /// See `nativeGetDownloadLicense`'s `throttled_fallback`.
+                    #[serde(rename = "throttledFallback")]
+                    throttled_fallback: bool,
                 }
 
                 let metadata = book_metadata.map(|b| BookMetadata {
@@ -3168,6 +3125,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeDownlo
                     aaxc_key: key_hex,
                     aaxc_iv: iv_hex,
                     metadata,
+                    throttled_fallback: license.throttled_fallback,
                 })
             })?;
 
@@ -3186,6 +3144,25 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeDownlo
 // ============================================================================
 // LICENSE FUNCTIONS
 // ============================================================================
+
+/// What `nativeGetDownloadLicense` hands Kotlin (`DownloadOrchestrator`).
+#[derive(Serialize)]
+struct LicenseInfo {
+    download_url: String,
+    total_bytes: u64,
+    drm_type: String,
+    file_type: String,
+    file_extension: String,
+    aaxc_key: String,
+    aaxc_iv: String,
+    /// Set only for the legacy AAX fallback; 8 hex chars, per account.
+    activation_bytes: String,
+    request_headers: std::collections::HashMap<String, String>,
+    /// Audible refused the AAXC licence as `CustomerThrottled` and this licence came
+    /// from the AAX fallback: usable, but the account is throttled, so licence pacing
+    /// must back off as if it had been refused (`DownloadLicense::throttled_fallback`).
+    throttled_fallback: bool,
+}
 
 /// Get download license without downloading
 ///
@@ -3209,7 +3186,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeDownlo
 ///     "total_bytes": 72000000,
 ///     "aaxc_key": "...",
 ///     "aaxc_iv": "...",
-///     "request_headers": {"User-Agent": "..."}
+///     "request_headers": {"User-Agent": "..."},
+///     "throttled_fallback": false
 ///   }
 /// }
 /// ```
@@ -3349,20 +3327,6 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                     }
                 };
 
-                #[derive(Serialize)]
-                struct LicenseInfo {
-                    download_url: String,
-                    total_bytes: u64,
-                    drm_type: String,
-                    file_type: String,
-                    file_extension: String,
-                    aaxc_key: String,
-                    aaxc_iv: String,
-                    /// Set only for the legacy AAX fallback; 8 hex chars, per account.
-                    activation_bytes: String,
-                    request_headers: std::collections::HashMap<String, String>,
-                }
-
                 Ok::<_, crate::LibationError>(LicenseInfo {
                     download_url: license.download_url,
                     total_bytes,
@@ -3373,6 +3337,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                     aaxc_iv: iv_hex,
                     activation_bytes,
                     request_headers,
+                    throttled_fallback: license.throttled_fallback,
                 })
             })?;
 
@@ -3995,7 +3960,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeUpdate
 /// ```json
 /// {
 ///   "db_path": "/data/data/.../audible.db",
-///   "account_json": "{ ... }"  // Complete account JSON
+///   "account_json": "{ ... }",  // Complete account JSON
+///   "from_sign_in": true        // optional, default false: may replace the registration
 /// }
 /// ```
 ///
@@ -4019,6 +3985,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSaveAc
         struct Params {
             db_path: String,
             account_json: String,
+            /// The user has just signed in to this account (see `save_account_from_sign_in`).
+            #[serde(default)]
+            from_sign_in: bool,
         }
 
         match (move || -> crate::Result<String> {
@@ -4039,15 +4008,25 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSaveAc
                     crate::LibationError::InvalidInput("Missing account_id".to_string())
                 })?;
 
-                // Keeps the stored tokens when they're newer than the ones given: the
-                // workers save their whole copy after `refreshAccessToken`, and a stale
-                // copy must not put an older token over a concurrent refresh's.
-                crate::storage::accounts::save_account_keeping_newer_tokens(
-                    db.pool(),
-                    account_id,
-                    &params.account_json,
-                )
-                .await?;
+                // Only a sign-in may replace the stored registration. Any other save is
+                // of a copy someone held (the workers save theirs after
+                // `refreshAccessToken`), which must not undo a later Sign In Again or
+                // put an older token over a concurrent refresh's.
+                if params.from_sign_in {
+                    crate::storage::accounts::save_account_from_sign_in(
+                        db.pool(),
+                        account_id,
+                        &params.account_json,
+                    )
+                    .await?;
+                } else {
+                    crate::storage::accounts::save_account_keeping_newer_tokens(
+                        db.pool(),
+                        account_id,
+                        &params.account_json,
+                    )
+                    .await?;
+                }
 
                 Ok(success_response(serde_json::json!({"saved": true})))
             })
@@ -4727,6 +4706,66 @@ mod tests {
         .unwrap();
         assert_eq!(other["error_code"], "auth_expired");
         assert!(other.get("not_entitled").is_none() && other.get("throttled").is_none());
+        assert!(other.get("http_status").is_none(), "no status, no field");
+    }
+
+    #[test]
+    fn an_http_error_envelope_carries_its_status() {
+        let unauthorised: serde_json::Value = serde_json::from_str(&error_response_coded(
+            &crate::LibationError::ApiRequestFailed {
+                message: "Unauthorized".into(),
+                status_code: Some(401),
+                endpoint: Some("/1.0/library".into()),
+            },
+        ))
+        .unwrap();
+        assert_eq!(unauthorised["http_status"], 401);
+        assert_eq!(unauthorised["success"], false);
+        assert!(unauthorised["error"].is_string() && unauthorised["error_code"].is_string());
+    }
+
+    #[test]
+    fn podcast_episode_paths_are_capped_and_keep_slashes_out() {
+        let long_title = format!("2026-01-02 - {}", "Episode about everything ".repeat(30));
+        for pattern in ["podcast_episode_folder", "flat_file"] {
+            let path = podcast_episode_path("Show / Name", &long_title, pattern);
+            let components: Vec<&str> = path.split('/').collect();
+            let expected = if pattern == "flat_file" { 2 } else { 3 };
+            assert_eq!(components.len(), expected, "a title's slash is no separator: {path}");
+            assert!(components.iter().all(|c| !c.is_empty() && c.len() <= 255), "{path}");
+            assert!(path.ends_with(".mp3"), "{path}");
+        }
+        assert_eq!(
+            podcast_episode_path("Show", "2026-01-02 - Pilot", "podcast_episode_folder"),
+            "Show/2026-01-02 - Pilot/2026-01-02 - Pilot.mp3"
+        );
+    }
+
+    #[test]
+    fn the_licence_envelope_carries_a_rescued_throttle() {
+        let info = LicenseInfo {
+            download_url: "https://cds.example/x.aax".into(),
+            total_bytes: 0,
+            drm_type: "Adrm".into(),
+            file_type: "aax".into(),
+            file_extension: "aax".into(),
+            aaxc_key: String::new(),
+            aaxc_iv: String::new(),
+            activation_bytes: "1a2b3c4d".into(),
+            request_headers: Default::default(),
+            throttled_fallback: true,
+        };
+        let envelope: serde_json::Value = serde_json::from_str(&success_response(info)).unwrap();
+        assert_eq!(envelope["data"]["throttled_fallback"], true, "{envelope}");
+    }
+
+    #[test]
+    fn an_undeliverable_asset_envelope_has_its_code() {
+        let envelope: serde_json::Value = serde_json::from_str(&error_response_coded(
+            &crate::LibationError::LicenseAssetUnavailable { reason: "acr:null".into() },
+        ))
+        .unwrap();
+        assert_eq!(envelope["error_code"], "license_asset_unavailable");
     }
 
     #[test]

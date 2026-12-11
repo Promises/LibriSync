@@ -114,11 +114,72 @@ where
         return Ok(None);
     };
 
+    // A number that doesn't fit is `None`, never wrapped: `as i32` turned a sentinel
+    // such as 4294967297 into a plausible-looking 1 (Libation 67b476ea). Anything too
+    // big for an i32 is past `MaxPlausibleSeriesOrder` anyway.
     match value {
-        serde_json::Value::Number(number) => Ok(number.as_i64().map(|value| value as i32)),
-        serde_json::Value::String(value) => Ok(value.parse::<i32>().ok()),
+        serde_json::Value::Number(number) => {
+            Ok(number.as_i64().and_then(|value| i32::try_from(value).ok()))
+        }
+        serde_json::Value::String(value) => Ok(value.trim().parse::<i32>().ok()),
         _ => Ok(None),
     }
+}
+
+/// An `i32` that may be missing, `null`, a numeric string or out of range: all but a
+/// usable number read as 0, rather than failing the product.
+fn i32_or_zero<'de, D>(deserializer: D) -> std::result::Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(optional_i32_from_string_or_number(deserializer)?.unwrap_or(0))
+}
+
+/// `false` for a missing, `null` or non-boolean value, rather than a failed product.
+fn bool_or_false<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(matches!(
+        Option::<serde_json::Value>::deserialize(deserializer)?,
+        Some(serde_json::Value::Bool(true))
+    ))
+}
+
+/// A product title, with the library import's `[blank title]` stand-in for a missing,
+/// `null` or blank one (Libation's `BookValidator` placeholder). A strict `String` used
+/// to drop the whole episode instead.
+fn catalog_title<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let title = optional_string_from_any(deserializer)?.unwrap_or_default();
+    Ok(if title.trim().is_empty() { crate::api::library::blank_title() } else { title })
+}
+
+fn blank_catalog_title() -> String {
+    crate::api::library::blank_title()
+}
+
+/// A `YYYY-MM-DD` date (anything after the date is ignored); `None` for anything else.
+fn lenient_date<'de, D>(deserializer: D) -> std::result::Result<Option<NaiveDate>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(optional_string_from_any(deserializer)?.and_then(|text| {
+        let text = text.trim();
+        NaiveDate::parse_from_str(text.get(..10).unwrap_or(text), "%Y-%m-%d").ok()
+    }))
+}
+
+/// An RFC 3339 timestamp; `None` for anything else.
+fn lenient_datetime<'de, D>(deserializer: D) -> std::result::Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(optional_string_from_any(deserializer)?.and_then(|text| {
+        DateTime::parse_from_rfc3339(text.trim()).ok().map(|dt| dt.with_timezone(&Utc))
+    }))
 }
 
 fn optional_i64_from_string_or_number<'de, D>(
@@ -639,7 +700,7 @@ pub struct Relationship {
     )]
     pub relationship_to_product: String,
 
-    /// Sort order for episodes
+    /// Sort order for episodes. `None` when missing or too big for an `i32` (a sentinel).
     /// Reference: ApiExtended.cs:259 - parent.Relationships[].Sort
     #[serde(
         rename = "sort",
@@ -647,6 +708,11 @@ pub struct Relationship {
         deserialize_with = "optional_i32_from_string_or_number"
     )]
     pub sort: Option<i32>,
+
+    /// Position as text ("3", "1-6"), the fallback when `sort` is unusable.
+    /// Reference: ApiExtended.cs `UsableRelationshipOrder` (Relationship.Sequence).
+    #[serde(rename = "sequence", default, deserialize_with = "optional_string_from_any")]
+    pub sequence: Option<String>,
 }
 
 /// Detailed product information from catalog
@@ -665,8 +731,8 @@ pub struct CatalogProduct {
     #[serde(rename = "asin")]
     pub asin: String,
 
-    /// Product title
-    #[serde(rename = "title")]
+    /// Product title; `[blank title]` when Audible sent none.
+    #[serde(rename = "title", default = "blank_catalog_title", deserialize_with = "catalog_title")]
     pub title: String,
 
     /// Subtitle (if any)
@@ -694,11 +760,11 @@ pub struct CatalogProduct {
     pub publisher_name: Option<String>,
 
     /// Release date
-    #[serde(rename = "release_date")]
+    #[serde(rename = "release_date", default, deserialize_with = "lenient_date")]
     pub release_date: Option<NaiveDate>,
 
-    /// Runtime in minutes
-    #[serde(rename = "runtime_length_min", default)]
+    /// Runtime in minutes (0 when missing or `null`, as upstream's `LengthInMinutes`)
+    #[serde(rename = "runtime_length_min", default, deserialize_with = "i32_or_zero")]
     pub runtime_length_min: i32,
 
     /// Content language (e.g., "english", "spanish")
@@ -741,23 +807,100 @@ pub struct CatalogProduct {
 
     /// Episode number (for podcast episodes)
     /// Reference: ApiExtended.cs:257 - child.EpisodeNumber
-    #[serde(rename = "episode_number")]
+    /// `None` when missing, not a number, or too big for an `i32` (a sentinel).
+    #[serde(
+        rename = "episode_number",
+        default,
+        deserialize_with = "optional_i32_from_string_or_number"
+    )]
     pub episode_number: Option<i32>,
 
     /// Publication date (for podcasts/episodes)
     /// Reference: ApiExtended.cs:253 - OrderBy(i => i.PublicationDateTime)
-    #[serde(rename = "publication_datetime")]
+    #[serde(rename = "publication_datetime", default, deserialize_with = "lenient_datetime")]
     pub publication_datetime: Option<DateTime<Utc>>,
 
     /// Whether this is a series parent
     /// Reference: ApiExtended.cs:103, 145 - i.IsSeriesParent
-    #[serde(rename = "is_series_parent", default)]
+    #[serde(rename = "is_series_parent", default, deserialize_with = "bool_or_false")]
     pub is_series_parent: bool,
 
     /// Whether this is an episode (podcast episode or series child)
     /// Reference: ApiExtended.cs:102, 147 - i.IsEpisodes
-    #[serde(rename = "is_episode", default)]
+    #[serde(rename = "is_episode", default, deserialize_with = "bool_or_false")]
     pub is_episode: bool,
+
+    /// Audible's delivery type ("PodcastEpisode", "PodcastSeason", "PodcastParent", ...).
+    #[serde(
+        rename = "content_delivery_type",
+        default,
+        deserialize_with = "optional_string_from_any"
+    )]
+    pub content_delivery_type: Option<String>,
+}
+
+impl CatalogProduct {
+    /// A podcast **season**: a grouping node with no audio of its own. Audible lists
+    /// seasons as children of a podcast next to its episodes; upstream keeps only
+    /// `IsSeriesParent || IsEpisodes` products, which excludes them
+    /// (ApiExtended.cs `readAllAsinsAsync`). Recognised by its delivery type, or by a
+    /// season link to its parent without an episode link (AudibleApi `Item.IsEpisodes` /
+    /// `IsSeriesParent`). A product with no relationships at all is not called a season:
+    /// a sparse episode answer looks like that too.
+    pub fn is_season(&self) -> bool {
+        if self
+            .content_delivery_type
+            .as_deref()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("PodcastSeason"))
+        {
+            return true;
+        }
+        let parent_link = |kind: &str| {
+            self.relationships.iter().any(|r| {
+                r.relationship_to_product.eq_ignore_ascii_case("parent")
+                    && r.relationship_type.eq_ignore_ascii_case(kind)
+            })
+        };
+        parent_link("season") && !parent_link("episode")
+    }
+}
+
+/// One answer of the batch catalogue request: the products that could be read, and
+/// those that arrived but could not, each as `"ASIN: reason"`.
+#[derive(Debug, Default)]
+pub struct CatalogBatch {
+    pub products: Vec<CatalogProduct>,
+    pub unreadable: Vec<String>,
+}
+
+/// Read one catalogue product (the `product` object of a single-product answer).
+pub(crate) fn parse_catalog_product(product_json: serde_json::Value) -> Result<CatalogProduct> {
+    serde_json::from_value(product_json.clone()).map_err(|e| LibationError::InvalidApiResponse {
+        message: format!("Failed to parse catalog product: {}", e),
+        response_body: Some(product_json.to_string()),
+    })
+}
+
+/// Read each product of a batch answer on its own: one unreadable product is reported
+/// with its ASIN and costs only itself.
+fn parse_catalog_products(products_json: &[serde_json::Value]) -> CatalogBatch {
+    let mut batch = CatalogBatch {
+        products: Vec::with_capacity(products_json.len()),
+        unreadable: Vec::new(),
+    };
+    for product_value in products_json {
+        match serde_json::from_value(product_value.clone()) {
+            Ok(product) => batch.products.push(product),
+            Err(e) => {
+                let asin = product_value
+                    .get("asin")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("<unknown asin>");
+                batch.unreadable.push(format!("{asin}: {e}"));
+            }
+        }
+    }
+    batch
 }
 
 // ============================================================================
@@ -798,6 +941,14 @@ impl AudibleClient {
     /// # }
     /// ```
     pub async fn get_catalog_product(&self, asin: &str) -> Result<CatalogProduct> {
+        let product_json = self.fetch_catalog_product_json(asin).await?;
+        parse_catalog_product(product_json)
+    }
+
+    /// The `product` object of a single-product catalogue answer, unparsed, so a caller
+    /// can tell "Audible did not return it" (an error here) from "it arrived but could
+    /// not be read" ([`parse_catalog_product`] failing).
+    pub(crate) async fn fetch_catalog_product_json(&self, asin: &str) -> Result<serde_json::Value> {
         let endpoint = format!("/1.0/catalog/products/{}", asin);
 
         // Include all response groups for complete product information
@@ -835,20 +986,15 @@ impl AudibleClient {
 
         // Parse response
         // The API wraps the product in a "product" field
-        let product_json =
-            response
-                .get("product")
-                .ok_or_else(|| LibationError::InvalidApiResponse {
-                    message: "Missing 'product' field in response".to_string(),
-                    response_body: Some(response.to_string()),
-                })?;
-
-        serde_json::from_value(product_json.clone()).map_err(|e| {
-            LibationError::InvalidApiResponse {
-                message: format!("Failed to parse catalog product: {}", e),
-                response_body: Some(product_json.to_string()),
+        match response {
+            serde_json::Value::Object(mut fields) if fields.contains_key("product") => {
+                Ok(fields.remove("product").unwrap_or_default())
             }
-        })
+            other => Err(LibationError::InvalidApiResponse {
+                message: "Missing 'product' field in response".to_string(),
+                response_body: Some(other.to_string()),
+            }),
+        }
     }
 
     /// Get multiple products in a single batch request
@@ -888,6 +1034,20 @@ impl AudibleClient {
         &self,
         asins: Vec<String>,
     ) -> Result<Vec<CatalogProduct>> {
+        let batch = self.get_catalog_products_batch_reporting(asins).await?;
+        for failure in &batch.unreadable {
+            log::warn!("catalogue product could not be read: {failure}");
+        }
+        Ok(batch.products)
+    }
+
+    /// [`Self::get_catalog_products_batch`], also returning the products that arrived
+    /// but could not be read (with their ASIN), so a sync can report them instead of
+    /// losing them silently.
+    pub async fn get_catalog_products_batch_reporting(
+        &self,
+        asins: Vec<String>,
+    ) -> Result<CatalogBatch> {
         // Validate batch size (max 50 per request)
         // Reference: ApiExtended.cs:24 - BatchSize = 50
         if asins.len() > crate::api::client::BATCH_SIZE {
@@ -899,7 +1059,7 @@ impl AudibleClient {
         }
 
         if asins.is_empty() {
-            return Ok(Vec::new());
+            return Ok(CatalogBatch::default());
         }
 
         let endpoint = "/1.0/catalog/products";
@@ -947,19 +1107,7 @@ impl AudibleClient {
                 response_body: Some(response.to_string()),
             })?;
 
-        // Parse each product
-        let mut products = Vec::with_capacity(products_json.len());
-        for product_value in products_json {
-            match serde_json::from_value(product_value.clone()) {
-                Ok(product) => products.push(product),
-                Err(e) => {
-                    // Log parsing error but continue with other products
-                    eprintln!("Warning: Failed to parse product in batch: {}", e);
-                }
-            }
-        }
-
-        Ok(products)
+        Ok(parse_catalog_products(products_json))
     }
 
     /// Get content metadata including chapter information

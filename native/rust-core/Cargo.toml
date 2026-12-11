@@ -42,6 +42,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # (flate2's default miniz_oxide backend): no C libraries, so it still cross-compiles
 # for Android and iOS.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Not used directly: zip's `deflate-flate2` names no backend, and this dependency (its
+# default features) is what selects the pure-Rust `miniz_oxide` one. Without it the
+# build fails with "You need to choose a zlib backend".
+flate2 = "1"
 # Logging facade for the pipeline; the host (LibriSync Server) installs the logger.
 log = "0.4"
 
@@ -62,12 +66,6 @@ chrono = { version = "0.4", features = ["serde"] }
 aes = "0.8"
 # "alloc" provides encrypt_padded_vec_mut / decrypt_padded_vec_mut.
 cbc = { version = "0.1", features = ["alloc"] }
-# Amazon's `frc` sign-in cookie: gzip -> AES-CBC -> HMAC-SHA256, keys derived from the
-# device serial with PBKDF2-SHA1. See api/signin_cookies.rs.
-hmac = "0.12"
-sha1 = "0.10"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-flate2 = "1"
 # "oid" is needed for RSA PKCS#1 v1.5 signing (Pkcs1v15Sign::new::<Sha256>), which the
 # ADP request signing in api/signing.rs uses.
 sha2 = { version = "0.10", features = ["oid"] }

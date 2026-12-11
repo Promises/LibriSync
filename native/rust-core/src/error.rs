@@ -230,6 +230,16 @@ pub enum LibationError {
         not_entitled: bool,
     },
 
+    /// Audible has the title but no asset LibriSync can download: its licence request
+    /// answers with Sable error 000307 and `acr:null` (no content reference: an
+    /// unreleased pre-order, a title Audible hasn't finished preparing, or a
+    /// Widevine-only title), or grants a licence without an offline URL. Asking again
+    /// soon fails the same way, so callers defer the title rather than retrying it.
+    /// `reason` keeps Audible's own error(s).
+    /// Reference: Libation 4bd7796f / 824ff10d (`DownloadFailureKind.AssetUnavailable`).
+    #[error("Audible has this title, but not in a format LibriSync can download yet (a pre-order not yet released, or a title only offered with Widevine DRM). {reason}")]
+    LicenseAssetUnavailable { reason: String },
+
     /// Server returned unexpected status code (maps to WebException in NetworkFileStream.cs)
     #[error("Server responded with unexpected status code: {status_code}")]
     UnexpectedStatusCode {
@@ -478,6 +488,7 @@ impl LibationError {
     /// |---|---|
     /// | `license_throttled` | Audible `CustomerThrottled`: back off the account, don't retry |
     /// | `license_denied` | any other licence refusal |
+    /// | `license_asset_unavailable` | Audible has no downloadable asset for the title yet (`acr:null`, no offline URL, Widevine-only): defer the title, don't retry soon |
     /// | `auth_expired` | the store refused the credential (refresh token rejected, device deregistered, session expired) — sign in again. From a *sign-in* call it means the sign-in itself was refused. |
     /// | `network` | transient: transport failure, timeout, interrupted download, HTTP 429 or 5xx (a 5xx web page included; a web page on any other status is `internal`) |
     /// | `not_found` | the account, record, file or remote resource (HTTP 404) does not exist |
@@ -494,6 +505,11 @@ impl LibationError {
             // back off rather than retry, which is what prolongs it.
             LicenseDenied { throttled: true, .. } => "license_throttled",
             LicenseDenied { .. } => "license_denied",
+            LicenseAssetUnavailable { .. } => "license_asset_unavailable",
+            // A missing URL with nothing saying why is not evidence that the title is
+            // undeliverable; it falls to `internal` so a request-shape bug fails loudly.
+            // `build_download_license` returns `LicenseAssetUnavailable` itself when the
+            // licence does explain it.
 
             AuthenticationFailed { .. } | TokenExpired => "auth_expired",
 
@@ -547,6 +563,20 @@ impl LibationError {
             MarketplaceClaimed { .. } => "marketplace_claimed",
 
             _ => "internal",
+        }
+    }
+
+    /// The HTTP status of the response this error came from, when it carries one
+    /// (`ApiRequestFailed`, `UnexpectedStatusCode`, `HtmlResponse`, a reqwest status
+    /// error). Lets a caller tell a 401 from other failures without matching the text.
+    pub fn http_status(&self) -> Option<u16> {
+        use LibationError::*;
+        match self {
+            ApiRequestFailed { status_code, .. } => *status_code,
+            UnexpectedStatusCode { status_code, .. } => Some(*status_code),
+            HtmlResponse { status, .. } => Some(*status),
+            ReqwestError(e) => e.status().map(|s| s.as_u16()),
+            _ => None,
         }
     }
 
@@ -736,6 +766,10 @@ impl LibationError {
             }
             LibationError::MissingOfflineUrl => {
                 "This audiobook's license doesn't support offline playback.".to_string()
+            }
+            LibationError::LicenseAssetUnavailable { .. } => {
+                "Audible has this title, but not in a format LibriSync can download yet."
+                    .to_string()
             }
             LibationError::FileSizeMismatch { expected, actual } => {
                 format!(
@@ -946,6 +980,36 @@ mod tests {
         };
         assert_eq!(throttled.error_code(), "license_throttled");
         assert_eq!(denied.error_code(), "license_denied");
+    }
+
+    #[test]
+    fn an_undeliverable_asset_has_its_own_code_and_says_so() {
+        let unavailable = LibationError::LicenseAssetUnavailable {
+            reason: "acr:null".into(),
+        };
+        assert_eq!(unavailable.error_code(), "license_asset_unavailable");
+        assert!(unavailable
+            .to_string()
+            .contains("not in a format LibriSync can download yet"));
+        assert_eq!(LibationError::MissingOfflineUrl.error_code(), "internal");
+    }
+
+    #[test]
+    fn http_status_is_reported_only_when_the_error_has_one() {
+        let api = |status| LibationError::ApiRequestFailed {
+            message: "x".into(),
+            status_code: status,
+            endpoint: None,
+        };
+        assert_eq!(api(Some(401)).http_status(), Some(401));
+        assert_eq!(api(None).http_status(), None);
+        assert_eq!(
+            LibationError::HtmlResponse { title: None, status: 403, endpoint: "/x".into() }
+                .http_status(),
+            Some(403)
+        );
+        assert_eq!(LibationError::network_error("reset", true).http_status(), None);
+        assert_eq!(LibationError::auth_failed("refused", None).http_status(), None);
     }
 
     #[test]

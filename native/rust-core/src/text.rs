@@ -65,6 +65,62 @@ pub fn html_to_plain_text_with(html: &str, paragraph_separator: &str) -> String 
         .join(paragraph_separator)
 }
 
+/// An account id as it may appear in a log, a sync report or an error message: enough to
+/// tell accounts apart, not enough to identify the person (Libation 742e58d2, 625c0f23:
+/// `Account.MaskedLogEntry`). Account ids are often email addresses (Audible, Libro.fm,
+/// Audiobooks.com) or a provider-namespaced id (`chirp:<user id>`).
+///
+/// - an email keeps only the first character of its local part and of its domain, and the
+///   top-level domain: `john.doe@example.com` → `j***@e***.com`;
+/// - a `provider:` namespace is kept and the rest masked: `chirp:12345678` → `chirp:1***8`;
+/// - anything else keeps its first and last character: `amzn1.account.XYZ` → `a***Z`
+///   (only the first, for 4 characters or fewer);
+/// - an empty or blank id is `[empty]`.
+pub fn mask_account_id(account_id: &str) -> String {
+    let id = account_id.trim();
+    if id.is_empty() {
+        return "[empty]".to_string();
+    }
+    if let Some((local, domain)) = id.rsplit_once('@') {
+        let (host, tld) = match domain.rsplit_once('.') {
+            Some((host, tld)) if !host.is_empty() && !tld.is_empty() => (host, Some(tld)),
+            _ => (domain, None),
+        };
+        let mut masked = format!("{}@{}", mask_first(local), mask_first(host));
+        if let Some(tld) = tld {
+            masked.push('.');
+            masked.push_str(tld);
+        }
+        return masked;
+    }
+    if let Some((namespace, rest)) = id.split_once(':') {
+        let is_namespace = !namespace.is_empty()
+            && namespace.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if is_namespace && !rest.is_empty() {
+            return format!("{namespace}:{}", mask_part(rest));
+        }
+    }
+    mask_part(id)
+}
+
+/// First and last character around `***`; only the first when 4 characters or fewer.
+fn mask_part(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    match chars.as_slice() {
+        [] => "***".to_string(),
+        [first, .., last] if chars.len() > 4 => format!("{first}***{last}"),
+        [first, ..] => format!("{first}***"),
+    }
+}
+
+/// The first character and `***`.
+fn mask_first(text: &str) -> String {
+    match text.chars().next() {
+        Some(first) => format!("{first}***"),
+        None => "***".to_string(),
+    }
+}
+
 /// Remove tags, leaving `\n` at block boundaries. In markup a raw line break is just
 /// whitespace; only tags break lines.
 fn strip_tags(html: &str) -> String {
@@ -311,7 +367,23 @@ fn named_entity(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_to_plain_text, html_to_plain_text_with};
+    use super::{html_to_plain_text, html_to_plain_text_with, mask_account_id};
+
+    #[test]
+    fn account_ids_are_masked() {
+        assert_eq!(mask_account_id("john.doe@example.com"), "j***@e***.com");
+        assert_eq!(mask_account_id(" Shared@Example.co.uk "), "S***@E***.uk");
+        assert_eq!(mask_account_id("a@b"), "a***@b***");
+        assert_eq!(mask_account_id("chirp:12345678"), "chirp:1***8");
+        assert_eq!(mask_account_id("chirp:42"), "chirp:4***");
+        assert_eq!(mask_account_id("amzn1.account.XYZ"), "a***Z");
+        assert_eq!(mask_account_id("acct"), "a***");
+        assert_eq!(mask_account_id("   "), "[empty]");
+        assert_eq!(mask_account_id("jöhn@exämple.de"), "j***@e***.de", "not byte-sliced");
+        for private in ["john.doe@example.com", "chirp:12345678", "amzn1.account.XYZ"] {
+            assert!(!mask_account_id(private).contains(&private[1..private.len() - 1]));
+        }
+    }
 
     #[test]
     fn audible_paragraphs_become_lines() {

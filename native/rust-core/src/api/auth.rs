@@ -932,11 +932,16 @@ impl Locale {
 
     /// The Amazon domain this marketplace signs in and registers against, e.g.
     /// `amazon.co.uk` for `uk`. Sign-in (`www.`), registration and token refresh
-    /// (`api.`) all live on it. Unknown country codes fall back to `amazon.com`.
+    /// (`api.`) all live on it. The country code is read through [`Locale::canonical_code`]
+    /// (any case, `gb`, the marketplace's name).
+    ///
+    /// Fails closed: an unknown marketplace is an error, never the US store's domain
+    /// (AudibleApi 1f3e1f8). Sending a non-US account's credentials to amazon.com
+    /// registers or refreshes against the wrong identity domain.
     ///
     /// Reference: mkb79/Audible `localization.py` (`LOCALE_TEMPLATES[...]["domain"]`).
-    pub fn amazon_domain(&self) -> &'static str {
-        match self.country_code.as_str() {
+    pub fn amazon_domain(&self) -> Result<&'static str> {
+        Ok(match self.canonical()? {
             "us" => "amazon.com",
             "uk" => "amazon.co.uk",
             "de" => "amazon.de",
@@ -948,8 +953,37 @@ impl Locale {
             "in" => "amazon.in",
             "jp" => "amazon.co.jp",
             "br" => "amazon.com.br",
-            _ => "amazon.com",
-        }
+            other => unreachable!("canonical_code returned {other:?}, which has no Amazon domain"),
+        })
+    }
+
+    /// The Amazon marketplace id sign-in asks for (`marketPlaceId`). Fails closed like
+    /// [`Locale::amazon_domain`].
+    pub fn amazon_marketplace_id(&self) -> Result<&'static str> {
+        Ok(match self.canonical()? {
+            "us" => "AF2M0KC94RCEA",
+            "uk" => "A2I9A3Q2GNFNGQ",
+            "de" => "AN7V1F1VY261K",
+            "fr" => "A2728XDNODOQ8T",
+            "ca" => "A2CQZ5RBY40XE",
+            "au" => "AN7EY7DTAW63G",
+            "it" => "A2N7FU2W2BU2ZC",
+            "es" => "ALMIKO4SZCSAR",
+            "in" => "AJO3FBRUE6J4S",
+            "jp" => "A1QAP3MOU4173J",
+            "br" => "A10J1VAYUDTYRN",
+            other => unreachable!("canonical_code returned {other:?}, which has no marketplace id"),
+        })
+    }
+
+    /// This locale's canonical country code, or an error naming the unknown one.
+    fn canonical(&self) -> Result<&'static str> {
+        Self::canonical_code(&self.country_code).ok_or_else(|| {
+            LibationError::InvalidInput(format!(
+                "Unknown Audible marketplace {:?}; refusing to fall back to the US store",
+                self.country_code
+            ))
+        })
     }
 
     /// Get the OAuth URL for this locale
@@ -1188,7 +1222,7 @@ pub fn generate_authorization_url(
     let client_id = format!("device:{}", serial_and_type);
 
     // Amazon login domain varies by region
-    let amazon_domain = locale.amazon_domain();
+    let amazon_domain = locale.amazon_domain()?;
 
     // Build authorization URL
     let mut url = Url::parse(&format!("https://www.{}/ap/signin", amazon_domain))
@@ -1240,22 +1274,9 @@ pub fn generate_authorization_url(
             "http://specs.openid.net/extensions/pape/1.0",
         );
 
-        // Marketplace ID (locale-specific)
-        let marketplace_id = match locale.country_code.as_str() {
-            "us" => "AF2M0KC94RCEA",
-            "uk" => "A2I9A3Q2GNFNGQ",
-            "de" => "AN7V1F1VY261K",
-            "fr" => "A2728XDNODOQ8T",
-            "ca" => "A2CQZ5RBY40XE",
-            "au" => "AN7EY7DTAW63G",
-            "it" => "A2N7FU2W2BU2ZC",
-            "es" => "ALMIKO4SZCSAR",
-            "in" => "AJO3FBRUE6J4S",
-            "jp" => "A1QAP3MOU4173J",
-            "br" => "A10J1VAYUDTYRN",
-            _ => "AF2M0KC94RCEA", // Default to US
-        };
-        query.append_pair("marketPlaceId", marketplace_id);
+        // Marketplace ID (locale-specific; an unknown locale already failed above, at
+        // amazon_domain)
+        query.append_pair("marketPlaceId", locale.amazon_marketplace_id()?);
 
         // OAuth scope and state
         query.append_pair("openid.oa2.scope", config.scope);
@@ -1519,7 +1540,7 @@ pub async fn exchange_authorization_code_as(
         .map(|b| format!("{:02x}", b)) // lowercase hex!
         .collect::<String>();
 
-    let amazon_domain = locale.amazon_domain();
+    let amazon_domain = locale.amazon_domain()?;
     let register_url = format!("https://api.{}/auth/register", amazon_domain);
 
     let auth = RegistrationAuth::AuthorizationCode {
@@ -1838,7 +1859,8 @@ pub async fn refresh_access_token(
         });
     }
 
-    let token_url = token_refresh_url(locale, device_serial);
+    let token_url = token_refresh_url(locale, device_serial)?;
+    let auth_domain = locale.amazon_domain()?;
 
     let mut form_data = StdHashMap::new();
     form_data.insert("app_name".to_string(), "Audible".to_string());
@@ -1862,7 +1884,7 @@ pub async fn refresh_access_token(
         // the registration host, which is the host this request goes to.
         .header(
             "x-amzn-identity-auth-domain",
-            format!("api.{}", locale.amazon_domain()),
+            format!("api.{auth_domain}"),
         )
         .form(&form_data)
         .send()
@@ -1927,13 +1949,13 @@ pub async fn refresh_access_token(
 const TOKEN_REFRESH_TIMEOUT_SECS: u64 = 30;
 
 /// `https://api.amazon.{tld}/auth/token` for this marketplace.
-fn token_refresh_url(locale: &Locale, device_serial: &str) -> String {
+fn token_refresh_url(locale: &Locale, device_serial: &str) -> Result<String> {
     #[cfg(test)]
     if let Some(url) = test_token_url::get(device_serial) {
-        return url;
+        return Ok(url);
     }
     let _ = device_serial;
-    format!("https://api.{}/auth/token", locale.amazon_domain())
+    Ok(format!("https://api.{}/auth/token", locale.amazon_domain()?))
 }
 
 /// Tests point one device serial's token refreshes at a local server. Keyed by serial so
@@ -2217,7 +2239,7 @@ pub(crate) async fn persist_refreshed_tokens(
             if stored_serial != Some(identity.device_serial_number.as_str()) {
                 eprintln!(
                     "Not saving refreshed tokens for '{}': the stored account was signed in again on another device",
-                    account_id
+                    crate::text::mask_account_id(account_id)
                 );
                 return Ok(());
             }
@@ -2234,7 +2256,7 @@ pub(crate) async fn persist_refreshed_tokens(
         // account of this login already scans. The refresh itself succeeded; the tokens
         // live on in the caller's account.
         Err(e @ LibationError::MarketplaceClaimed { .. }) => {
-            log::warn!("Refreshed tokens for '{account_id}' not saved: {e}");
+            log::warn!("Refreshed tokens for '{}' not saved: {e}", crate::text::mask_account_id(account_id));
             Ok(())
         }
         result => result,
@@ -2331,12 +2353,13 @@ pub async fn ensure_stored_account_token(
 
     let stored = get_account(pool, account_id)
         .await?
-        .ok_or_else(|| LibationError::AccountNotFound(account_id.to_string()))?;
+        .ok_or_else(|| LibationError::AccountNotFound(crate::text::mask_account_id(account_id)))?;
     let value: serde_json::Value = serde_json::from_str(&stored)?;
     let provider = value["provider"].as_str().unwrap_or("audible");
     if provider != "audible" {
         return Err(LibationError::InvalidInput(format!(
-            "Account '{account_id}' is a {provider} account; only Audible tokens are refreshed here"
+            "Account '{}' is a {provider} account; only Audible tokens are refreshed here",
+            crate::text::mask_account_id(account_id)
         )));
     }
 
@@ -2352,7 +2375,7 @@ pub async fn ensure_stored_account_token(
     let row_id = value["account_id"].as_str().unwrap_or(account_id);
     get_account(pool, row_id)
         .await?
-        .ok_or_else(|| LibationError::AccountNotFound(account_id.to_string()))
+        .ok_or_else(|| LibationError::AccountNotFound(crate::text::mask_account_id(account_id)))
 }
 
 async fn ensure_valid_token_within(
@@ -2376,7 +2399,7 @@ async fn ensure_valid_token_within(
     if !expiring(&identity.access_token) {
         eprintln!(
             "✓ Access token for account '{}' is still valid (expires in {} minutes)",
-            account.account_id,
+            crate::text::mask_account_id(&account.account_id),
             (identity.access_token.expires_at - Utc::now()).num_minutes()
         );
         return Ok(account_json.to_string());
@@ -2384,7 +2407,7 @@ async fn ensure_valid_token_within(
 
     eprintln!(
         "🔄 Access token for account '{}' is expiring soon (expires: {}). Refreshing...",
-        account.account_id,
+        crate::text::mask_account_id(&account.account_id),
         identity.access_token.expires_at.to_rfc3339(),
     );
 
@@ -2399,7 +2422,7 @@ async fn ensure_valid_token_within(
 
     eprintln!(
         "✅ Access token refreshed for account '{}'. New expiry: {}",
-        account.account_id,
+        crate::text::mask_account_id(&account.account_id),
         identity.access_token.expires_at.to_rfc3339()
     );
 
@@ -2590,17 +2613,46 @@ fn activation_bytes_from_blob(device_license: &[u8], status: u16) -> Result<Stri
     Ok(format!("{:08x}", act_bytes))
 }
 
-/// Deregister a device from Audible
+/// Deregister this account's device registration (the one its access token belongs to)
+/// from the Amazon account, so it stops counting as a registered device.
 ///
-/// This removes the device registration from the user's Audible account.
-/// The device will no longer be able to make authenticated API calls.
+/// `POST https://api.amazon.{tld}/auth/deregister` with the access token as bearer, the
+/// identity's cookies, and `x-amzn-identity-auth-domain` naming the registration host.
+/// Port of AudibleApi `Authorize.DeregisterAsync` / `buildDeregisterRequest`
+/// (`Authorization/Authorize.cs:91-95`), with one deliberate difference: the body sends
+/// `deregister_all_existing_accounts: false`. Upstream sends `true`, which signs out
+/// **every** device on the Amazon account (the user's phones and Kindles included);
+/// LibriSync only ever means to drop its own registration.
 ///
-/// # Arguments
-/// * `account` - The account to deregister
+/// **Best-effort, and unverified live:** the request shape follows the reference, but
+/// this endpoint has not been exercised against Amazon with `false` yet (2026-12-11).
+/// The previous implementation (`DELETE https://api.audible.{tld}/1.0/devices/{serial}`)
+/// was used by no reference client. Sign-out must not depend on it: a failure here
+/// leaves the registration on the Amazon account, nothing worse.
+///
+/// It sends the access token exactly as stored and never refreshes it, so an expired
+/// token is simply refused. A caller that wants it to succeed should refresh the token
+/// first (`ensure_stored_account_token` / `ensure_valid_token`).
 ///
 /// # Errors
-/// Returns error if deregistration fails
+/// `AuthenticationFailed` without an identity; `InvalidInput` for an unknown
+/// marketplace; `NetworkError` when Amazon can't be reached; `ApiRequestFailed` when it
+/// answers anything but 200 (the reference treats only 200 as success).
 pub async fn deregister_device(account: &Account) -> Result<()> {
+    let locale = &account
+        .identity
+        .as_ref()
+        .ok_or_else(|| LibationError::AuthenticationFailed {
+            message: "No identity tokens for deregistration".to_string(),
+            account_id: Some(account.account_id.clone()),
+        })?
+        .locale;
+    let base = format!("https://api.{}", locale.amazon_domain()?);
+    deregister_device_at(&base, account).await
+}
+
+/// [`deregister_device`] against `api_base` (tests point it at a local server).
+async fn deregister_device_at(api_base: &str, account: &Account) -> Result<()> {
     let identity =
         account
             .identity
@@ -2609,36 +2661,57 @@ pub async fn deregister_device(account: &Account) -> Result<()> {
                 message: "No identity tokens for deregistration".to_string(),
                 account_id: Some(account.account_id.clone()),
             })?;
+    let auth_domain = format!("api.{}", identity.locale.amazon_domain()?);
 
-    let api_url = format!(
-        "https://api.{}/1.0/devices/{}",
-        identity.locale.domain, identity.device_serial_number
-    );
-
-    let client = reqwest::Client::new();
-    let response = client
-        .delete(&api_url)
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TOKEN_REFRESH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| LibationError::InternalError(format!("HTTP client: {e}")))?;
+    let mut request = client
+        .post(format!("{api_base}/auth/deregister"))
+        .header("Accept", "application/json")
+        .header("Accept-Charset", "utf-8")
+        .header("Accept-Language", "en_US")
+        .header("x-amzn-identity-auth-domain", &auth_domain)
+        .header(
+            "User-Agent",
+            crate::client_profiles::current().audible_api_user_agent,
+        )
         .header(
             "Authorization",
             format!("Bearer {}", identity.access_token.token),
         )
+        .json(&serde_json::json!({ "deregister_all_existing_accounts": false }));
+    if !identity.cookies.is_empty() {
+        let mut cookies: Vec<_> = identity.cookies.iter().collect();
+        cookies.sort();
+        let header = cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        request = request.header("Cookie", header);
+    }
+
+    let response = request
         .send()
         .await
         .map_err(|e| LibationError::NetworkError {
-            message: format!("Device deregistration request failed: {}", e),
-            is_transient: false,
+            message: format!("Device deregistration request failed: {}", e.without_url()),
+            is_transient: true,
         })?;
 
-    if !response.status().is_success() {
-        let status = response.status();
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
         let error_body = response.text().await.unwrap_or_default();
         return Err(LibationError::ApiRequestFailed {
             message: format!(
-                "Device deregistration failed (status {}): {}",
-                status, error_body
+                "Device deregistration failed (HTTP {}): {}",
+                status,
+                error_body.chars().take(300).collect::<String>()
             ),
             status_code: Some(status.as_u16()),
-            endpoint: Some("/1.0/devices/...".to_string()),
+            endpoint: Some("/auth/deregister".to_string()),
         });
     }
 
@@ -3011,7 +3084,7 @@ mod tests {
 
     #[test]
     fn amazon_domain_covers_every_locale() {
-        let domains: Vec<_> = Locale::all().iter().map(|l| l.amazon_domain()).collect();
+        let domains: Vec<_> = Locale::all().iter().map(|l| l.amazon_domain().unwrap()).collect();
         assert_eq!(
             domains,
             [
@@ -3028,8 +3101,34 @@ mod tests {
                 "amazon.com.br"
             ]
         );
+        // Fail closed: an unknown marketplace is an error, never the US store.
         let unknown = Locale::new("xx".into(), "audible.xx".into(), "X".into(), true);
-        assert_eq!(unknown.amazon_domain(), "amazon.com");
+        assert!(unknown.amazon_domain().is_err());
+        assert!(unknown.amazon_marketplace_id().is_err());
+    }
+
+    /// Accounts stored with an upper-case code, the marketplace's name or `gb` still
+    /// resolve — they used to fall to the US store (lower-case match only).
+    #[test]
+    fn stored_locales_in_any_spelling_resolve_to_their_own_store() {
+        let spelled = |code: &str| Locale::new(code.into(), "audible.co.uk".into(), "UK".into(), true);
+        for code in ["uk", "UK", "gb", "United Kingdom", " uk "] {
+            assert_eq!(spelled(code).amazon_domain().unwrap(), "amazon.co.uk", "{code:?}");
+            assert_eq!(spelled(code).amazon_marketplace_id().unwrap(), "A2I9A3Q2GNFNGQ", "{code:?}");
+        }
+        for locale in Locale::all() {
+            assert!(locale.amazon_marketplace_id().is_ok(), "{}", locale.country_code);
+        }
+        assert_eq!(Locale::us().amazon_marketplace_id().unwrap(), "AF2M0KC94RCEA");
+    }
+
+    #[tokio::test]
+    async fn token_refresh_for_an_unknown_marketplace_sends_nothing() {
+        let unknown = Locale::new("xx".into(), "audible.xx".into(), "X".into(), true);
+        let error = refresh_access_token(&unknown, "Atnr|x", "serial-unknown-locale")
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), "invalid_input", "{error:?}");
     }
 
     /// The browser flow's registration body, unchanged by the move into the shared
@@ -3856,6 +3955,11 @@ mod tests {
         .unwrap();
         let other = ensure_stored_account_token(db.pool(), "l@example.com", 60).await.unwrap_err();
         assert_eq!(other.error_code(), "invalid_input");
+        assert!(!other.to_string().contains("l@example.com"), "{other}");
+        let unknown = ensure_stored_account_token(db.pool(), "nobody@example.com", 60)
+            .await
+            .unwrap_err();
+        assert!(!unknown.to_string().contains("nobody@example.com"), "{unknown}");
     }
 
     #[tokio::test]
@@ -3866,5 +3970,55 @@ mod tests {
         stored_expired_account(&db, "stored-refused", &url).await;
         let error = ensure_stored_account_token(db.pool(), "stored-refused", 60).await.unwrap_err();
         assert_eq!(error.error_code(), "auth_expired");
+    }
+
+    #[test]
+    fn logged_account_ids_do_not_show_the_email() {
+        let masked = crate::text::mask_account_id("someone@example.com");
+        assert!(!masked.contains("someone") && !masked.contains("example"), "{masked}");
+        assert_eq!(masked, "s***@e***.com");
+        assert_eq!(crate::text::mask_account_id(""), "[empty]");
+    }
+
+    /// The reference's request (`Authorize.buildDeregisterRequest`), except that only
+    /// this registration is dropped: `deregister_all_existing_accounts` is false.
+    #[tokio::test]
+    async fn deregister_posts_the_reference_request_for_this_device_only() {
+        use crate::api::client::test_support::{account, json, path, serve};
+        let (url, seen) = serve(|_| json(200, "{}")).await;
+        let mut acct = account("dereg", "Atna|dereg", 3600);
+        acct.identity
+            .as_mut()
+            .unwrap()
+            .cookies
+            .insert("session-id".into(), "123".into());
+
+        deregister_device_at(&url, &acct).await.unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.starts_with("POST "), "{request}");
+        assert_eq!(path(request), "/auth/deregister");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer atna|dereg"), "{request}");
+        assert!(lower.contains("x-amzn-identity-auth-domain: api.amazon.com"), "{request}");
+        assert!(lower.contains("cookie: session-id=123"), "{request}");
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, serde_json::json!({ "deregister_all_existing_accounts": false }));
+    }
+
+    #[tokio::test]
+    async fn deregister_fails_on_anything_but_200() {
+        use crate::api::client::test_support::{account, json, serve};
+        let (url, _seen) = serve(|_| json(204, "")).await;
+        let error = deregister_device_at(&url, &account("dereg-204", "Atna|x", 3600))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, LibationError::ApiRequestFailed { status_code: Some(204), .. }),
+            "{error:?}"
+        );
     }
 }

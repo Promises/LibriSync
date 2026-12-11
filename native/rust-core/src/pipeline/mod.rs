@@ -76,12 +76,13 @@ pub struct BookMeta {
     pub series: Option<String>,
     /// As the store gives it ("1", "2.5"), never reformatted as a float.
     pub series_sequence: Option<String>,
-    /// Publisher (MP3 `publisher` tag, OPF, the M4B's `PUBLISHER` freeform atom, and
-    /// the M4B `copyright` line with a year when `copyright` is unknown).
+    /// Publisher (MP3 `publisher` tag, OPF, the M4B's `PUBLISHER` freeform atom).
     pub publisher: Option<String>,
     /// The store's copyright line (`Books.copyright`, e.g. "&#169;2024 Author (P)2025
     /// Publisher"), written as the M4B `copyright` tag with "(P)" → "℗" and "&#169;" →
-    /// "©". Absent → synthesised from the year and publisher.
+    /// "©". Only a fallback: a source file's own `cprt` wins (Libation 178b7ee1,
+    /// `tags.Copyright ??= book.Copyright`) and is normalised the same way. Joined parts
+    /// have their metadata dropped, so a join gets this line.
     #[serde(default)]
     pub copyright: Option<String>,
     /// `YYYY-MM-DD` or `YYYY`.

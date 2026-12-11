@@ -133,6 +133,12 @@ pub enum DownloadPart {
         key: String,
         iv: String,
         filename: String,
+        /// The file's size as the licence states it (`content_size_in_bytes`). Only
+        /// consulted when the CDN announces no length of its own (a `200` without
+        /// `Content-Length`, a `Content-Range` total of `*`): the download then counts
+        /// as complete only at exactly this size. Absent in older plans.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_size: Option<u64>,
     },
     /// Legacy AAX — download, then FFmpeg-decrypt with per-account `activation_bytes`
     /// (no IV). Produced by the CDE fallback when Audible refuses a download licence.
@@ -209,6 +215,17 @@ pub struct DownloadPlan {
     /// throttled even though this plan is usable.
     #[serde(default)]
     pub licence_throttled: bool,
+    /// Audible's content reference id (`acr`) of the recording the licence grants,
+    /// written into the files as `AUDIBLE_ACR` (Libation 7dfdc068). With one account
+    /// spanning several stores, it and [`DownloadPlan::locale`] are what tell which
+    /// recording and store a file came from. `None` for other providers and the AAX
+    /// fallback (whose metadata describes Audible's default version, not the file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acr: Option<String>,
+    /// Country code of the Audible store that granted the licence (`us`, `uk`, …),
+    /// written as `AUDIBLE_LOCALE`. `None` for other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 /// The behaviour every audiobook provider implements. Not object-safe (async
@@ -343,11 +360,29 @@ mod tests {
             key: "abcd".into(),
             iv: "ef01".into(),
             filename: "B01.aaxc".into(),
+            content_size: None,
         };
         let json = serde_json::to_value(&part).unwrap();
         assert_eq!(json["kind"], "aaxc");
+        assert!(json.get("content_size").is_none(), "absent stays absent: {json}");
         let round: DownloadPart = serde_json::from_value(json).unwrap();
-        matches!(round, DownloadPart::Aaxc { .. });
+        assert!(matches!(round, DownloadPart::Aaxc { content_size: None, .. }));
+
+        // A plan from before the size existed reads as unknown; one with it keeps it.
+        let sized: DownloadPart = serde_json::from_value(serde_json::json!({
+            "kind": "aaxc", "url": "u", "key": "k", "iv": "i", "filename": "f",
+            "content_size": 47816210u64
+        }))
+        .unwrap();
+        assert!(matches!(sized, DownloadPart::Aaxc { content_size: Some(47_816_210), .. }));
+    }
+
+    #[test]
+    fn plans_without_recording_fields_still_parse() {
+        let plan: DownloadPlan = serde_json::from_value(serde_json::json!({ "parts": [] })).unwrap();
+        assert_eq!((&plan.acr, &plan.locale), (&None, &None));
+        let json = serde_json::to_value(&plan).unwrap();
+        assert!(json.get("acr").is_none() && json.get("locale").is_none(), "{json}");
     }
 
     #[test]

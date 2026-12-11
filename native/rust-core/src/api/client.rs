@@ -223,8 +223,12 @@ pub struct ClientConfig {
     pub enable_cookies: bool,
 }
 
-/// `x-device-type-id`: the device type we register as (see api::auth). The official app
-/// presents it on every request; we registered with it and then never mentioned it again.
+/// `x-device-type-id`: the *Android* device type (`A10KISP2GWF0E4`). This is **not** the
+/// device type LibriSync registers as: registration is the iPhone type `A2CZJZGLK2JJVM`
+/// (app 4.60, see api::auth). The header was added when we registered as Android and was
+/// never updated when registration moved to iPhone — the known inconsistency described in
+/// CLAUDE.md ("Known Audible inconsistency"). Licences were verified working in this state,
+/// so it is left alone rather than changed blind.
 const DEVICE_TYPE_ID: &str = "A10KISP2GWF0E4";
 
 /// `x-adp-sw`: the app build number the official client reports.
@@ -864,6 +868,23 @@ impl AudibleClient {
         T: serde::de::DeserializeOwned,
         B: Serialize,
     {
+        self.post_once_keeping_error_body(endpoint, body)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::post_once`], also handing back the body of an HTTP error status, for a
+    /// caller that reads structure from it (the licence request: a 4xx can carry the same
+    /// `license_denial_reasons` a 200 does).
+    pub(crate) async fn post_once_keeping_error_body<T, B>(
+        &self,
+        endpoint: &str,
+        body: B,
+    ) -> std::result::Result<T, OnceFailure>
+    where
+        T: serde::de::DeserializeOwned,
+        B: Serialize,
+    {
         let url = format!("{}{}", self.base_url, endpoint);
         let headers = self.build_auth_headers(AuthMode::Bearer).await?;
         let _permit = self.semaphore.acquire().await.map_err(|e| {
@@ -881,19 +902,21 @@ impl AudibleClient {
                 .await
             {
                 Ok(response) if !response.status().is_success() => {
-                    return self.handle_error_response(response).await;
+                    let (error, error_body) = self.error_and_body(response).await;
+                    return Err(OnceFailure { error, error_body: Some(error_body) });
                 }
                 Ok(response) => {
                     let status = response.status().as_u16();
                     return match response.text().await {
-                        Ok(text) => parse_json_body(&text, status, endpoint, false),
+                        Ok(text) => Ok(parse_json_body(&text, status, endpoint, false)?),
                         Err(e) => Err(LibationError::NetworkError {
                             message: format!(
                                 "Audible answered {endpoint} (HTTP {status}) but the response broke off: {e}. \
                                  Not sent again: Audible has already counted the request."
                             ),
                             is_transient: true,
-                        }),
+                        }
+                        .into()),
                     };
                 }
                 Err(e) if request_never_left(&e) => e.to_string(),
@@ -903,7 +926,8 @@ impl AudibleClient {
                     return Err(LibationError::NetworkError {
                         message: format!("Request to {endpoint} failed: {e}"),
                         is_transient: e.is_timeout() || e.is_request() || e.is_body(),
-                    });
+                    }
+                    .into());
                 }
             };
 
@@ -914,7 +938,8 @@ impl AudibleClient {
                         attempt + 1
                     ),
                     is_transient: true,
-                });
+                }
+                .into());
             }
             attempt += 1;
             eprintln!(
@@ -1236,6 +1261,11 @@ impl AudibleClient {
 
     /// Handle error HTTP response
     async fn handle_error_response<T>(&self, response: Response) -> Result<T> {
+        Err(self.error_and_body(response).await.0)
+    }
+
+    /// The error for an HTTP error status, and the body it came with.
+    async fn error_and_body(&self, response: Response) -> (LibationError, String) {
         let status = response.status().as_u16();
         let url = response.url().clone();
         let error_body = response.text().await.unwrap_or_default();
@@ -1245,15 +1275,16 @@ impl AudibleClient {
         // again" and "throttled"), so a web page there only improves the message.
         if !matches!(status, 401 | 429) {
             if let Some(page) = html_page_error(&error_body, status, url.path()) {
-                return Err(page);
+                return (page, error_body);
             }
         }
 
-        Err(LibationError::api_failed(
+        let error = LibationError::api_failed(
             format!("API request failed: {}", body_summary(&error_body)),
             Some(status),
             Some(endpoint),
-        ))
+        );
+        (error, error_body)
     }
 
     /// Check if a network error is retryable
@@ -1344,7 +1375,10 @@ impl AudibleClient {
             )
             .await
             {
-                eprintln!("Could not save refreshed tokens for '{account_id}': {e}");
+                eprintln!(
+                    "Could not save refreshed tokens for '{}': {e}",
+                    crate::text::mask_account_id(&account_id)
+                );
             }
         }
 
@@ -1432,6 +1466,19 @@ where
             response_body: Some(text.to_string()),
         }
     })
+}
+
+/// A failed [`AudibleClient::post_once_keeping_error_body`]: the error `post_once`
+/// returns, plus the response body when the failure was an HTTP error status.
+pub(crate) struct OnceFailure {
+    pub(crate) error: LibationError,
+    pub(crate) error_body: Option<String>,
+}
+
+impl From<LibationError> for OnceFailure {
+    fn from(error: LibationError) -> Self {
+        OnceFailure { error, error_body: None }
+    }
 }
 
 /// The top-level fields Audible's JSON error messages carry. Everything else in the body

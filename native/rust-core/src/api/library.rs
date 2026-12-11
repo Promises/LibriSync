@@ -626,9 +626,7 @@ fn catalog_episode_number(
                 .relationships
                 .iter()
                 .find(|r| r.asin == parent_asin)
-                .and_then(|r| r.sort)
-                .map(i64::from)
-                .filter(|n| is_plausible_series_order(*n))
+                .and_then(|r| relationship_order(r.sort.map(i64::from), r.sequence.as_deref()))
         })
         .or_else(|| {
             product
@@ -640,8 +638,26 @@ fn catalog_episode_number(
         })
 }
 
-fn blank_title() -> String {
+pub(crate) fn blank_title() -> String {
     "[blank title]".to_string()
+}
+
+/// A language as upstream stores it: trimmed, first letter upper case ("english" →
+/// "English"); `None` when blank. Reference: DataLayer/EfClasses/Book.cs
+/// `UpdateBookDetails` (`language?.Trim().FirstCharToUpper()`).
+fn normalize_language(language: Option<&str>) -> Option<String> {
+    let language = language?.trim();
+    let mut chars = language.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
+}
+
+/// A relationship's position as an episode number: its sort when plausible, else its
+/// sequence when that is a plausible bare integer. Reference: ApiExtended.cs
+/// `UsableRelationshipOrder`.
+fn relationship_order(sort: Option<i64>, sequence: Option<&str>) -> Option<i64> {
+    sort.filter(|n| is_plausible_series_order(*n))
+        .or_else(|| sequence.and_then(plausible_integer))
 }
 
 /// Codec information
@@ -881,6 +897,91 @@ impl LibraryItem {
     }
 }
 
+impl LibraryItem {
+    /// The episodes a podcast parent lists: its `child` relationships of type
+    /// `episode`. Seasons are children too, but grouping nodes with no audio, so they
+    /// are left out, as upstream fetches only `Child` + `Episode`
+    /// (ApiExtended.cs `getItemsAsync`, Libation 8f56046a).
+    fn episode_children(&self) -> Vec<&Relationship> {
+        self.relationships
+            .iter()
+            .flatten()
+            .filter(|r| {
+                relation_is(&r.relationship_to_product, "child")
+                    && relation_is(&r.relationship_type, "episode")
+                    && !r.asin.is_empty()
+            })
+            .collect()
+    }
+}
+
+impl LibraryItem {
+    /// The ASINs of the season nodes a podcast parent lists: `child` relationships of
+    /// type `season`.
+    fn season_children(&self) -> HashSet<String> {
+        self.relationships
+            .iter()
+            .flatten()
+            .filter(|r| {
+                relation_is(&r.relationship_to_product, "child")
+                    && relation_is(&r.relationship_type, "season")
+                    && !r.asin.is_empty()
+            })
+            .map(|r| r.asin.clone())
+            .collect()
+    }
+}
+
+/// Delete the season rows older versions imported as episodes of `parent_asin`, and
+/// return their ASINs. Only a row whose ASIN Audible lists as one of this parent's
+/// `seasons`, stored as an episode of it, with no length, no download task of any kind,
+/// and not marked downloaded (`UserDefinedItems.book_status` = Liberated). Idempotent:
+/// once they are gone it finds nothing.
+async fn delete_imported_season_rows(
+    pool: &sqlx::SqlitePool,
+    parent_asin: &str,
+    seasons: &HashSet<String>,
+) -> Result<Vec<String>> {
+    if seasons.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT b.book_id, b.audible_product_id
+        FROM Books b
+        WHERE b.origin_asin = ? AND b.content_type = ? AND b.audible_product_id != ?
+          AND b.length_in_minutes <= 0
+          AND NOT EXISTS (SELECT 1 FROM DownloadTasks t WHERE t.asin = b.audible_product_id)
+          AND NOT EXISTS (SELECT 1 FROM UserDefinedItems u
+                          WHERE u.book_id = b.book_id AND u.book_status = ?)
+        "#,
+    )
+    .bind(parent_asin)
+    .bind(ContentType::Episode as i32)
+    .bind(parent_asin)
+    .bind(crate::storage::models::LiberatedStatus::Liberated as i32)
+    .fetch_all(pool)
+    .await?;
+
+    let mut deleted = Vec::new();
+    for (book_id, asin) in rows {
+        if seasons.contains(&asin) {
+            crate::storage::queries::delete_book(pool, book_id).await?;
+            deleted.push(asin);
+        }
+    }
+    Ok(deleted)
+}
+
+fn season_rows_note(parent_asin: &str, deleted: &[String]) -> String {
+    format!(
+        "Podcast {parent_asin}: removed {} season node(s) an older version stored as \
+         episodes: {}",
+        deleted.len(),
+        deleted.join(", ")
+    )
+}
+
 fn relation_is(value: &Option<String>, expected: &str) -> bool {
     value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(expected))
 }
@@ -1088,8 +1189,9 @@ impl AudibleClient {
         let winners = tie_break_stores(&fetched, Utc::now());
 
         // A fresh generation, so the per-link tie-break in `upsert_library_book` only
-        // compares links this sync wrote.
-        crate::storage::queries::begin_paged_sync(db.pool(), &account.account_id).await?;
+        // compares links this sync wrote, and so absent marking can tell what it saw.
+        let generation =
+            crate::storage::queries::begin_paged_sync(db.pool(), &account.account_id).await?;
 
         let mut outcome = ImportOutcome::default();
         for (index, store) in stores.iter().enumerate() {
@@ -1117,11 +1219,25 @@ impl AudibleClient {
         stats.errors.extend(outcome.errors);
         stats.notes.extend(outcome.notes);
 
-        // Mark absent books (removed from library): absent from every store read.
-        let absent_count = self
-            .mark_absent_books(db, &all_items, &account.account_id)
-            .await?;
-        stats.books_absent = absent_count;
+        // Mark absent the books no store showed, with the paged sync's guard and rules:
+        // only books not already absent are counted, an episode is seen when its parent
+        // was, and a sync that lost an item marks nothing (Libation 94cf665b, 240454ef).
+        let marking = crate::storage::queries::mark_absent_after_paged_sync(
+            db.pool(),
+            &account.account_id,
+            &crate::storage::queries::PagedSyncReport {
+                generation,
+                reached_end: true,
+                pages_skipped: 0,
+                items_failed: stats.items_failed.max(0) as u32,
+                items_seen: stats.total_items.max(0) as u32,
+            },
+        )
+        .await?;
+        stats.books_absent = marking.marked as i32;
+        if let Some(reason) = marking.skipped {
+            stats.notes.push(format!("Nothing marked unavailable: {reason}"));
+        }
 
         Ok(stats)
     }
@@ -1348,9 +1464,14 @@ impl AudibleClient {
             .await?;
 
         stats.books_added = episodes.new_count;
-        stats.books_updated =
-            (stats.total_items - episodes.new_count - episodes.missing.len() as i32).max(0);
-        stats.notes.extend(episodes.missing_notes(parent_asin));
+        stats.books_updated = (stats.total_items
+            - episodes.new_count
+            - episodes.missing.len() as i32
+            - episodes.unreadable.len() as i32
+            - episodes.seasons.len() as i32)
+            .max(0);
+        stats.notes.extend(episodes.notes(parent_asin));
+        stats.errors.extend(episodes.errors(parent_asin));
 
         Ok(stats)
     }
@@ -1407,21 +1528,19 @@ impl AudibleClient {
             .filter(|(_, _, length, _, _)| *length > 0)
             .count();
 
-        let mut seasons_to_delete = Vec::new();
+        let removable: HashSet<String> = seasons
+            .iter()
+            .filter(|asin| !keep.contains(asin.as_str()))
+            .cloned()
+            .collect();
+        let deleted = delete_imported_season_rows(pool, parent_asin, &removable).await?;
+
         let mut stale = Vec::new();
-        for (book_id, asin, length, has_task, liberated) in existing {
-            if keep.contains(asin.as_str()) {
+        for (book_id, asin, _, _, _) in existing {
+            if keep.contains(asin.as_str()) || deleted.contains(&asin) {
                 continue;
             }
-            if seasons.contains(&asin) && length <= 0 && !has_task && !liberated {
-                seasons_to_delete.push(book_id);
-            } else {
-                stale.push((book_id, asin));
-            }
-        }
-
-        for book_id in seasons_to_delete {
-            crate::storage::queries::delete_book(pool, book_id).await?;
+            stale.push((book_id, asin));
         }
 
         if stale.is_empty() {
@@ -1482,7 +1601,7 @@ impl AudibleClient {
     /// Audible's library response carries no total (see `sync_library_page`), so this
     /// walks pages until one comes back empty, and confirms an empty page with a second
     /// request before believing it: a transient empty-but-successful answer would
-    /// otherwise end the walk early, and `mark_absent_books` would then flag the rest of
+    /// otherwise end the walk early, and absent marking would then flag the rest of
     /// the library. Reference: Libation 240454ef.
     ///
     /// # Errors
@@ -1596,6 +1715,7 @@ impl AudibleClient {
     ) -> Result<ImportOutcome> {
         let mut outcome = ImportOutcome::default();
         let marketplace = self.link_marketplace();
+        let store = self.store().country_code.clone();
 
         let mut tx = WriteTransaction::begin(db.pool()).await?;
         match import_page(
@@ -1603,6 +1723,7 @@ impl AudibleClient {
             items,
             account_id,
             marketplace.as_deref(),
+            &store,
             Utc::now(),
             &mut outcome,
         )
@@ -1622,19 +1743,23 @@ impl AudibleClient {
                 continue;
             }
 
-            let children: Vec<&Relationship> = item
-                .relationships
-                .iter()
-                .flatten()
-                .filter(|relationship| {
-                    relationship
-                        .relationship_to_product
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case("child"))
-                        && !relationship.asin.is_empty()
-                })
-                .collect();
+            // Older versions imported a podcast's season nodes as 0-length episodes,
+            // which stay downloadable and can be picked by auto-download. A normal sync
+            // removes them here (the podcast-episodes sync's prune does too, but only runs
+            // when that screen asks). Only rows Audible lists as this parent's seasons.
+            let listed_seasons = item.season_children();
+            match delete_imported_season_rows(db.pool(), &item.asin, &listed_seasons).await {
+                Ok(deleted) if !deleted.is_empty() => outcome.notes.push(
+                    season_rows_note(&item.asin, &deleted),
+                ),
+                Ok(_) => {}
+                Err(e) => outcome.errors.push(format!(
+                    "Failed to remove old season rows of '{}': {}",
+                    item.asin, e
+                )),
+            }
 
+            let children = item.episode_children();
             if children.is_empty() {
                 continue;
             }
@@ -1643,8 +1768,9 @@ impl AudibleClient {
             let sorts: HashMap<String, i64> = children
                 .iter()
                 .filter_map(|r| {
-                    let sort = r.sort.as_deref().and_then(plausible_integer)?;
-                    Some((r.asin.clone(), sort))
+                    let sort = r.sort.as_deref().and_then(plausible_integer);
+                    let order = relationship_order(sort, r.sequence.as_deref())?;
+                    Some((r.asin.clone(), order))
                 })
                 .collect();
 
@@ -1654,7 +1780,20 @@ impl AudibleClient {
             {
                 Ok(episodes) => {
                     outcome.new_count += episodes.new_count;
-                    outcome.notes.extend(episodes.missing_notes(&item.asin));
+                    outcome.notes.extend(episodes.notes(&item.asin));
+                    outcome.errors.extend(episodes.errors(&item.asin));
+                    // Listed as episodes, but the catalogue says they are seasons.
+                    let found: HashSet<String> = episodes.seasons.iter().cloned().collect();
+                    match delete_imported_season_rows(db.pool(), &item.asin, &found).await {
+                        Ok(deleted) if !deleted.is_empty() => outcome
+                            .notes
+                            .push(season_rows_note(&item.asin, &deleted)),
+                        Ok(_) => {}
+                        Err(e) => outcome.errors.push(format!(
+                            "Failed to remove old season rows of '{}': {}",
+                            item.asin, e
+                        )),
+                    }
                 }
                 // The parent itself arrived; its episode list did not.
                 Err(e) => outcome.errors.push(format!(
@@ -1673,7 +1812,10 @@ impl AudibleClient {
     /// Audible's catalogue can answer 200 while omitting products (Libation #1925,
     /// a01fece2), so omitted ones are re-requested one by one. Those still missing are
     /// returned, not logged and forgotten; an earlier copy of one stays in the library and
-    /// counts as seen by this sync, since the parent still lists it.
+    /// counts as seen by this sync, since the parent still lists it. A product that
+    /// arrived but could not be read is our failure, not Audible's: it is reported as an
+    /// error with its ASIN (and not re-requested, which would fail the same way). A
+    /// product that turns out to be a season is skipped.
     async fn import_episodes(
         &self,
         db: &Database,
@@ -1685,17 +1827,29 @@ impl AudibleClient {
         let pool = db.pool();
         let mut result = EpisodeImport::default();
         let marketplace = self.link_marketplace();
+        let store = self.store().country_code.clone();
 
         for chunk in child_asins.chunks(crate::api::client::BATCH_SIZE) {
-            let mut products = self.get_catalog_products_batch(chunk.to_vec()).await?;
-            let loaded_asins: HashSet<String> = products
+            let batch = self.get_catalog_products_batch_reporting(chunk.to_vec()).await?;
+            let mut products = batch.products;
+            let arrived: HashSet<String> = products
                 .iter()
                 .map(|product| product.asin.clone())
+                .chain(batch.unreadable.iter().filter_map(|failure| {
+                    failure.split_once(": ").map(|(asin, _)| asin.to_string())
+                }))
                 .collect();
+            let mut not_imported: Vec<String> = Vec::new();
+            for failure in batch.unreadable {
+                if let Some((asin, _)) = failure.split_once(": ") {
+                    not_imported.push(asin.to_string());
+                }
+                result.unreadable.push(failure);
+            }
 
             let missing_asins: Vec<String> = chunk
                 .iter()
-                .filter(|asin| !loaded_asins.contains(*asin))
+                .filter(|asin| !arrived.contains(*asin))
                 .cloned()
                 .collect();
 
@@ -1704,7 +1858,7 @@ impl AudibleClient {
 
                 let fallback_products = stream::iter(missing_asins)
                     .map(|asin| async move {
-                        let result = self.get_catalog_product(&asin).await;
+                        let result = self.fetch_catalog_product_json(&asin).await;
                         (asin, result)
                     })
                     .buffer_unordered(8)
@@ -1712,29 +1866,43 @@ impl AudibleClient {
                     .await;
 
                 for (asin, fetched) in fallback_products {
-                    match fetched {
-                        Ok(product) => products.push(product),
+                    match fetched.map(crate::api::content::parse_catalog_product) {
+                        Ok(Ok(product)) => products.push(product),
+                        Ok(Err(error)) => {
+                            result.unreadable.push(format!("{asin}: {error}"));
+                            not_imported.push(asin);
+                        }
                         Err(error) => {
-                            sqlx::query(&format!(
-                                r#"
-                                UPDATE BookAccounts
-                                SET last_seen_at = {SEEN_NOW},
-                                    last_seen_sync = {CURRENT_SYNC_OF_ACCOUNT_2}
-                                WHERE account = ?2 AND book_id IN
-                                    (SELECT book_id FROM Books WHERE audible_product_id = ?1)
-                                "#
-                            ))
-                            .bind(asin.as_str())
-                            .bind(account_id)
-                            .execute(pool)
-                            .await?;
                             result.missing.push(format!("{asin} ({error})"));
+                            not_imported.push(asin);
                         }
                     }
                 }
             }
 
+            // Not imported this time, but the parent still lists it: an earlier copy
+            // counts as seen.
+            for asin in &not_imported {
+                sqlx::query(&format!(
+                    r#"
+                    UPDATE BookAccounts
+                    SET last_seen_at = {SEEN_NOW},
+                        last_seen_sync = {CURRENT_SYNC_OF_ACCOUNT_2}
+                    WHERE account = ?2 AND book_id IN
+                        (SELECT book_id FROM Books WHERE audible_product_id = ?1)
+                    "#
+                ))
+                .bind(asin.as_str())
+                .bind(account_id)
+                .execute(pool)
+                .await?;
+            }
+
             for product in &products {
+                if product.is_season() {
+                    result.seasons.push(product.asin.clone());
+                    continue;
+                }
                 // A writer from the start, for the same reason as the page import.
                 let mut tx = WriteTransaction::begin(pool).await?;
                 let imported = import_episode(
@@ -1744,6 +1912,7 @@ impl AudibleClient {
                     sorts_from_parent.get(&product.asin).copied(),
                     account_id,
                     marketplace.as_deref(),
+                    &store,
                 )
                 .await;
                 let is_new = match imported {
@@ -1808,12 +1977,14 @@ impl AudibleClient {
         .await?;
         let Some((book_id, is_ayce, source)) = held else {
             return Err(crate::LibationError::RecordNotFound(format!(
-                "'{asin}' is not in the library of account '{account_id}'"
+                "'{asin}' is not in the library of account '{}'",
+                crate::text::mask_account_id(account_id)
             )));
         };
         if source != "audible" || !is_ayce {
             return Err(crate::LibationError::InvalidInput(format!(
-                "'{asin}' is not held through Audible Plus by account '{account_id}'; only Plus titles can be removed from the Audible library (sync first if it is one)"
+                "'{asin}' is not held through Audible Plus by account '{}'; only Plus titles can be removed from the Audible library (sync first if it is one)",
+                crate::text::mask_account_id(account_id)
             )));
         }
 
@@ -1843,11 +2014,14 @@ impl AudibleClient {
         Ok(removed)
     }
 
-    /// Mark books absent from last scan
+    /// Mark books absent from last scan; returns how many were **newly** flagged.
     ///
     /// `items` must be the account's **complete** library: every book of the account not
-    /// in it is flagged. Never call it after a sync that skipped or lost a page — that is
-    /// why the page-by-page path doesn't.
+    /// in it is flagged. Never call it after a sync that skipped or lost a page. The
+    /// syncs themselves use `storage::queries::mark_absent_after_paged_sync`, which is
+    /// guarded; this applies the same rules: a book already absent is not counted again,
+    /// and an episode is seen when its parent podcast is (its episode list is reconciled
+    /// separately), not by its parent's relationship list.
     ///
     /// # Reference
     /// Based on `LibraryBookImporter.upsertLibraryBooks()` - DtoImporterService/LibraryBookImporter.cs:89-94
@@ -1859,42 +2033,27 @@ impl AudibleClient {
     ) -> Result<i32> {
         let pool = db.pool();
 
-        // Get all ASINs from current sync, including podcast children referenced by parents.
-        let mut current_asins: HashSet<String> = HashSet::new();
-        for item in items {
-            current_asins.insert(item.asin.clone());
+        let current_asins: HashSet<&str> = items.iter().map(|item| item.asin.as_str()).collect();
 
-            if let Some(relationships) = &item.relationships {
-                for relationship in relationships {
-                    if relationship
-                        .relationship_to_product
-                        .as_deref()
-                        .map(|value| value.eq_ignore_ascii_case("child"))
-                        .unwrap_or(false)
-                    {
-                        current_asins.insert(relationship.asin.clone());
-                    }
-                }
-            }
-        }
-
-        // Get all ASINs in database for this account
-        let db_books: Vec<(i64, String)> = sqlx::query_as(
+        // The account's books not already absent.
+        let db_books: Vec<(i64, String, i32, Option<String>)> = sqlx::query_as(
             r#"
-            SELECT b.book_id, b.audible_product_id
+            SELECT b.book_id, b.audible_product_id, b.content_type, b.origin_asin
             FROM Books b
             INNER JOIN BookAccounts ba ON ba.book_id = b.book_id
-            WHERE ba.account = ? AND ba.is_deleted = 0
+            WHERE ba.account = ? AND ba.is_deleted = 0 AND ba.absent_from_last_scan = 0
             "#,
         )
         .bind(account_id)
         .fetch_all(pool)
         .await?;
 
-        // Mark books absent that are not in current sync
         let mut absent_count = 0;
-        for (book_id, asin) in db_books {
-            if !current_asins.contains(&asin) {
+        for (book_id, asin, content_type, origin_asin) in db_books {
+            let seen = current_asins.contains(asin.as_str())
+                || (content_type == ContentType::Episode as i32
+                    && origin_asin.as_deref().is_some_and(|parent| current_asins.contains(parent)));
+            if !seen {
                 sqlx::query("UPDATE BookAccounts SET absent_from_last_scan = 1 WHERE book_id = ? AND account = ?")
                     .bind(book_id)
                     .bind(account_id)
@@ -1939,6 +2098,7 @@ async fn import_page(
     items: &[LibraryItem],
     account_id: &str,
     marketplace: Option<&str>,
+    store: &str,
     now: DateTime<Utc>,
     outcome: &mut ImportOutcome,
 ) -> Result<()> {
@@ -2006,6 +2166,7 @@ async fn import_page(
             item,
             account_id,
             marketplace,
+            store,
             &contributor_cache,
             &series_cache,
             now,
@@ -2036,26 +2197,56 @@ async fn import_page(
 #[derive(Debug, Default)]
 struct EpisodeImport {
     new_count: i32,
-    /// Episodes the catalogue would not return even when asked one by one.
+    /// Episodes the catalogue would not return even when asked one by one, each as
+    /// `"ASIN (error)"`. The request failed or the answer had no product.
     missing: Vec<String>,
+    /// Episodes that arrived but could not be read, each as `"ASIN: reason"`: our parse
+    /// failure, not Audible's omission.
+    unreadable: Vec<String>,
+    /// Products listed as episodes that turned out to be season nodes; not imported.
+    seasons: Vec<String>,
 }
 
 impl EpisodeImport {
-    fn missing_notes(&self, parent_asin: &str) -> Vec<String> {
-        if self.missing.is_empty() {
-            return Vec::new();
+    /// What is worth reporting but isn't a failure.
+    fn notes(&self, parent_asin: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.missing.is_empty() {
+            notes.push(format!(
+                "Podcast {parent_asin}: {} episode(s) could not be fetched from the catalogue, \
+                 kept as they were: {}",
+                self.missing.len(),
+                self.missing.join(", ")
+            ));
         }
-        vec![format!(
-            "Podcast {parent_asin}: Audible did not return {} episode(s), kept as they were: {}",
-            self.missing.len(),
-            self.missing.join(", ")
-        )]
+        if !self.seasons.is_empty() {
+            notes.push(format!(
+                "Podcast {parent_asin}: skipped {} season node(s), which have no audio: {}",
+                self.seasons.len(),
+                self.seasons.join(", ")
+            ));
+        }
+        notes
+    }
+
+    /// Episodes that arrived and failed to import (`SyncStats::errors`).
+    fn errors(&self, parent_asin: &str) -> Vec<String> {
+        self.unreadable
+            .iter()
+            .map(|failure| format!("Podcast {parent_asin}: could not read episode {failure}"))
+            .collect()
     }
 }
 
 /// The SQL expression every sync path uses to stamp `BookAccounts.last_seen_at`.
 const SEEN_NOW: &str = "strftime('%Y-%m-%d %H:%M:%f', 'now')";
 
+/// Import one catalogue product as an episode of `parent_asin`; returns whether it is new.
+/// `store` is the store the product was read from (`Books.locale`, upstream's
+/// `LocaleName`), stored lower-cased.
+///
+/// A season node is refused (an `InvalidInput` error, nothing written): it has no
+/// audio, and as a row it would be offered for download and spend a licence request.
 async fn import_episode(
     conn: &mut SqliteConnection,
     product: &crate::api::content::CatalogProduct,
@@ -2063,7 +2254,14 @@ async fn import_episode(
     sort_from_parent: Option<i64>,
     account_id: &str,
     marketplace: Option<&str>,
+    store: &str,
 ) -> Result<bool> {
+    if product.is_season() {
+        return Err(crate::LibationError::InvalidInput(format!(
+            "'{}' is a podcast season, not an episode",
+            product.asin
+        )));
+    }
     let existing: Option<(i64,)> =
         sqlx::query_as("SELECT book_id FROM Books WHERE audible_product_id = ?")
             .bind(product.asin.as_str())
@@ -2093,22 +2291,22 @@ async fn import_episode(
         .and_then(|rating| rating.overall_distribution.as_ref())
         .map(|distribution| distribution.average_rating)
         .unwrap_or(0.0);
-    let locale = if product.language.is_empty() {
-        "en_US"
-    } else {
-        product.language.as_str()
-    };
+    let language = normalize_language(Some(product.language.as_str()));
 
     let book_id = match existing {
         Some((id,)) => {
-            // An episode answer without a summary leaves the stored one alone: the
-            // catalogue's "no summary" can just as well mean "not asked for".
+            // What an episode answer leaves out (summary, picture, date, language) keeps
+            // the stored value: the catalogue's "none" can just as well mean "not asked
+            // for" (upstream's "don't overwrite with default values").
             sqlx::query(
                 r#"
                 UPDATE Books
                 SET title = ?, subtitle = ?, description = COALESCE(NULLIF(?, ''), description),
-                    length_in_minutes = ?, content_type = ?, picture_id = ?, picture_large = ?,
-                    is_abridged = ?, date_published = ?, language = ?, rating_overall = ?,
+                    length_in_minutes = ?, content_type = ?,
+                    picture_id = COALESCE(?, picture_id),
+                    picture_large = COALESCE(?, picture_large),
+                    is_abridged = ?, date_published = COALESCE(?, date_published),
+                    language = COALESCE(?, language), rating_overall = ?,
                     is_downloadable = 1, origin_asin = ?, episode_number = ?,
                     content_delivery_type = 'PodcastEpisode', updated_at = datetime('now')
                 WHERE book_id = ?
@@ -2123,7 +2321,7 @@ async fn import_episode(
             .bind(picture.as_deref())
             .bind(is_abridged)
             .bind(date_published)
-            .bind(locale)
+            .bind(language.as_deref())
             .bind(rating_overall)
             .bind(parent_asin)
             .bind(episode_number)
@@ -2151,12 +2349,12 @@ async fn import_episode(
             .bind(description.as_str())
             .bind(product.runtime_length_min)
             .bind(ContentType::Episode as i32)
-            .bind(locale)
+            .bind(store.to_ascii_lowercase())
             .bind(picture.as_deref())
             .bind(picture.as_deref())
             .bind(is_abridged)
             .bind(date_published)
-            .bind(locale)
+            .bind(language.as_deref())
             .bind(rating_overall)
             .bind(parent_asin)
             .bind(episode_number)
@@ -2260,6 +2458,7 @@ async fn import_book(
     item: &LibraryItem,
     account_id: &str,
     marketplace: Option<&str>,
+    store: &str,
     contributor_cache: &HashMap<String, i64>,
     series_cache: &HashMap<String, i64>,
     now: DateTime<Utc>,
@@ -2280,7 +2479,7 @@ async fn import_book(
             update_book(conn, id, item).await?;
             (id, BookImport::Updated)
         }
-        None => (create_book(conn, item).await?, BookImport::New),
+        None => (create_book(conn, item, store).await?, BookImport::New),
     };
 
     // No purchase date (or an unusable one) still deserves a library row; use the
@@ -2363,17 +2562,19 @@ async fn link_categories(
     Ok(())
 }
 
-/// Create new book record
+/// Create new book record. `store` is the store the item was read from, recorded
+/// lower-cased as `Books.locale` (upstream's `ImportItem.LocaleName`), so every reader
+/// compares one spelling.
 ///
 /// # Reference
 /// Based on `BookImporter.createNewBook()` - DtoImporterService/BookImporter.cs:74-144
-async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem) -> Result<i64> {
+async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem, store: &str) -> Result<i64> {
     let content_type = item.get_content_type() as i32;
     let description = item.plain_text_description();
     let length_in_minutes = item.length_in_minutes.unwrap_or(0);
     let is_abridged = item.is_abridged.unwrap_or(false);
     let is_spatial = item.is_spatial();
-    let language = item.language.as_deref();
+    let language = normalize_language(item.language.as_deref());
     let date_published = item.get_publication_date();
 
     let rating = item.rating.as_ref();
@@ -2392,9 +2593,6 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem) -> Result<
 
     let picture_id = item.get_picture_id();
     let picture_large = item.get_picture_large();
-
-    // Determine locale from language
-    let locale = language.unwrap_or("en_US");
 
     let pdf_url = item.pdf_url.as_deref();
     let is_finished = item.is_finished.unwrap_or(false);
@@ -2426,13 +2624,13 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem) -> Result<
     .bind(description.as_str())
     .bind(length_in_minutes)
     .bind(content_type)
-    .bind(locale)
+    .bind(store.to_ascii_lowercase())
     .bind(picture_id)
     .bind(picture_large)
     .bind(is_abridged)
     .bind(is_spatial)
     .bind(date_published)
-    .bind(language)
+    .bind(language.as_deref())
     .bind(rating_overall)
     .bind(rating_performance)
     .bind(rating_story)
@@ -2464,7 +2662,7 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
     let length_in_minutes = item.length_in_minutes.unwrap_or(0);
     let is_abridged = item.is_abridged.unwrap_or(false);
     let is_spatial = item.is_spatial();
-    let language = item.language.as_deref();
+    let language = normalize_language(item.language.as_deref());
     let date_published = item.get_publication_date();
 
     let rating = item.rating.as_ref();
@@ -2494,8 +2692,9 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
     let episode_number = item.usable_episode_number();
     let content_delivery_type = item.content_delivery_type.as_deref();
     let description = item.plain_text_description();
-    // A missing pdf_url says nothing; only `is_pdf_url_available: false` removes one
-    // (Libation f0d34409).
+    // A missing pdf_url says nothing; only `is_pdf_url_available: false` removes one,
+    // and never once the PDF was downloaded (Libation f0d34409 `syncSupplement`; the
+    // SQL checks `pdf_status`).
     let drop_pdf = item.pdf_url.is_none() && item.is_pdf_url_available == Some(false);
 
     sqlx::query(
@@ -2507,7 +2706,12 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
             picture_id = COALESCE(?, picture_id),
             picture_large = COALESCE(?, picture_large),
             rating_overall = ?, rating_performance = ?, rating_story = ?,
-            pdf_url = CASE WHEN ? THEN NULL ELSE COALESCE(?, pdf_url) END,
+            pdf_url = CASE
+                WHEN ? AND NOT EXISTS (
+                    SELECT 1 FROM UserDefinedItems u
+                    WHERE u.book_id = Books.book_id AND u.pdf_status = ?
+                ) THEN NULL
+                ELSE COALESCE(?, pdf_url) END,
             is_finished = COALESCE(?, is_finished),
             is_downloadable = ?, is_ayce = ?,
             origin_asin = ?, episode_number = ?, content_delivery_type = ?,
@@ -2523,13 +2727,14 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
     .bind(is_abridged)
     .bind(is_spatial)
     .bind(date_published)
-    .bind(language)
+    .bind(language.as_deref())
     .bind(picture_id)
     .bind(picture_large)
     .bind(rating_overall)
     .bind(rating_performance)
     .bind(rating_story)
     .bind(drop_pdf)
+    .bind(crate::storage::models::LiberatedStatus::Liberated as i32)
     .bind(item.pdf_url.as_deref())
     .bind(item.is_finished)
     .bind(is_downloadable)
@@ -2863,17 +3068,44 @@ async fn update_user_defined_item(
     };
 
     // A supplement is dropped only when Audible says outright that none is available,
-    // and never once its PDF was downloaded.
+    // and never once its PDF was downloaded. The PDF status follows, as upstream's
+    // `SetSupplementDownloadUrl` / `RemoveSupplements`: a book that gains a supplement
+    // is NotLiberated unless it already had a status (a changed url says nothing about
+    // whether the file is downloaded); one that loses it goes back to NULL, "no PDF".
     if let Some(ref pdf_url) = item.pdf_url {
-        upsert_supplement(conn, book_id, pdf_url).await?;
-    } else if item.is_pdf_url_available == Some(false) && !pdf_liberated {
-        sqlx::query("DELETE FROM Supplements WHERE book_id = ?")
+        if upsert_supplement(conn, book_id, pdf_url).await? == SupplementChange::Added {
+            sqlx::query(
+                "UPDATE UserDefinedItems SET pdf_status = COALESCE(pdf_status, ?) WHERE book_id = ?",
+            )
+            .bind(crate::storage::models::LiberatedStatus::NotLiberated as i32)
             .bind(book_id)
             .execute(&mut *conn)
             .await?;
+        }
+    } else if item.is_pdf_url_available == Some(false) && !pdf_liberated {
+        let removed = sqlx::query("DELETE FROM Supplements WHERE book_id = ?")
+            .bind(book_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        if removed > 0 {
+            sqlx::query("UPDATE UserDefinedItems SET pdf_status = NULL WHERE book_id = ?")
+                .bind(book_id)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
 
     Ok(())
+}
+
+/// What [`upsert_supplement`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum SupplementChange {
+    /// The book had no supplement and now has one.
+    Added,
+    /// The url changed, or was already this one.
+    Kept,
 }
 
 /// Upsert contributor, keyed by name. An ASIN learned later is filled in on an existing
@@ -2958,7 +3190,11 @@ async fn upsert_series(
 }
 
 /// Upsert supplement (PDF)
-async fn upsert_supplement(conn: &mut SqliteConnection, book_id: i64, url: &str) -> Result<()> {
+async fn upsert_supplement(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    url: &str,
+) -> Result<SupplementChange> {
     let existing: Option<(i64,)> =
         sqlx::query_as("SELECT supplement_id FROM Supplements WHERE book_id = ?")
             .bind(book_id)
@@ -2972,6 +3208,7 @@ async fn upsert_supplement(conn: &mut SqliteConnection, book_id: i64, url: &str)
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
+            Ok(SupplementChange::Kept)
         }
         None => {
             sqlx::query("INSERT INTO Supplements (book_id, url) VALUES (?, ?)")
@@ -2979,10 +3216,9 @@ async fn upsert_supplement(conn: &mut SqliteConnection, book_id: i64, url: &str)
                 .bind(url)
                 .execute(&mut *conn)
                 .await?;
+            Ok(SupplementChange::Added)
         }
     }
-
-    Ok(())
 }
 
 /// The child episodes listed in a catalogue product response, highest sort first, each
@@ -3019,17 +3255,15 @@ fn podcast_children(response: &serde_json::Value, parent_asin: &str) -> Vec<(Str
             continue;
         }
 
-        let sort = relationship
-            .get("sort")
-            .and_then(|value| {
-                value.as_i64().or_else(|| {
-                    value
-                        .as_str()
-                        .and_then(|text| text.trim().parse::<i64>().ok())
-                })
+        let sort = relationship.get("sort").and_then(|value| {
+            value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
             })
-            .filter(|n| is_plausible_series_order(*n));
-        children.push((asin.to_string(), sort));
+        });
+        let order = relationship_order(sort, Some(text("sequence")));
+        children.push((asin.to_string(), order));
     }
 
     children.sort_by(|left, right| right.1.unwrap_or(0).cmp(&left.1.unwrap_or(0)));
@@ -3554,7 +3788,7 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(language.as_deref(), Some("english"));
+        assert_eq!(language.as_deref(), Some("English"), "stored as upstream does");
         assert!(date.is_some());
 
         // Bought outright later: the end date goes away on the next scan.
@@ -4021,6 +4255,73 @@ mod tests {
             assert!(!absent(&db, asin, "acct").await, "{asin}");
         }
         assert!(notes[0].contains("partial"), "{notes:?}");
+    }
+
+    /// A normal page import removes the season rows older versions stored as 0-length
+    /// episodes, with the prune's guards: only rows the parent lists as seasons, with no
+    /// length, no download task and not marked downloaded. Running it again finds nothing.
+    #[tokio::test]
+    async fn page_import_removes_old_season_rows_and_nothing_else() {
+        let db = Database::new_in_memory().await.unwrap();
+        for (asin, origin, length) in [
+            ("SEASON", "POD", 0),
+            ("TASKED_SEASON", "POD", 0),
+            ("LIBERATED_SEASON", "POD", 0),
+            ("LONG_SEASON", "POD", 30),
+            ("TRAILER", "POD", 0),
+            ("OTHER_SEASON", "OTHER", 0),
+        ] {
+            let id = insert_book(&db, asin, 2, Some(origin), length).await;
+            link(&db, id, "acct", None).await;
+        }
+        crate::storage::queries::set_book_file_path(db.pool(), "TASKED_SEASON", "x", "/books/x.m4b")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO UserDefinedItems (book_id, tags, book_status) \
+             SELECT book_id, '', 1 FROM Books WHERE audible_product_id = 'LIBERATED_SEASON'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let season = |asin: &str| {
+            serde_json::json!({"asin": asin, "relationship_to_product": "child", "relationship_type": "season"})
+        };
+        // Season children only, so no catalogue request is made.
+        let page = items(serde_json::json!([{
+            "asin": "POD", "title": "Pod", "purchase_date": "2024-01-01T00:00:00Z",
+            "content_delivery_type": "PodcastParent",
+            "relationships": [season("SEASON"), season("TASKED_SEASON"),
+                season("LIBERATED_SEASON"), season("LONG_SEASON"), season("OTHER_SEASON")]
+        }]));
+
+        let outcome = client().import_items(&db, &page, "acct").await.unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            outcome.notes.iter().any(|n| n.contains("removed 1 season node(s)") && n.contains("SEASON")),
+            "{:?}",
+            outcome.notes
+        );
+
+        let remaining: HashSet<String> =
+            sqlx::query_scalar("SELECT audible_product_id FROM Books")
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert!(!remaining.contains("SEASON"), "the old season row goes");
+        for asin in ["TASKED_SEASON", "LIBERATED_SEASON", "LONG_SEASON", "TRAILER", "OTHER_SEASON", "POD"] {
+            assert!(remaining.contains(asin), "{asin} stays: {remaining:?}");
+        }
+
+        let again = client().import_items(&db, &page, "acct").await.unwrap();
+        assert!(
+            !again.notes.iter().any(|n| n.contains("season node(s)")),
+            "idempotent: {:?}",
+            again.notes
+        );
     }
 
     // ------------------------------------------------------------------ full sync paging
@@ -4516,8 +4817,8 @@ mod tests {
         let empty = HashMap::new();
         let now = Utc::now();
         // The owner syncs first, the Plus account last: the shared flag now says Plus.
-        import_book(&mut conn, &item(false), "owner", None, &empty, &empty, now).await.unwrap();
-        import_book(&mut conn, &item(true), "plus", None, &empty, &empty, now).await.unwrap();
+        import_book(&mut conn, &item(false), "owner", None, "us", &empty, &empty, now).await.unwrap();
+        import_book(&mut conn, &item(true), "plus", None, "us", &empty, &empty, now).await.unwrap();
         drop(conn);
         let shared: bool =
             sqlx::query_scalar("SELECT is_ayce FROM Books WHERE audible_product_id = 'B0SHARED'")
@@ -4960,5 +5261,439 @@ mod tests {
             );
         }
         assert_eq!(uk_seen.lock().unwrap().len(), uk.len(), "no home book reached the UK");
+    }
+
+    // ------------------------------------------------------------------ upstream parity audit
+
+    fn catalog(value: serde_json::Value) -> crate::api::content::CatalogProduct {
+        serde_json::from_value(value).unwrap()
+    }
+
+    async fn import_one_episode(
+        db: &Database,
+        product: &crate::api::content::CatalogProduct,
+        store: &str,
+    ) -> Result<bool> {
+        let mut tx = WriteTransaction::begin(db.pool()).await.unwrap();
+        let result = import_episode(tx.conn(), product, "POD", None, "acct", None, store).await;
+        tx.commit().await.unwrap();
+        result
+    }
+
+    /// #2: a podcast's season children are neither fetched nor imported.
+    #[test]
+    fn only_episode_children_are_taken_from_a_podcast_parent() {
+        let parent: LibraryItem = serde_json::from_value(serde_json::json!({
+            "asin": "POD", "title": "Pod", "content_delivery_type": "PodcastParent",
+            "relationships": [
+                {"asin": "S1", "relationship_to_product": "child", "relationship_type": "season"},
+                {"asin": "E1", "relationship_to_product": "child", "relationship_type": "episode"},
+                {"asin": "E2", "relationship_to_product": "Child", "relationship_type": "Episode"},
+                {"asin": "X1", "relationship_to_product": "child"},
+                {"asin": "", "relationship_to_product": "child", "relationship_type": "episode"},
+                {"asin": "UP", "relationship_to_product": "parent", "relationship_type": "episode"}
+            ]
+        }))
+        .unwrap();
+        let children: Vec<&str> =
+            parent.episode_children().iter().map(|r| r.asin.as_str()).collect();
+        assert_eq!(children, ["E1", "E2"]);
+    }
+
+    #[test]
+    fn seasons_are_recognised_and_episodes_are_not() {
+        let season_by_type = catalog(serde_json::json!({
+            "asin": "S1", "title": "Season 1", "content_delivery_type": "PodcastSeason"
+        }));
+        let season_by_link = catalog(serde_json::json!({
+            "asin": "S2", "title": "Season 2", "relationships": [
+                {"asin": "POD", "relationship_to_product": "parent", "relationship_type": "season"},
+                {"asin": "E1", "relationship_to_product": "child", "relationship_type": "episode"}
+            ]
+        }));
+        let episode_in_season = catalog(serde_json::json!({
+            "asin": "E1", "title": "Ep", "content_delivery_type": "PodcastEpisode", "relationships": [
+                {"asin": "S2", "relationship_to_product": "parent", "relationship_type": "season"},
+                {"asin": "POD", "relationship_to_product": "parent", "relationship_type": "episode"}
+            ]
+        }));
+        let sparse_episode = catalog(serde_json::json!({"asin": "E2", "title": "Ep"}));
+        assert!(season_by_type.is_season());
+        assert!(season_by_link.is_season());
+        assert!(!episode_in_season.is_season());
+        assert!(!sparse_episode.is_season(), "no relationships is not proof of a season");
+    }
+
+    #[tokio::test]
+    async fn import_episode_refuses_a_season() {
+        let db = Database::new_in_memory().await.unwrap();
+        let season = catalog(serde_json::json!({
+            "asin": "S1", "title": "Season 1", "content_delivery_type": "PodcastSeason"
+        }));
+        assert!(import_one_episode(&db, &season, "us").await.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM Books")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "nothing written for a season");
+    }
+
+    /// #2 end to end: a page with a podcast imports its episode and never asks the
+    /// catalogue about, or stores, its season.
+    #[tokio::test]
+    async fn a_page_import_never_fetches_or_stores_a_season() {
+        fn respond(target: &str, _nth: usize) -> String {
+            if target.starts_with("/1.0/catalog/products?") {
+                assert!(!target.contains("S1"), "the season was requested: {target}");
+                r#"{"products":[{"asin":"E1","title":"Episode 1","runtime_length_min":30}]}"#
+                    .into()
+            } else {
+                r#"{"items":[]}"#.into()
+            }
+        }
+        let (url, hits) = scripted_api(respond).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([{
+            "asin": "POD", "title": "Pod", "content_delivery_type": "PodcastParent",
+            "relationships": [
+                {"asin": "S1", "relationship_to_product": "child", "relationship_type": "season"},
+                {"asin": "E1", "relationship_to_product": "child", "relationship_type": "episode"}
+            ]
+        }]));
+        let outcome = client().with_base_url(&url).import_items(&db, &page, "acct").await.unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+
+        let asins: Vec<String> =
+            sqlx::query_scalar("SELECT audible_product_id FROM Books ORDER BY audible_product_id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(asins, ["E1", "POD"]);
+        assert!(hits.lock().unwrap().keys().all(|target| !target.contains("S1")));
+    }
+
+    /// #10: what used to fail a catalogue product now has a value; a product that still
+    /// can't be read is reported with its ASIN.
+    #[test]
+    fn catalogue_products_are_read_leniently() {
+        let product = catalog(serde_json::json!({
+            "asin": "E1", "title": null, "runtime_length_min": null,
+            "episode_number": 9_999_999_999_i64, "release_date": "not a date",
+            "publication_datetime": "yesterday", "is_episode": null, "is_series_parent": null
+        }));
+        assert_eq!(product.title, "[blank title]");
+        assert_eq!(product.runtime_length_min, 0);
+        assert_eq!(product.episode_number, None);
+        assert_eq!(product.release_date, None);
+        assert_eq!(product.publication_datetime, None);
+        assert!(!product.is_episode && !product.is_series_parent);
+
+        let untitled = catalog(serde_json::json!({"asin": "E2"}));
+        assert_eq!(untitled.title, "[blank title]");
+        let dated = catalog(serde_json::json!({
+            "asin": "E3", "title": "T", "release_date": "2024-05-06", "runtime_length_min": "12"
+        }));
+        assert_eq!(dated.release_date, NaiveDate::from_ymd_opt(2024, 5, 6));
+        assert_eq!(dated.runtime_length_min, 12);
+    }
+
+    #[tokio::test]
+    async fn unreadable_episodes_are_errors_with_their_asin_not_audibles_fault() {
+        fn respond(target: &str, _nth: usize) -> String {
+            if target.starts_with("/1.0/catalog/products?") {
+                // E2's rating is not an object: it arrives, but can't be read.
+                r#"{"products":[{"asin":"E1","title":"One"},{"asin":"E2","title":"Two","rating":"bad"}]}"#
+                    .into()
+            } else if target.starts_with("/1.0/catalog/products/E3") {
+                r#"{"error":"not found"}"#.into()
+            } else {
+                r#"{}"#.into()
+            }
+        }
+        let (url, hits) = scripted_api(respond).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([{
+            "asin": "POD", "title": "Pod", "content_delivery_type": "PodcastParent",
+            "relationships": [
+                {"asin": "E1", "relationship_to_product": "child", "relationship_type": "episode"},
+                {"asin": "E2", "relationship_to_product": "child", "relationship_type": "episode"},
+                {"asin": "E3", "relationship_to_product": "child", "relationship_type": "episode"}
+            ]
+        }]));
+        let outcome = client().with_base_url(&url).import_items(&db, &page, "acct").await.unwrap();
+
+        assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+        assert!(outcome.errors[0].starts_with("Podcast POD: could not read episode E2: "));
+        let notes = outcome.notes.join("\n");
+        assert!(
+            notes.contains("1 episode(s) could not be fetched from the catalogue") && notes.contains("E3"),
+            "{notes}"
+        );
+        assert!(!notes.contains("E2"), "a parse failure is not called a missing episode: {notes}");
+        assert!(!notes.contains("Audible did not return"), "{notes}");
+        let hits = hits.lock().unwrap();
+        assert!(
+            !hits.keys().any(|target| target.starts_with("/1.0/catalog/products/E2")),
+            "an unreadable product is not re-requested: {hits:?}"
+        );
+    }
+
+    /// #16: a sort too big for an i32 is unusable, never wrapped, and the relationship's
+    /// sequence stands in (ApiExtended.cs `UsableRelationshipOrder`).
+    #[test]
+    fn sentinel_sorts_do_not_wrap_and_fall_back_to_the_sequence() {
+        let product = catalog(serde_json::json!({
+            "asin": "E1", "title": "Episode",
+            "relationships": [{"asin": "P1", "relationship_to_product": "parent",
+                               "sort": 4_294_967_297_i64, "sequence": "5"}]
+        }));
+        assert_eq!(product.relationships[0].sort, None, "4294967297 must not wrap to 1");
+        assert_eq!(catalog_episode_number(&product, "P1", None), Some(5));
+
+        let mixed = catalog(serde_json::json!({
+            "asin": "E2", "title": "Episode",
+            "relationships": [{"asin": "P1", "relationship_to_product": "parent",
+                               "sort": 2_147_483_647_i64, "sequence": "1-6"}]
+        }));
+        assert_eq!(catalog_episode_number(&mixed, "P1", None), None);
+
+        assert_eq!(relationship_order(Some(3), Some("9")), Some(3));
+        assert_eq!(relationship_order(Some(-1), Some("9")), Some(9));
+        assert_eq!(relationship_order(None, Some("-1")), None);
+
+        let response = serde_json::json!({"product": {"relationships": [
+            {"asin": "E1", "relationship_to_product": "child", "relationship_type": "episode",
+             "sort": 4_294_967_297_i64, "sequence": "7"}
+        ]}});
+        assert_eq!(podcast_children(&response, "P"), vec![("E1".to_string(), Some(7))]);
+
+        let parent: LibraryItem = serde_json::from_value(serde_json::json!({
+            "asin": "POD", "title": "Pod",
+            "relationships": [{"asin": "E1", "relationship_to_product": "child",
+                               "relationship_type": "episode", "sort": "4294967297", "sequence": "4"}]
+        }))
+        .unwrap();
+        let child = parent.episode_children()[0];
+        let sort = child.sort.as_deref().and_then(plausible_integer);
+        assert_eq!(relationship_order(sort, child.sequence.as_deref()), Some(4));
+    }
+
+    async fn pdf_state(db: &Database, asin: &str) -> (Option<String>, Option<i32>, i64) {
+        sqlx::query_as(
+            "SELECT b.pdf_url, u.pdf_status, (SELECT COUNT(*) FROM Supplements s WHERE s.book_id = b.book_id) \
+             FROM Books b JOIN UserDefinedItems u ON u.book_id = b.book_id \
+             WHERE b.audible_product_id = ?",
+        )
+        .bind(asin)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+    }
+
+    /// #21: the supplement, `Books.pdf_url` and `pdf_status` move together, as upstream's
+    /// `SetSupplementDownloadUrl` / `RemoveSupplements`.
+    #[tokio::test]
+    async fn the_pdf_status_follows_the_supplement() {
+        let db = Database::new_in_memory().await.unwrap();
+        let with = |url: &str| items(serde_json::json!([{"asin": "B1", "title": "Book", "pdf_url": url}]));
+        let gone = items(serde_json::json!([{"asin": "B1", "title": "Book", "is_pdf_url_available": false}]));
+        let not_liberated = Some(crate::storage::models::LiberatedStatus::NotLiberated as i32);
+        let liberated = Some(crate::storage::models::LiberatedStatus::Liberated as i32);
+
+        client().import_items(&db, &with("https://e/a.pdf"), "acct").await.unwrap();
+        assert_eq!(
+            pdf_state(&db, "B1").await,
+            (Some("https://e/a.pdf".into()), not_liberated, 1),
+            "a new supplement is expected, not downloaded"
+        );
+
+        client().import_items(&db, &gone, "acct").await.unwrap();
+        assert_eq!(pdf_state(&db, "B1").await, (None, None, 0), "no supplement is NULL again");
+
+        client().import_items(&db, &with("https://e/a.pdf"), "acct").await.unwrap();
+        sqlx::query("UPDATE UserDefinedItems SET pdf_status = ?")
+            .bind(liberated)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        client().import_items(&db, &with("https://e/b.pdf"), "acct").await.unwrap();
+        assert_eq!(
+            pdf_state(&db, "B1").await,
+            (Some("https://e/b.pdf".into()), liberated, 1),
+            "a changed url keeps the downloaded status"
+        );
+
+        client().import_items(&db, &gone, "acct").await.unwrap();
+        assert_eq!(
+            pdf_state(&db, "B1").await,
+            (Some("https://e/b.pdf".into()), liberated, 1),
+            "a downloaded PDF keeps its url, supplement and status"
+        );
+    }
+
+    /// #22: the full sync marks only what is newly absent, with the paged sync's
+    /// episode rule, and not at all after losing an item.
+    #[tokio::test]
+    async fn the_full_sync_marks_only_newly_absent_books_with_the_paged_rules() {
+        fn respond(target: &str, _nth: usize) -> String {
+            match page_of(target) {
+                1 => r#"{"items":[{"asin":"A1","title":"One","content_type":"Product"}]}"#.into(),
+                _ => r#"{"items":[]}"#.into(),
+            }
+        }
+        let (url, _) = scripted_api(respond).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let already = insert_book(&db, "ALREADY", 1, None, 60).await;
+        link(&db, already, "acct", None).await;
+        sqlx::query("UPDATE BookAccounts SET absent_from_last_scan = 1 WHERE book_id = ?")
+            .bind(already)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let gone = insert_book(&db, "GONE", 1, None, 60).await;
+        link(&db, gone, "acct", None).await;
+        let episode = insert_book(&db, "EP", ContentType::Episode as i32, Some("A1"), 30).await;
+        link(&db, episode, "acct", None).await;
+
+        let account = Account::new("acct".to_string()).unwrap();
+        let stats = client().with_base_url(&url).sync_library(&db, &account).await.unwrap();
+
+        assert_eq!(stats.books_absent, 1, "only GONE is newly absent: {stats:?}");
+        assert!(absent(&db, "GONE", "acct").await);
+        assert!(absent(&db, "ALREADY", "acct").await);
+        assert!(!absent(&db, "EP", "acct").await, "its parent was seen");
+        assert!(!absent(&db, "A1", "acct").await);
+
+        // The public helper follows the same rules.
+        let listed = items(serde_json::json!([{"asin": "A1", "title": "One"}]));
+        let again = client().mark_absent_books(&db, &listed, "acct").await.unwrap();
+        assert_eq!(again, 0, "nothing newly absent the second time");
+        assert!(!absent(&db, "EP", "acct").await);
+    }
+
+    /// A full sync that loses an item (it arrived but could not be imported) marks
+    /// nothing absent, as the paged sync doesn't: the lost item could be any of the books
+    /// that would otherwise be flagged.
+    #[tokio::test]
+    async fn a_full_sync_that_loses_an_item_marks_nothing() {
+        fn respond(target: &str, _nth: usize) -> String {
+            match page_of(target) {
+                1 => r#"{"items":[{"asin":"A1","title":"One","content_type":"Product"},
+                    {"asin":"BROKEN","title":"Two","content_type":"Product"}]}"#
+                    .into(),
+                _ => r#"{"items":[]}"#.into(),
+            }
+        }
+        let (url, _) = scripted_api(respond).await;
+        let db = Database::new_in_memory().await.unwrap();
+        let gone = insert_book(&db, "GONE", 1, None, 60).await;
+        link(&db, gone, "acct", None).await;
+        // BROKEN reaches the import and fails there.
+        sqlx::query(
+            "CREATE TRIGGER refuse_broken BEFORE INSERT ON Books \
+             WHEN NEW.audible_product_id = 'BROKEN' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let account = Account::new("acct".to_string()).unwrap();
+        let stats = client().with_base_url(&url).sync_library(&db, &account).await.unwrap();
+
+        assert_eq!(stats.items_failed, 1, "{stats:?}");
+        assert_eq!(stats.books_absent, 0, "{stats:?}");
+        assert!(!absent(&db, "GONE", "acct").await, "nothing is marked after a loss");
+        assert!(
+            stats.notes.iter().any(|n| n.starts_with("Nothing marked unavailable")),
+            "{:?}",
+            stats.notes
+        );
+    }
+
+    /// #26: `Books.locale` is the store, and the language is stored as upstream does.
+    #[tokio::test]
+    async fn locale_is_the_store_and_language_is_normalised() {
+        let db = Database::new_in_memory().await.unwrap();
+        let client = client();
+        let store = client.store().country_code.clone();
+        let page = items(serde_json::json!([{"asin": "B1", "title": "Book", "language": "  english "}]));
+        client.import_items(&db, &page, "acct").await.unwrap();
+        let (locale, language): (String, Option<String>) =
+            sqlx::query_as("SELECT locale, language FROM Books WHERE audible_product_id = 'B1'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!((locale, language.as_deref()), (store, Some("English")));
+
+        // Stored lower-cased whatever case the store code arrives in.
+        let episode = catalog(serde_json::json!({"asin": "E9", "title": "Episode"}));
+        assert!(import_one_episode(&db, &episode, "UK").await.unwrap());
+        let episode_locale: String =
+            sqlx::query_scalar("SELECT locale FROM Books WHERE audible_product_id = 'E9'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(episode_locale, "uk");
+        let mut tx = WriteTransaction::begin(db.pool()).await.unwrap();
+        let book = items(serde_json::json!([{"asin": "B2", "title": "Book"}]));
+        create_book(tx.conn(), &book[0], "DE").await.unwrap();
+        tx.commit().await.unwrap();
+        let book_locale: String =
+            sqlx::query_scalar("SELECT locale FROM Books WHERE audible_product_id = 'B2'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(book_locale, "de");
+
+        assert_eq!(normalize_language(Some("german")), Some("German".into()));
+        assert_eq!(normalize_language(Some("   ")), None);
+        assert_eq!(normalize_language(Some("ñ")), Some("Ñ".into()));
+        assert_eq!(normalize_language(None), None);
+    }
+
+    #[tokio::test]
+    async fn an_episode_keeps_its_store_language_picture_and_date() {
+        let db = Database::new_in_memory().await.unwrap();
+        let full = catalog(serde_json::json!({
+            "asin": "E1", "title": "Episode", "language": "english",
+            "release_date": "2024-01-02", "product_images": {"500": "https://e/pic.jpg"}
+        }));
+        assert!(import_one_episode(&db, &full, "uk").await.unwrap());
+
+        let sparse = catalog(serde_json::json!({"asin": "E1", "title": "Episode"}));
+        assert!(!import_one_episode(&db, &sparse, "uk").await.unwrap());
+
+        let row: (String, Option<String>, Option<String>, Option<String>, Option<NaiveDate>) =
+            sqlx::query_as(
+                "SELECT locale, language, picture_id, picture_large, date_published \
+                 FROM Books WHERE audible_product_id = 'E1'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "uk".to_string(),
+                Some("English".to_string()),
+                Some("https://e/pic.jpg".to_string()),
+                Some("https://e/pic.jpg".to_string()),
+                NaiveDate::from_ymd_opt(2024, 1, 2)
+            ),
+            "the locale is the store, and a sparse answer erases nothing"
+        );
+    }
+
+    /// #24: an account id in a message about a sync is masked.
+    #[tokio::test]
+    async fn removal_errors_do_not_name_the_account() {
+        let db = Database::new_in_memory().await.unwrap();
+        let error = client()
+            .remove_plus_title_from_library(&db, "someone@example.com", "B1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("someone@example.com"), "{error}");
+        assert!(error.contains("s***@e***.com"), "{error}");
     }
 }

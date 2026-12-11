@@ -26,6 +26,12 @@ use std::path::Path;
 
 /// The version of the identity-tag format, written as `LIBRISYNC_TAGS`. Bump it when
 /// what is written changes, so a retag knows which files are out of date.
+///
+/// Adding `AUDIBLE_ACR` / `AUDIBLE_LOCALE` (Libation's `org.libation` atoms, MP3 TXXX)
+/// deliberately did not bump it: they come from the download's licence
+/// (`DownloadPlan::acr` / `locale`), which a retag doesn't have — it works from the stored
+/// book (`BookMeta`) alone. A bump would mark every file out of date and send each one
+/// through a retag that can't add them.
 pub const TAG_FORMAT_VERSION: u32 = 1;
 
 /// A `moov` larger than this isn't edited (real ones are well under 20 MB, cover included).
@@ -61,6 +67,11 @@ pub const ITUNES_MEAN: &str = "com.apple.iTunes";
 /// The `mean` of the freeform atoms the `tone` tagger writes and Audiobookshelf reads
 /// (`SUBTITLE`, `PUBLISHER`, `SERIES`, …), as Libation writes them.
 pub const PILABOR_MEAN: &str = "com.pilabor.tone";
+
+/// The `mean` Libation writes its Audible provenance atoms under (`AUDIBLE_ACR`,
+/// `AUDIBLE_LOCALE`; `DownloadDecryptBook.FillMissingTags`), used for the same keys so
+/// tools that read Libation's files read ours.
+pub const LIBATION_MEAN: &str = "org.libation";
 
 /// An `ilst` item to set besides the identity tags. Text values only.
 #[derive(Debug, Clone, PartialEq, Eq)]

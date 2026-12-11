@@ -250,7 +250,7 @@ impl AudiobooksdotcomProvider {
             embed_metadata: true,
             chapters,
             join_parts,
-            licence_throttled: false,
+            licence_throttled: false, acr: None, locale: None,
             chapters_from: ChaptersFrom::Unspecified,
         }
     }

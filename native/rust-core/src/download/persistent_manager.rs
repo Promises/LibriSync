@@ -685,7 +685,9 @@ impl PersistentDownloadManager {
         let headers = header_map(&task.request_headers).map_err(to_libation_error)?;
         let label = format!("download {}", task.task_id);
         let url = task.download_url.clone();
-        let fetch = Fetch { url: &url, headers: &headers, partial: &path, label: &label };
+        // The Android engine has no licence size to hand (Kotlin enqueues the URL), so a
+        // response without a length is accepted as it always was.
+        let fetch = Fetch { url: &url, headers: &headers, partial: &path, label: &label, expected_len: None };
         let result = {
             let mut sink = TaskSink { pool, task: &mut *task, callbacks, last_write: None };
             fetch_resumable(http, &fetch, &mut sink, policy, cancel).await
@@ -1140,6 +1142,10 @@ mod tests {
         /// Always answer 200 with the whole file, and close the connection after this
         /// many body bytes (archive.org's on-the-fly zips behave like this).
         IgnoreRangeCloseEvery(usize),
+        /// Honour `Range`, but serve at most this many bytes per request: a complete,
+        /// correctly labelled `206` (`Content-Range: bytes s-e/len`, `Content-Length`)
+        /// that ends before the file does.
+        Blocks(usize),
     }
 
     #[derive(Clone)]
@@ -1226,6 +1232,19 @@ mod tests {
                 return socket.write_all(head.as_bytes()).await;
             }
             let from = start.unwrap_or(0);
+            if let (Mode::Blocks(n), Some(s)) = (mode, start) {
+                let end = (s + n).min(len);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{}/{len}\r\n\
+                     Content-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    end - 1,
+                    end - s
+                );
+                socket.write_all(head.as_bytes()).await?;
+                socket.write_all(&self.file[s..end]).await?;
+                socket.flush().await?;
+                return socket.shutdown().await;
+            }
             let mut head = match start {
                 Some(s) => format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{}/{len}\r\n",
@@ -1242,7 +1261,7 @@ mod tests {
 
             let body = &self.file[from..];
             match mode {
-                Mode::Normal | Mode::IgnoreRange => socket.write_all(body).await?,
+                Mode::Normal | Mode::IgnoreRange | Mode::Blocks(_) => socket.write_all(body).await?,
                 Mode::CloseEvery(n) | Mode::IgnoreRangeCloseEvery(n) => {
                     socket.write_all(&body[..n.min(body.len())]).await?
                 }
@@ -1611,6 +1630,37 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Completed);
         assert_eq!(std::fs::read(&path).unwrap(), book);
         assert_eq!(server.ranges().last().unwrap().as_deref(), Some("bytes=64000-"));
+    }
+
+    /// A server that serves large files in blocks: every `206` is whole and correctly
+    /// labelled but ends before the file does. The next range is requested at once — a
+    /// backoff per block (Libation 0debb98d) would make this take minutes; here the
+    /// backoff is set to 30 s, so any backoff at all fails the deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn whole_short_ranges_are_followed_without_backoff() {
+        let book = book_bytes(400_000);
+        let server = TestServer::start(book.clone(), Mode::Blocks(76_000)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.aaxc");
+        let mut manager = test_manager(1).await;
+        manager.set_retry_policy(RetryPolicy {
+            base_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            ..fast_policy()
+        });
+        let task_id =
+            seed_partial(&manager, &server.url, &path, &book[..20_000], book.len() as u64).await;
+
+        let started = Instant::now();
+        manager.resume_download(&task_id).await.unwrap();
+        let task = wait_settled(&manager, &task_id).await;
+
+        assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.error);
+        assert!(started.elapsed() < Duration::from_secs(10), "backed off: {:?}", started.elapsed());
+        assert_eq!(std::fs::read(&path).unwrap(), book);
+        // 20 000 → 400 000 in 76 000-byte blocks (each at least MIN_BLOCK): five ranges,
+        // more than max_attempts.
+        assert_eq!(server.ranges().len(), 5, "{:?}", server.ranges());
     }
 
     /// Bug 4: a socket that stops sending is abandoned after the stall timeout and the

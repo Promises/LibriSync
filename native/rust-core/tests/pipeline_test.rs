@@ -328,7 +328,7 @@ fn three_track_plan(server: &TestServer, scratch: &Path) -> DownloadPlan {
             end_ms: (i as u64 + 1) * 4000,
         })
         .collect();
-    DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, chapters_from: ChaptersFrom::Unspecified }
+    DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, acr: None, locale: None, chapters_from: ChaptersFrom::Unspecified }
 }
 
 // ------------------------------------------------------------------ tests
@@ -358,7 +358,7 @@ async fn a_store_file_delivered_as_is_still_gets_the_identity_tags() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
@@ -387,7 +387,7 @@ async fn single_plain_m4b_is_tagged_with_cover_and_sidecars() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(Some(cover)), OutputFormat::M4b, root.path(), true);
@@ -652,7 +652,7 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
@@ -668,6 +668,36 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
         .map(|c| c["tags"]["title"].as_str().unwrap())
         .collect();
     assert_eq!(titles, vec!["Part 1", "Part 2"]);
+    // A join drops the parts' metadata, so the store's line (normalised) is written.
+    assert_eq!(tag(&probe, "copyright"), Some("©2021 Ann Author ℗2021 Test House"));
+}
+
+/// Libation 178b7ee1 (`tags.Copyright ??= book.Copyright`): a source file's own copyright
+/// line wins over the store's, and is normalised like it.
+#[tokio::test]
+async fn a_source_files_own_copyright_wins_over_the_store_line() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let book = tone(
+        root.path(),
+        "own-cprt.m4b",
+        440,
+        3,
+        44_100,
+        "aac",
+        &["-metadata", "copyright=&#169;2019 Recording Line (P)2019 Studio", "-f", "ipod"],
+    );
+    let plan = DownloadPlan {
+        parts: vec![plain(server.add("book.m4b", book), "B0CPRT.m4b")],
+        embed_metadata: true,
+        ..Default::default()
+    };
+    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+        .await
+        .expect("pipeline");
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(tag(&probe, "copyright"), Some("©2019 Recording Line ℗2019 Studio"));
 }
 
 /// Audiobooks.com's shape: the whole book is one MP3, and the store's chapters are
@@ -683,7 +713,7 @@ fn one_file_with_store_chapters(server: &TestServer, scratch: &Path) -> Download
             PlanChapter { title: "Chapter 2".into(), start_ms: 3_500, end_ms: 6_000 },
         ],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     }
 }
@@ -772,7 +802,7 @@ async fn joined_mp3_tracks_become_an_m4b_timed_by_the_files() {
             PlanChapter { title: "Second".into(), start_ms: 3_000, end_ms: 9_000 },
         ],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
@@ -822,7 +852,7 @@ async fn zip_parts_are_extracted_flat_and_safely() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::Mp3, root.path(), true);
@@ -874,7 +904,7 @@ fn big_plain_plan(server: &TestServer, scratch: &Path) -> (DownloadPlan, Vec<u8>
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     (plan, bytes)
@@ -987,7 +1017,7 @@ async fn a_truncated_file_fails_validation_and_is_kept() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
@@ -1010,7 +1040,7 @@ async fn a_refused_link_is_reported_as_expired() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let err = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
@@ -1041,7 +1071,7 @@ async fn an_error_page_served_as_200_is_not_audio() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None,
         chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);

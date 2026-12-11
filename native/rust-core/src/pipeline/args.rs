@@ -10,9 +10,10 @@
 //!   `"<Series>, Book 3.0"`;
 //! - series go in `show`/`episode_id` (M4B) or `series`/`series-part` (MP3), which is
 //!   where Audiobookshelf looks, with the sequence exactly as the store gave it;
-//! - `copyright` is the store's own line when known, else made up only when both a
-//!   year and a publisher are known (Android invented the year 2024), normalised as
-//!   Libation does ("(P)" → "℗", "&#169;" → "©");
+//! - `copyright` is the source file's own `cprt` when it has one, else the store's line
+//!   (Libation 178b7ee1: `tags.Copyright ??= book.Copyright`), normalised as Libation
+//!   does ("(P)" → "℗", "&#169;" → "©"), and is never made up (Android invented one,
+//!   with the year 2024, over the AAXC's own line);
 //! - ASIN/ISBN are not stuffed into `grouping` (Audiobookshelf doesn't read them there;
 //!   they go in MP3 TXXX frames and in `metadata.opf`).
 //!
@@ -91,28 +92,81 @@ fn normalise_copyright(text: &str) -> String {
     text.replace("(P)", "℗").replace("&#169;", "©")
 }
 
-/// The store's copyright line when known, else one made from the year and publisher
-/// (only when both are known: Android invented the year 2024). Normalised either way.
-fn copyright(meta: &BookMeta, year: Option<&str>) -> Option<String> {
-    let text = match non_empty(meta.copyright.as_ref()) {
-        Some(copyright) => copyright,
-        None => {
-            let (year, publisher) = (year?, non_empty(meta.publisher.as_ref())?);
-            format!("©{year} {publisher};(P){year} {publisher}")
-        }
-    };
-    Some(normalise_copyright(&text))
+/// The copyright line to write, normalised: the source file's own `cprt`
+/// (`source_copyright`, from ffprobe) when it has one, else the store's line. Libation
+/// 178b7ee1 writes `tags.Copyright ??= book.Copyright`: the recording's own line wins and
+/// the catalogue's only fills a gap. Never made up: with neither, nothing is written.
+/// Joined parts are written with the sources' metadata dropped, so they pass `None` and
+/// get the store's line.
+fn copyright(meta: &BookMeta, source_copyright: Option<&str>) -> Option<String> {
+    source_copyright
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty(meta.copyright.as_ref()))
+        .map(|text| normalise_copyright(&text))
+}
+
+/// The ISO-639-2 code ID3's `TLAN` holds, for a language as the stores name it
+/// ("English", "german", or a code already). The terminological (T) codes, as .NET's
+/// `ThreeLetterISOLanguageName` gives Libation. `None` for anything not recognised:
+/// a wrong code is worse than none.
+pub(crate) fn iso639_2(language: &str) -> Option<&'static str> {
+    const CODES: &[(&str, &str)] = &[
+        ("english", "eng"), ("german", "deu"), ("french", "fra"), ("spanish", "spa"),
+        ("italian", "ita"), ("portuguese", "por"), ("dutch", "nld"), ("japanese", "jpn"),
+        ("chinese", "zho"), ("mandarin", "zho"), ("mandarin chinese", "zho"),
+        ("cantonese", "yue"), ("korean", "kor"), ("russian", "rus"), ("polish", "pol"),
+        ("swedish", "swe"), ("danish", "dan"), ("norwegian", "nor"), ("finnish", "fin"),
+        ("icelandic", "isl"), ("hindi", "hin"), ("arabic", "ara"), ("turkish", "tur"),
+        ("catalan", "cat"), ("czech", "ces"), ("greek", "ell"), ("hebrew", "heb"),
+        ("hungarian", "hun"), ("irish", "gle"), ("latin", "lat"), ("romanian", "ron"),
+        ("ukrainian", "ukr"), ("welsh", "cym"), ("afrikaans", "afr"), ("basque", "eus"),
+        ("galician", "glg"), ("tamil", "tam"), ("urdu", "urd"), ("bengali", "ben"),
+        ("indonesian", "ind"), ("thai", "tha"), ("vietnamese", "vie"), ("persian", "fas"),
+        ("esperanto", "epo"), ("slovak", "slk"), ("slovenian", "slv"), ("croatian", "hrv"),
+        ("serbian", "srp"), ("bulgarian", "bul"), ("lithuanian", "lit"), ("latvian", "lav"),
+        ("estonian", "est"),
+    ];
+    let name = language.trim().to_ascii_lowercase();
+    CODES
+        .iter()
+        .find(|(known, code)| *known == name || *code == name)
+        .map(|(_, code)| *code)
+}
+
+/// Which recording, from which store, a file is: plan-level facts an Audible licence
+/// supplies ([`DownloadPlan::acr`], [`DownloadPlan::locale`]). Empty for other stores.
+///
+/// [`DownloadPlan::acr`]: crate::providers::DownloadPlan::acr
+/// [`DownloadPlan::locale`]: crate::providers::DownloadPlan::locale
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Provenance<'a> {
+    pub acr: Option<&'a str>,
+    pub locale: Option<&'a str>,
+}
+
+impl<'a> Provenance<'a> {
+    pub(crate) fn of(plan: &'a crate::providers::DownloadPlan) -> Self {
+        let text = |v: &'a Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        Provenance { acr: text(&plan.acr), locale: text(&plan.locale) }
+    }
 }
 
 /// The tags an M4B gets beyond what ffmpeg's mp4 muxer can write, added afterwards by
 /// `tags::rewrite_m4b_with`: the `com.pilabor.tone` freeform atoms Audiobookshelf reads
-/// (advplyr/audiobookshelf#1794), and the iTunes `asin` atom. Port of the fixup in
-/// Libation's `AaxcDownloadConvertBase.Step_GetMetadata`. The product id never goes in
-/// `grouping` (Audiobookshelf reads that as the series).
-pub(crate) fn m4b_extra_tags(meta: &BookMeta) -> Vec<crate::tags::ExtraTag> {
-    use crate::tags::{ExtraTag, PILABOR_MEAN};
+/// (advplyr/audiobookshelf#1794), the iTunes `asin` atom, and the recording's
+/// `AUDIBLE_ACR` / `AUDIBLE_LOCALE` under Libation's `org.libation` domain, where
+/// Libation's files carry them (`DownloadDecryptBook.FillMissingTags`, 7dfdc068). Port of
+/// the fixup in Libation's `AaxcDownloadConvertBase.Step_GetMetadata`. The product id
+/// never goes in `grouping` (Audiobookshelf reads that as the series).
+pub(crate) fn m4b_extra_tags(meta: &BookMeta, provenance: Provenance<'_>) -> Vec<crate::tags::ExtraTag> {
+    use crate::tags::{ExtraTag, LIBATION_MEAN, PILABOR_MEAN};
     let tone = |name: &'static str, value: Option<String>| {
         value.map(|value| ExtraTag::Freeform { mean: PILABOR_MEAN, name, value })
+    };
+    let libation = |name: &'static str, value: Option<&str>| {
+        value.map(|value| ExtraTag::Freeform { mean: LIBATION_MEAN, name, value: value.to_string() })
     };
     let asin = non_empty(meta.asin.as_ref());
     [
@@ -123,14 +177,17 @@ pub(crate) fn m4b_extra_tags(meta: &BookMeta) -> Vec<crate::tags::ExtraTag> {
         tone("AUDIBLE_ASIN", asin),
         tone("SERIES", non_empty(meta.series.as_ref())),
         tone("PART", non_empty(meta.series.as_ref()).and(non_empty(meta.series_sequence.as_ref()))),
+        libation("AUDIBLE_ACR", provenance.acr),
+        libation("AUDIBLE_LOCALE", provenance.locale),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-/// Book-level tags for an M4B (iTunes atoms the mp4 muxer writes).
-pub(crate) fn m4b_tags(meta: &BookMeta) -> Tags {
+/// Book-level tags for an M4B (iTunes atoms the mp4 muxer writes). `source_copyright`
+/// is the input file's own copyright line, if it has one and its metadata is kept.
+pub(crate) fn m4b_tags(meta: &BookMeta, source_copyright: Option<&str>) -> Tags {
     let mut tags: Tags = Vec::new();
     tags.push(("title", meta.title.clone()));
     tags.push(("album", meta.title.clone()));
@@ -151,7 +208,7 @@ pub(crate) fn m4b_tags(meta: &BookMeta) -> Tags {
     if let Some(year) = &year {
         tags.push(("date", year.clone()));
     }
-    if let Some(copyright) = copyright(meta, year.as_deref()) {
+    if let Some(copyright) = copyright(meta, source_copyright) {
         tags.push(("copyright", copyright));
     }
     if let Some(description) = non_empty(meta.description.as_ref()) {
@@ -170,11 +227,19 @@ pub(crate) fn m4b_tags(meta: &BookMeta) -> Tags {
 }
 
 /// Book-level ID3v2.3 tags shared by every MP3 the pipeline writes. Keys without a
-/// standard frame (`series`, `series-part`, `asin`, `isbn`, `description`) become TXXX
-/// frames named after the key, which is how Audiobookshelf reads them back.
-fn mp3_common_tags(meta: &BookMeta) -> Tags {
+/// standard frame (`series`, `series-part`, `subtitle`, `asin`, `isbn`, `description`,
+/// `AUDIBLE_ACR`, `AUDIBLE_LOCALE`) become TXXX frames named after the key, which is how
+/// Audiobookshelf reads them back; `language` is `TLAN`, which ID3 defines as an
+/// ISO-639-2 code ([`iso639_2`]), so it is left out when the language isn't known.
+fn mp3_common_tags(meta: &BookMeta, provenance: Provenance<'_>) -> Tags {
     let mut tags: Tags = Vec::new();
     tags.push(("album", meta.title.clone()));
+    if let Some(subtitle) = non_empty(meta.subtitle.as_ref()) {
+        tags.push(("subtitle", subtitle));
+    }
+    if let Some(code) = meta.language.as_deref().and_then(iso639_2) {
+        tags.push(("language", code.to_string()));
+    }
     if let Some(authors) = joined(&meta.authors) {
         tags.push(("artist", authors.clone()));
         tags.push(("album_artist", authors));
@@ -204,6 +269,12 @@ fn mp3_common_tags(meta: &BookMeta) -> Tags {
         tags.push(("description", description));
     }
     tags.push(("genre", genre(meta)));
+    if let Some(acr) = provenance.acr {
+        tags.push(("AUDIBLE_ACR", acr.to_string()));
+    }
+    if let Some(locale) = provenance.locale {
+        tags.push(("AUDIBLE_LOCALE", locale.to_string()));
+    }
     // The identity keys (crate::tags) as TXXX frames. ASIN/ISBN are already above.
     if let Some(identity) = meta.identity() {
         tags.extend(identity.pairs().into_iter().filter(|(k, _)| !matches!(*k, "ASIN" | "ISBN")));
@@ -214,17 +285,23 @@ fn mp3_common_tags(meta: &BookMeta) -> Tags {
 /// Tags for chapter `n` of `total` in MP3-per-chapter output. `title` is the chapter
 /// name: Audiobookshelf uses per-file titles as chapter names only when they are all
 /// set, unique and differ from the book title.
-pub(crate) fn mp3_chapter_tags(meta: &BookMeta, title: &str, n: usize, total: usize) -> Tags {
+pub(crate) fn mp3_chapter_tags(
+    meta: &BookMeta,
+    provenance: Provenance<'_>,
+    title: &str,
+    n: usize,
+    total: usize,
+) -> Tags {
     let mut tags: Tags = vec![("title", title.to_string())];
-    tags.extend(mp3_common_tags(meta));
+    tags.extend(mp3_common_tags(meta, provenance));
     tags.push(("track", format!("{n}/{total}")));
     tags
 }
 
 /// Tags for a whole book stored as one MP3.
-pub(crate) fn mp3_book_tags(meta: &BookMeta) -> Tags {
+pub(crate) fn mp3_book_tags(meta: &BookMeta, provenance: Provenance<'_>) -> Tags {
     let mut tags: Tags = vec![("title", meta.title.clone())];
-    tags.extend(mp3_common_tags(meta));
+    tags.extend(mp3_common_tags(meta, provenance));
     tags
 }
 
@@ -558,7 +635,7 @@ mod tests {
 
     #[test]
     fn m4b_tags_fix_the_android_quirks() {
-        let tags = m4b_tags(&meta());
+        let tags = m4b_tags(&meta(), None);
         assert_eq!(get(&tags, "title"), Some("The \"Quoted\" Book"));
         // The title, not "<Series>, Book 2.5" — Audiobookshelf reads album as the title.
         assert_eq!(get(&tags, "album"), Some("The \"Quoted\" Book"));
@@ -568,7 +645,8 @@ mod tests {
         assert_eq!(get(&tags, "show"), Some("Saga"));
         assert_eq!(get(&tags, "episode_id"), Some("2.5"));
         assert_eq!(get(&tags, "date"), Some("2019"));
-        assert_eq!(get(&tags, "copyright"), Some("©2019 Pub House;℗2019 Pub House"));
+        // No line from the source or the store: nothing written.
+        assert_eq!(get(&tags, "copyright"), None);
         assert_eq!(get(&tags, "synopsis"), get(&tags, "description"), "ldes carries the long description");
         assert_eq!(get(&tags, "genre"), Some("Fantasy; Epic"));
         assert_eq!(get(&tags, "media_type"), Some("2"));
@@ -580,24 +658,44 @@ mod tests {
     }
 
     #[test]
-    fn the_store_copyright_wins_and_is_normalised_as_libation_does() {
+    fn the_store_copyright_fills_a_gap_and_is_normalised_as_libation_does() {
         let mut m = meta();
         m.copyright = Some("&#169;2024 Bentley Little (P)2025 Journalstone".into());
-        assert_eq!(get(&m4b_tags(&m), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
+        assert_eq!(get(&m4b_tags(&m, None), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
+        // A blank source line is no line.
+        assert_eq!(get(&m4b_tags(&m, Some("  ")), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
         // Without a year or publisher, the store's line still stands.
         m.release_date = None;
         m.publisher = None;
-        assert_eq!(get(&m4b_tags(&m), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
+        assert_eq!(get(&m4b_tags(&m, None), "copyright"), Some("©2024 Bentley Little ℗2025 Journalstone"));
         m.copyright = Some("   ".into());
-        assert_eq!(get(&m4b_tags(&m), "copyright"), None);
+        assert_eq!(get(&m4b_tags(&m, None), "copyright"), None);
     }
 
     #[test]
-    fn m4b_extra_tags_are_the_ones_libation_adds_for_audiobookshelf() {
-        use crate::tags::{ExtraTag, PILABOR_MEAN};
-        let tone = |name: &'static str, value: &str| ExtraTag::Freeform { mean: PILABOR_MEAN, name, value: value.into() };
+    fn the_source_files_own_copyright_wins_over_the_stores_and_is_normalised() {
+        let mut m = meta();
+        m.copyright = Some("©2024 Store Line (P)2024 Store".into());
         assert_eq!(
-            m4b_extra_tags(&meta()),
+            get(&m4b_tags(&m, Some("&#169;2019 Recording Line (P)2019 Studio")), "copyright"),
+            Some("©2019 Recording Line ℗2019 Studio")
+        );
+        m.copyright = None;
+        assert_eq!(
+            get(&m4b_tags(&m, Some(" (P)2019 Studio ")), "copyright"),
+            Some("℗2019 Studio")
+        );
+    }
+
+    const RECORDING: Provenance<'static> = Provenance { acr: Some("CR!ABC123"), locale: Some("uk") };
+
+    #[test]
+    fn m4b_extra_tags_are_the_ones_libation_adds_for_audiobookshelf() {
+        use crate::tags::{ExtraTag, LIBATION_MEAN, PILABOR_MEAN};
+        let tone = |name: &'static str, value: &str| ExtraTag::Freeform { mean: PILABOR_MEAN, name, value: value.into() };
+        let libation = |name: &'static str, value: &str| ExtraTag::Freeform { mean: LIBATION_MEAN, name, value: value.into() };
+        assert_eq!(
+            m4b_extra_tags(&meta(), RECORDING),
             vec![
                 tone("SUBTITLE", "A Subtitle"),
                 tone("PUBLISHER", "Pub House"),
@@ -606,18 +704,36 @@ mod tests {
                 tone("AUDIBLE_ASIN", "B0TEST"),
                 tone("SERIES", "Saga"),
                 tone("PART", "2.5"),
+                libation("AUDIBLE_ACR", "CR!ABC123"),
+                libation("AUDIBLE_LOCALE", "uk"),
             ]
         );
         // Nothing known, nothing written; a sequence without a series isn't a part.
         let bare = BookMeta { series_sequence: Some("3".into()), ..Default::default() };
-        assert!(m4b_extra_tags(&bare).is_empty());
+        assert!(m4b_extra_tags(&bare, Provenance::default()).is_empty());
     }
 
     #[test]
-    fn copyright_needs_a_real_year() {
+    fn provenance_comes_from_the_plan_and_ignores_blanks() {
+        let plan = crate::providers::DownloadPlan {
+            acr: Some(" CR!X ".into()),
+            locale: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(Provenance::of(&plan), Provenance { acr: Some("CR!X"), locale: None });
+        assert_eq!(Provenance::of(&Default::default()), Provenance::default());
+    }
+
+    #[test]
+    fn copyright_is_never_made_up() {
+        // Year and publisher are known, but no store line: Android synthesised one, and
+        // it replaced the AAXC's own `cprt`. Now nothing is written.
+        let m = meta();
+        assert!(m.release_date.is_some() && m.publisher.is_some());
+        assert_eq!(get(&m4b_tags(&m, None), "copyright"), None);
         let mut m = meta();
         m.release_date = None;
-        let tags = m4b_tags(&m);
+        let tags = m4b_tags(&m, None);
         assert_eq!(get(&tags, "copyright"), None);
         assert_eq!(get(&tags, "date"), None);
     }
@@ -625,7 +741,7 @@ mod tests {
     #[test]
     fn minimal_meta_still_tags_title_and_genre() {
         let m = BookMeta { product_id: "x".into(), title: "T".into(), ..Default::default() };
-        let tags = m4b_tags(&m);
+        let tags = m4b_tags(&m, None);
         assert_eq!(get(&tags, "title"), Some("T"));
         assert_eq!(get(&tags, "genre"), Some("Audiobook"));
         assert_eq!(get(&tags, "artist"), None);
@@ -634,7 +750,7 @@ mod tests {
 
     #[test]
     fn mp3_chapter_tags_identify_the_chapter_and_the_book() {
-        let tags = mp3_chapter_tags(&meta(), "Chapter Three", 3, 12);
+        let tags = mp3_chapter_tags(&meta(), RECORDING, "Chapter Three", 3, 12);
         assert_eq!(get(&tags, "title"), Some("Chapter Three"));
         assert_eq!(get(&tags, "album"), Some("The \"Quoted\" Book"));
         assert_eq!(get(&tags, "track"), Some("3/12"));
@@ -644,6 +760,30 @@ mod tests {
         assert_eq!(get(&tags, "asin"), Some("B0TEST"));
         assert_eq!(get(&tags, "isbn"), Some("9780000000001"));
         assert_eq!(get(&tags, "publisher"), Some("Pub House"));
+        assert_eq!(get(&tags, "subtitle"), Some("A Subtitle"));
+        assert_eq!(get(&tags, "language"), Some("eng"), "TLAN is an ISO-639-2 code");
+        assert_eq!(get(&tags, "AUDIBLE_ACR"), Some("CR!ABC123"));
+        assert_eq!(get(&tags, "AUDIBLE_LOCALE"), Some("uk"));
+    }
+
+    #[test]
+    fn mp3_language_is_an_iso_639_2_code_or_nothing() {
+        assert_eq!(iso639_2("English"), Some("eng"));
+        assert_eq!(iso639_2(" german "), Some("deu"));
+        assert_eq!(iso639_2("Mandarin Chinese"), Some("zho"));
+        assert_eq!(iso639_2("eng"), Some("eng"), "a code passes through");
+        assert_eq!(iso639_2("Klingon"), None);
+        assert_eq!(iso639_2(""), None);
+        let unknown = BookMeta { language: Some("Klingon".into()), ..meta() };
+        assert_eq!(get(&mp3_book_tags(&unknown, Provenance::default()), "language"), None);
+    }
+
+    #[test]
+    fn mp3_book_tags_skip_provenance_other_stores_lack() {
+        let tags = mp3_book_tags(&meta(), Provenance::default());
+        assert_eq!(get(&tags, "subtitle"), Some("A Subtitle"));
+        assert_eq!(get(&tags, "AUDIBLE_ACR"), None);
+        assert_eq!(get(&tags, "AUDIBLE_LOCALE"), None);
     }
 
     #[test]

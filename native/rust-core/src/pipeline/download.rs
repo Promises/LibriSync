@@ -5,11 +5,14 @@
 //! A cancel is reported as [`FailureKind::Cancelled`], never as a finished download; the
 //! final length is checked against `Content-Length` / `Content-Range`; a `200` answer to
 //! a `Range` request restarts from zero instead of appending a second copy (Libation
-//! 44cae690); stalled sockets time out; and dropped connections, early EOFs and short
-//! `206`s reconnect with a new `Range`, with backoff, until [`RetryPolicy::max_attempts`]
-//! consecutive attempts gain nothing (Libation e165d300, 0debb98d, 5503a9d7, 4cd78478,
-//! a606a552, 8cc9da4f). The engines differ only in their [`FetchSink`]: where the
-//! validator of a partial is kept and where progress goes.
+//! 44cae690); stalled sockets time out; a `206` that delivers its whole range short of
+//! the end is followed at once by a request for the next range (0debb98d); and dropped
+//! connections and early EOFs reconnect with a new `Range`, with backoff, until
+//! [`RetryPolicy::max_attempts`] consecutive attempts gain nothing (Libation e165d300,
+//! 5503a9d7, 4cd78478, a606a552, 8cc9da4f). A response that announces no length is
+//! accepted as complete only when nothing else states the size (`Fetch::expected_len`).
+//! The engines differ only in their [`FetchSink`]: where the validator of a partial is
+//! kept and where progress goes.
 //!
 //! Pipeline layout: bytes stream into `<target>.part`; only a verified-complete file is
 //! renamed to `<target>`. A later run finds either the finished file (reused) or the
@@ -49,6 +52,11 @@ const MAX_ATTEMPTS: u32 = 5;
 const BASE_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const WRITE_BUFFER: usize = 256 * 1024;
+/// The least a whole short `206` must deliver for the next range to be requested at once.
+/// A server serving in blocks sends real blocks (megabytes); one that hands out a few
+/// bytes per response is misbehaving, and following it without a pause would be a tight
+/// request loop. Below this, it is a retry with the usual backoff.
+const MIN_BLOCK: u64 = 64 * 1024;
 
 /// Timing of [`fetch_resumable`]. Production uses [`RetryPolicy::default`]; tests
 /// shorten it so a reconnect or a stall doesn't cost real seconds.
@@ -132,6 +140,9 @@ pub(crate) struct PartRequest<'a> {
     pub target: &'a Path,
     /// 1-based part number, for progress.
     pub part: usize,
+    /// The size the plan states for this part ([`crate::providers::DownloadPart::Aaxc`]'s
+    /// `content_size`), used only when the server announces no length.
+    pub expected_len: Option<u64>,
 }
 
 /// The partial-download path for `target`.
@@ -224,6 +235,11 @@ pub(crate) async fn remove_meta(partial: &Path) {
 enum Attempt {
     /// The partial holds the whole object, of this length.
     Complete(u64),
+    /// A `206` delivered its whole range cleanly, at least [`MIN_BLOCK`] bytes of it, and
+    /// stopped short of the object's end: a server that serves large files in blocks. Ask
+    /// for the next range at once — no backoff, no warning (Libation 0debb98d: only a
+    /// range that itself ended early is a failure).
+    NextRange,
     /// Worth another try. `progressed` = the partial now holds more than it did before the
     /// attempt, so the failure counter resets.
     Retry { error: PipelineError, progressed: bool },
@@ -310,7 +326,13 @@ pub(crate) async fn fetch_part(
     let headers = header_map(req.headers)?;
     let partial = partial_path(req.target);
     let label = format!("pipeline: part {}", req.part);
-    let fetch = Fetch { url: req.url, headers: &headers, partial: &partial, label: &label };
+    let fetch = Fetch {
+        url: req.url,
+        headers: &headers,
+        partial: &partial,
+        label: &label,
+        expected_len: req.expected_len,
+    };
     let mut sink = PipelineSink { reporter, part: req.part };
     fetch_resumable(http, &fetch, &mut sink, &RetryPolicy::default(), cancel).await?;
     tokio::fs::rename(&partial, req.target)
@@ -329,6 +351,11 @@ pub(crate) struct Fetch<'a> {
     pub partial: &'a Path,
     /// Prefix for log lines ("pipeline: part 2").
     pub label: &'a str,
+    /// The object's size from elsewhere (an Audible licence's `content_size_in_bytes`).
+    /// The server's own length always wins; this only stands in when the server gives
+    /// none (a `200` without `Content-Length`, a `Content-Range` total of `*`). Then the
+    /// download is complete only at exactly this size, instead of at whatever EOF.
+    pub expected_len: Option<u64>,
 }
 
 /// Download `fetch.url` into `fetch.partial`, resuming what is there, reconnecting with a
@@ -352,6 +379,10 @@ pub(crate) async fn fetch_resumable<S: FetchSink>(
         }
         match attempt(http, fetch, sink, policy, cancel).await? {
             Attempt::Complete(len) => return Ok(len),
+            Attempt::NextRange => {
+                failures = 0;
+                log::debug!("{}: range delivered; requesting the next one", fetch.label);
+            }
             Attempt::Retry { error, progressed } => {
                 failures = if progressed { 1 } else { failures + 1 };
                 if failures >= policy.max_attempts.max(1) {
@@ -518,6 +549,8 @@ async fn attempt<S: FetchSink>(
     let mut rate: Option<u64> = None;
     sink.progress(done, total, None, true).await;
 
+    // A 206's own Content-Length is the size of the range it serves.
+    let body_len = response.content_length();
     let mut stream = response.bytes_stream();
     let stream_error: Option<PipelineError> = loop {
         let next = tokio::select! {
@@ -569,11 +602,61 @@ async fn attempt<S: FetchSink>(
         return Ok(Attempt::Retry { error, progressed });
     }
     let on_disk = tokio::fs::metadata(partial).await.map(|m| m.len()).unwrap_or(0);
+    // A whole range, as its own Content-Length announced it, received in order: the
+    // server serves in blocks. One without a length, or cut short, is not that.
+    let whole_range = is_whole_block(
+        status == StatusCode::PARTIAL_CONTENT && progressed,
+        body_len,
+        done - start_at,
+    );
+    judge_length(
+        on_disk,
+        total,
+        fetch.expected_len,
+        whole_range,
+        progressed,
+        sink,
+        partial,
+        rate,
+    )
+    .await
+}
+
+/// Whether a cleanly ended `206` that gained bytes (`partial_and_progressed`) was a whole
+/// block: it delivered exactly the length it announced (`body_len`), and at least
+/// [`MIN_BLOCK`] of it.
+fn is_whole_block(partial_and_progressed: bool, body_len: Option<u64>, received: u64) -> bool {
+    partial_and_progressed && body_len == Some(received) && received >= MIN_BLOCK
+}
+
+/// Decide what a cleanly ended response left on disk. The server's length (`announced`)
+/// decides; without one, `expected` (the licence's size) stands in, and only with
+/// neither is whatever arrived accepted (Libation 44cae690 refuses that case outright;
+/// non-Audible stores have no other size to check against). `whole_range`: the response
+/// was a `206` that delivered its entire range, so stopping short of the end is a server
+/// serving in blocks, not a failure.
+#[allow(clippy::too_many_arguments)]
+async fn judge_length<S: FetchSink>(
+    on_disk: u64,
+    announced: Option<u64>,
+    expected: Option<u64>,
+    whole_range: bool,
+    progressed: bool,
+    sink: &mut S,
+    partial: &Path,
+    rate: Option<u64>,
+) -> Result<Attempt, PipelineError> {
+    let (total, whose) = match (announced, expected) {
+        (Some(total), _) => (Some(total), "the server announced"),
+        (None, Some(expected)) => (Some(expected), "the licence states"),
+        (None, None) => (None, ""),
+    };
     match total {
+        Some(total) if on_disk < total && whole_range => Ok(Attempt::NextRange),
         Some(total) if on_disk < total => Ok(Attempt::Retry {
             error: PipelineError::new(
                 FailureKind::Network,
-                format!("connection closed early ({on_disk} of {total} bytes)"),
+                format!("connection closed early ({on_disk} of {total} bytes {whose})"),
             ),
             progressed,
         }),
@@ -582,7 +665,7 @@ async fn attempt<S: FetchSink>(
             Ok(Attempt::Retry {
                 error: PipelineError::new(
                     FailureKind::Http,
-                    format!("received {on_disk} bytes but the server announced {total}"),
+                    format!("received {on_disk} bytes but {whose} {total}"),
                 ),
                 progressed: false,
             })
@@ -605,6 +688,19 @@ mod tests {
         assert_eq!(parse_content_range("bytes */1000"), Some((None, Some(1000))));
         assert_eq!(parse_content_range("items 1-2/3"), None);
         assert_eq!(parse_content_range("bytes x-y/z"), None);
+    }
+
+    #[test]
+    fn only_a_whole_block_of_real_size_skips_the_backoff() {
+        assert!(is_whole_block(true, Some(MIN_BLOCK), MIN_BLOCK));
+        assert!(is_whole_block(true, Some(4 * 1024 * 1024), 4 * 1024 * 1024));
+        // A few bytes per response is a misbehaving server: back off.
+        assert!(!is_whole_block(true, Some(1_000), 1_000));
+        // Cut short of its own length, or no length at all.
+        assert!(!is_whole_block(true, Some(MIN_BLOCK * 2), MIN_BLOCK));
+        assert!(!is_whole_block(true, None, MIN_BLOCK));
+        // Not a 206, or nothing gained.
+        assert!(!is_whole_block(false, Some(MIN_BLOCK), MIN_BLOCK));
     }
 
     #[test]
@@ -648,6 +744,96 @@ mod tests {
         let no_tag = meta(Some(100), None, Some("Mon"));
         assert!(!no_tag.same_object(&meta(Some(100), None, Some("Tue"))));
         assert!(no_tag.same_object(&meta(Some(100), Some("\"x\""), Some("Mon"))));
+    }
+
+    /// A sink that keeps the partial's record in memory.
+    #[derive(Default)]
+    struct MemorySink {
+        meta: Option<PartMeta>,
+    }
+
+    impl FetchSink for MemorySink {
+        async fn recall(&mut self, _partial: &Path) -> Option<PartMeta> {
+            self.meta.clone()
+        }
+        async fn remember(&mut self, _partial: &Path, meta: &PartMeta) -> Result<(), PipelineError> {
+            self.meta = Some(meta.clone());
+            Ok(())
+        }
+        async fn forget(&mut self, _partial: &Path) {
+            self.meta = None;
+        }
+        async fn progress(&mut self, _: u64, _: Option<u64>, _: Option<u64>, _: bool) {}
+    }
+
+    /// Answer every request `200` with `body` and no `Content-Length` (the end of the
+    /// body is the connection closing). Counts requests.
+    async fn lengthless_server(body: &'static [u8]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/book.aaxc", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, hits)
+    }
+
+    async fn fetch_lengthless(expected_len: Option<u64>) -> (Result<u64, PipelineError>, usize) {
+        static BODY: &[u8] = b"0123456789";
+        let (url, hits) = lengthless_server(BODY).await;
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("book.aaxc.part");
+        let headers = HeaderMap::new();
+        let fetch = Fetch { url: &url, headers: &headers, partial: &partial, label: "test", expected_len };
+        let policy = RetryPolicy {
+            stall_timeout: Duration::from_secs(2),
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        let result = fetch_resumable(
+            &reqwest::Client::new(),
+            &fetch,
+            &mut MemorySink::default(),
+            &policy,
+            &CancellationToken::new(),
+        )
+        .await;
+        (result, hits.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_lengthless_response_is_complete_only_at_the_licences_size() {
+        // No size from anywhere: whatever arrived is all there is (as before).
+        let (result, _) = fetch_lengthless(None).await;
+        assert_eq!(result.unwrap(), 10);
+        // The licence agrees: complete.
+        let (result, _) = fetch_lengthless(Some(10)).await;
+        assert_eq!(result.unwrap(), 10);
+        // The licence says there is more: an early end, retried, never "complete".
+        let (result, hits) = fetch_lengthless(Some(20)).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FailureKind::Network, "{error:?}");
+        assert!(error.message.contains("10 of 20 bytes the licence states"), "{}", error.message);
+        assert!(hits >= 2, "retried: {hits}");
+        // More than the licence states: refused.
+        let (result, _) = fetch_lengthless(Some(5)).await;
+        assert!(result.unwrap_err().message.contains("received 10 bytes but the licence states 5"));
     }
 
     #[test]

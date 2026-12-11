@@ -579,10 +579,22 @@ fn standardized_extension(extension: &str) -> String {
 /// `FileManager/FileUtility.cs` GetValidFilename() (a7e9479e: the extension is left
 /// out of sanitising)
 fn sanitize_relative_path(rendered: &str, extension: &str) -> Vec<String> {
-    let ext = standardized_extension(extension);
-
     let parts: Vec<&str> = rendered.split('/').collect();
     let (file_part, dir_parts) = parts.split_last().expect("split yields at least one part");
+    sanitize_components(dir_parts, file_part, extension)
+}
+
+/// A relative path (`/`-joined) from folder names and a file name that are each *one*
+/// component, whatever they contain: a `/` in a title is sanitised, never a separator.
+/// Same sanitising and length caps as a rendered naming template (every folder capped at
+/// [`MAX_COMPONENT_LENGTH`] bytes, the file name's stem leaving room for the extension
+/// and a collision suffix).
+pub fn sanitize_relative_components(folders: &[&str], file_name: &str, extension: &str) -> String {
+    sanitize_components(folders, file_name, extension).join("/")
+}
+
+fn sanitize_components(dir_parts: &[&str], file_part: &str, extension: &str) -> Vec<String> {
+    let ext = standardized_extension(extension);
 
     let mut components: Vec<String> = dir_parts
         .iter()

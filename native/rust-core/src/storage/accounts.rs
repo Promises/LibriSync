@@ -190,13 +190,20 @@ fn account_provider(account: &serde_json::Value) -> &str {
     account["provider"].as_str().unwrap_or("audible")
 }
 
-/// Save an account, keeping the stored tokens when they are newer.
+/// Save a copy of an account someone held, never undoing a newer save of its sign-in.
 ///
-/// For callers that refresh a token and then save the whole account they hold (the
-/// Android token and sync workers after `refreshAccessToken`). If the stored row is the
-/// same device registration and its access token expires later than the one being saved,
-/// the stored access and refresh tokens are kept: a stale copy can't put an older token
-/// over one a concurrent refresh already saved. Everything else is saved as given.
+/// For callers that save the whole account they hold (the Android token and sync workers
+/// after `refreshAccessToken`, the UI after a refresh). Two protections:
+///
+/// - **Another registration is stored**: the stored row has a device serial and the copy
+///   carries a different one (or none). The account was signed in again after the copy
+///   was read, so the copy holds the *old* registration: the stored identity, tokens
+///   included, is kept. Only [`save_account_from_sign_in`] replaces a registration.
+/// - **Same registration, newer stored token**: the stored access token expires later
+///   than the copy's, so the stored access and refresh tokens are kept: a stale copy
+///   can't put an older token over one a concurrent refresh already saved.
+///
+/// Everything else is saved as given.
 pub async fn save_account_keeping_newer_tokens(
     pool: &SqlitePool,
     account_id: &str,
@@ -218,13 +225,22 @@ pub async fn save_account_keeping_newer_tokens(
             serde_json::from_str(&stored_identity).map_err(|e| {
                 LibationError::InvalidState(format!("Corrupt identity JSON in database: {}", e))
             })?;
-        if stored_tokens_are_newer(&stored_identity, &incoming["identity"]) {
+        if registration_was_replaced(&stored_identity, &incoming["identity"]) {
+            if let Some(account) = incoming.as_object_mut() {
+                account.insert("identity".into(), stored_identity);
+            }
+            eprintln!(
+                "Saving account '{}': kept the stored sign-in, a later registration than the one given",
+                crate::text::mask_account_id(account_id)
+            );
+        } else if stored_tokens_are_newer(&stored_identity, &incoming["identity"]) {
             if let Some(identity) = incoming.get_mut("identity").and_then(|i| i.as_object_mut()) {
                 identity.insert("access_token".into(), stored_identity["access_token"].clone());
                 identity.insert("refresh_token".into(), stored_identity["refresh_token"].clone());
             }
             eprintln!(
-                "Saving account '{account_id}': kept the stored tokens, which are newer than the ones given"
+                "Saving account '{}': kept the stored tokens, which are newer than the ones given",
+                crate::text::mask_account_id(account_id)
             );
         }
     }
@@ -232,20 +248,40 @@ pub async fn save_account_keeping_newer_tokens(
     commit_or_roll_back(tx, written).await
 }
 
+/// Save an account the user has just signed in to: its identity replaces the stored one,
+/// even when it is another device registration (Sign In Again, or a first sign-in).
+///
+/// The only save that may change an account's registration; every save of a copy goes
+/// through [`save_account_keeping_newer_tokens`], which refuses to.
+pub async fn save_account_from_sign_in(
+    pool: &SqlitePool,
+    account_id: &str,
+    account_json: &str,
+) -> Result<()> {
+    save_account(pool, account_id, account_json).await
+}
+
+/// The identity's device serial, when it has a non-empty one.
+fn device_serial(identity: &serde_json::Value) -> Option<&str> {
+    identity["device_serial_number"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// The stored row is a device registration (it has a serial) and the copy isn't that
+/// one: another serial, or none (a copy read before the account had one).
+fn registration_was_replaced(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    device_serial(stored).is_some_and(|stored_serial| device_serial(incoming) != Some(stored_serial))
+}
+
 /// Same device serial (non-empty), and the stored access token expires strictly later.
 fn stored_tokens_are_newer(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
-    let serial = |identity: &serde_json::Value| {
-        identity["device_serial_number"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-    };
     let expiry = |identity: &serde_json::Value| {
         identity["access_token"]["expires_at"]
             .as_str()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
     };
-    match (serial(stored), serial(incoming), expiry(stored), expiry(incoming)) {
+    match (device_serial(stored), device_serial(incoming), expiry(stored), expiry(incoming)) {
         (Some(a), Some(b), Some(stored_expiry), Some(incoming_expiry)) => {
             a == b && stored_expiry > incoming_expiry
         }
@@ -1084,7 +1120,7 @@ mod tests {
         assert_eq!(row["identity"]["refresh_token"], "refresh-newer");
         assert_eq!(row["account_name"], "New name");
 
-        // A later token, or another device's (a new sign-in), is saved as given.
+        // A later token of the same registration is saved as given.
         save_account_keeping_newer_tokens(
             db.pool(),
             "acct:us",
@@ -1093,14 +1129,101 @@ mod tests {
         .await
         .unwrap();
         assert!(get_account(db.pool(), "acct:us").await.unwrap().unwrap().contains("\"later\""));
-        save_account_keeping_newer_tokens(
+    }
+
+    fn registered(token: &str, expires: &str, serial: Option<&str>, name: &str) -> String {
+        let mut identity = serde_json::json!({
+            "access_token": {"token": token, "expires_at": expires},
+            "refresh_token": format!("refresh-{token}"),
+        });
+        if let Some(serial) = serial {
+            identity["device_serial_number"] = serial.into();
+        }
+        serde_json::json!({
+            "account_id": "acct:us", "account_name": name, "locale": {"country_code": "us"},
+            "identity": identity,
+        })
+        .to_string()
+    }
+
+    async fn stored(db: &Database) -> serde_json::Value {
+        serde_json::from_str(&get_account(db.pool(), "acct:us").await.unwrap().unwrap()).unwrap()
+    }
+
+    /// A worker read the account before Sign In Again and saves its copy afterwards: the
+    /// copy is the old registration, even with a later-expiring token, and must not undo
+    /// the sign-in. The rest of the copy is still saved.
+    #[tokio::test]
+    async fn a_copy_of_an_older_registration_keeps_the_stored_sign_in() {
+        let db = Database::new_in_memory().await.unwrap();
+        save_account_from_sign_in(
             db.pool(),
             "acct:us",
-            &account("resigned", "2030-01-01T10:00:00Z", "dev2", "N"),
+            &registered("signed-in", "2030-01-01T10:00:00Z", Some("new-dev"), "Old name"),
         )
         .await
         .unwrap();
-        assert!(get_account(db.pool(), "acct:us").await.unwrap().unwrap().contains("\"resigned\""));
+
+        save_account_keeping_newer_tokens(
+            db.pool(),
+            "acct:us",
+            &registered("stale", "2030-01-01T12:00:00Z", Some("old-dev"), "New name"),
+        )
+        .await
+        .unwrap();
+        let row = stored(&db).await;
+        assert_eq!(row["identity"]["device_serial_number"], "new-dev");
+        assert_eq!(row["identity"]["access_token"]["token"], "signed-in");
+        assert_eq!(row["identity"]["refresh_token"], "refresh-signed-in");
+        assert_eq!(row["account_name"], "New name");
+
+        // A copy from before the account had a registration at all is refused the same way.
+        save_account_keeping_newer_tokens(
+            db.pool(),
+            "acct:us",
+            &registered("legacy", "2030-01-01T12:00:00Z", None, "N"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored(&db).await["identity"]["access_token"]["token"], "signed-in");
+    }
+
+    /// Signing in again replaces the registration, whatever its token expiry.
+    #[tokio::test]
+    async fn a_sign_in_replaces_the_stored_registration() {
+        let db = Database::new_in_memory().await.unwrap();
+        save_account(
+            db.pool(),
+            "acct:us",
+            &registered("old", "2030-01-01T12:00:00Z", Some("old-dev"), "A"),
+        )
+        .await
+        .unwrap();
+
+        save_account_from_sign_in(
+            db.pool(),
+            "acct:us",
+            &registered("resigned", "2030-01-01T10:00:00Z", Some("new-dev"), "A"),
+        )
+        .await
+        .unwrap();
+        let row = stored(&db).await;
+        assert_eq!(row["identity"]["device_serial_number"], "new-dev");
+        assert_eq!(row["identity"]["access_token"]["token"], "resigned");
+
+        // And a legacy row without a serial takes a copy as given: nothing to protect.
+        let db = Database::new_in_memory().await.unwrap();
+        save_account(db.pool(), "acct:us", &registered("legacy", "2030-01-01T12:00:00Z", None, "A"))
+            .await
+            .unwrap();
+        save_account_keeping_newer_tokens(
+            db.pool(),
+            "acct:us",
+            &registered("copy", "2030-01-01T10:00:00Z", Some("dev"), "A"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored(&db).await["identity"]["access_token"]["token"], "copy");
     }
 
     #[tokio::test]

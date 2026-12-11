@@ -20,7 +20,7 @@ pub mod write;
 pub use read::{read_identity, FileIdentity};
 pub use write::{
     rewrite_m4b, rewrite_m4b_with, write_m4b, write_m4b_file, ExtraTag, IdentityTags, Placement, Written, ITUNES_MEAN,
-    PILABOR_MEAN, TAG_FORMAT_VERSION,
+    LIBATION_MEAN, PILABOR_MEAN, TAG_FORMAT_VERSION,
 };
 
 /// Whether a file's tags (`found`) already say what [`IdentityTags`] would write, in the

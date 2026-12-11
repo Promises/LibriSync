@@ -108,6 +108,20 @@ impl AudibleProvider {
         (chapters, chapters_from): (Vec<PlanChapter>, ChaptersFrom),
     ) -> Result<DownloadPlan> {
         let licence_throttled = license.throttled_fallback;
+        // The licence's content reference describes the file it grants — except on the
+        // AAX fallback, whose metadata is Audible's default version, not the AAX file.
+        let reference = (!is_aax_fallback(&license))
+            .then(|| license.content_metadata.content_reference.as_ref())
+            .flatten();
+        let acr = reference
+            .and_then(|r| r.acr.as_deref())
+            .map(str::trim)
+            .filter(|acr| !acr.is_empty())
+            .map(str::to_string);
+        let content_size = reference
+            .and_then(|r| r.content_size_in_bytes)
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|&size| size > 0);
 
         // Filename extension from the URL, falling back by DRM type (mirrors the
         // logic in the existing nativeGetDownloadLicense).
@@ -164,6 +178,7 @@ impl AudibleProvider {
                     key: hex::encode(&kd.key_part_1),
                     iv: hex::encode(iv),
                     filename,
+                    content_size,
                 }
             }
         } else {
@@ -181,6 +196,9 @@ impl AudibleProvider {
             chapters_from,
             join_parts: false,
             licence_throttled,
+            acr,
+            // Set by the caller, which knows the store the licence came from.
+            locale: None,
         })
     }
 }
@@ -344,7 +362,9 @@ impl Provider for AudibleProvider {
         } else {
             (Vec::new(), ChaptersFrom::Unspecified)
         };
-        Self::plan_from_license(item_ref, license, chapters)
+        let mut plan = Self::plan_from_license(item_ref, license, chapters)?;
+        plan.locale = Some(client.store().country_code.to_ascii_lowercase());
+        Ok(plan)
     }
 }
 
@@ -424,6 +444,31 @@ mod tests {
         .unwrap();
         assert!(!plan.licence_throttled);
         assert!(matches!(&plan.parts[..], [DownloadPart::Aaxc { .. }]));
+    }
+
+    #[test]
+    fn an_aaxc_plan_carries_the_licences_acr_and_size_but_the_aax_fallback_does_not() {
+        let mut granted = licence(vec![0; 16], Some(vec![0; 16]), false);
+        granted.content_metadata = metadata("CR!GRANTED", 3, "One");
+        let plan = AudibleProvider::plan_from_license(
+            "B0TEST",
+            granted,
+            (Vec::new(), ChaptersFrom::Unspecified),
+        )
+        .unwrap();
+        assert_eq!(plan.acr.as_deref(), Some("CR!GRANTED"));
+        assert!(matches!(&plan.parts[..], [DownloadPart::Aaxc { content_size: Some(1000), .. }]));
+
+        // The AAX fallback's metadata is the default version, not the AAX file.
+        let mut fallback = licence(vec![1, 2, 3, 4], None, true);
+        fallback.content_metadata = metadata("CR!DEFAULT", 3, "One");
+        let plan = AudibleProvider::plan_from_license(
+            "B0TEST",
+            fallback,
+            (Vec::new(), ChaptersFrom::Unspecified),
+        )
+        .unwrap();
+        assert_eq!(plan.acr, None);
     }
 
     fn metadata(acr: &str, file_version: i64, chapter_title: &str) -> ContentMetadata {

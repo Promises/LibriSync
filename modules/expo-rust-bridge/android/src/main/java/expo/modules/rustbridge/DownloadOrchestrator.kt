@@ -16,6 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import androidx.documentfile.provider.DocumentFile
 import android.net.Uri
+import expo.modules.rustbridge.reconcile.DownloadFolder
 import expo.modules.rustbridge.reconcile.UserClearedBooks
 
 /**
@@ -51,6 +52,9 @@ class DownloadOrchestrator(
         // output overshoots the input slightly (cover art, chapter track), and a phone at
         // its last few MB misbehaves in other ways too.
         private const val STORAGE_HEADROOM_BYTES = 100L * 1024 * 1024
+        // Smaller than any real audiobook file or archive: a download this small is empty,
+        // cut off almost at once, or an error page saved in the book's place.
+        private const val MIN_DOWNLOAD_BYTES = 64 * 1024L
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -116,12 +120,16 @@ class DownloadOrchestrator(
      * [startMonitoringDownload] already dispatches via its `plainAudio` flag. Audible and
      * LibriVox both build a single-part plan and route here; Libro.fm (Phase 4) supplies its
      * plan from the Rust provider. Multi-part plans (Libro.fm parts-folder) are added in Phase 4.
+     *
+     * [folderChecked]: the caller has just run [requireUsableDownloadFolder] itself (before
+     * its own network work), so the SAF queries aren't repeated.
      */
     suspend fun enqueuePlan(
         asin: String,
         title: String,
         plan: DownloadPlan,
         outputDirectory: String,
+        folderChecked: Boolean = false,
     ): String {
         if (plan.parts.isEmpty()) throw Exception("Empty download plan for $asin")
         if (plan.joinParts && plan.parts.any { it !is DownloadPart.PlainPart }) {
@@ -129,6 +137,7 @@ class DownloadOrchestrator(
         }
         // The id and the file names become cache paths.
         PlanSafety.requireSafe(asin, plan)
+        if (!folderChecked) requireUsableDownloadFolder(outputDirectory)
         // Downloading it again: no longer a book the user marked not downloaded.
         UserClearedBooks.remove(context, asin)
         if (plan.chapters.isNotEmpty()) planChapters[asin] = plan.chapters
@@ -165,6 +174,46 @@ class DownloadOrchestrator(
 
     private fun formatMb(bytes: Long): String = "${bytes / (1024 * 1024)} MB"
 
+    /** Thrown when the download folder can't take a book; its message is user-facing. */
+    private class DownloadFolderException(message: String) : Exception(message)
+
+    /**
+     * Fail before any network work, with a message naming the problem, if [outputDirectory]
+     * can't take a book right now: deleted, its permission revoked, its storage removed, or
+     * read-only to us. The finalize step's own check only ran after the whole download and
+     * decrypt. Readability is the folder scan's check ([DownloadFolder.open]); saving also
+     * needs write access, which the read-only scan doesn't ask for.
+     */
+    private fun requireUsableDownloadFolder(outputDirectory: String) {
+        val (_, problem) = DownloadFolder.open(context, outputDirectory)
+        val name by lazy { DownloadFolder.displayNameOf(outputDirectory) }
+        val message = when (problem) {
+            DownloadFolder.Problem.NOT_SET ->
+                "No download folder is set. Choose one in Settings → Storage."
+            DownloadFolder.Problem.NO_PERMISSION ->
+                "LibriSync no longer has access to the download folder \"$name\". " +
+                    "Choose it again in Settings → Storage."
+            DownloadFolder.Problem.NOT_ACCESSIBLE ->
+                "The download folder \"$name\" can't be read. It may have been deleted, or " +
+                    "its storage removed. Reconnect the storage, or choose the folder again " +
+                    "in Settings → Storage."
+            null -> if (canWriteTo(outputDirectory)) null else
+                "LibriSync can't save to the download folder \"$name\". " +
+                    "Choose it again in Settings → Storage."
+        } ?: return
+        Log.w(TAG, "Download folder not usable ($outputDirectory): $message")
+        throw DownloadFolderException(message)
+    }
+
+    /** Whether a book can be written into [directory] (a SAF tree or a plain path). */
+    private fun canWriteTo(directory: String): Boolean =
+        if (directory.startsWith("content://")) {
+            runCatching { DocumentFile.fromTreeUri(context, Uri.parse(directory))?.canWrite() == true }
+                .getOrDefault(false)
+        } else {
+            File(directory.removePrefix("file://")).canWrite()
+        }
+
     /**
      * The message to show for a failed finalize step. Storage problems arrive as raw
      * I/O errors — ENOSPC, or ENOENT when Android cleared the app's cache to free space
@@ -173,7 +222,9 @@ class DownloadOrchestrator(
      */
     private fun explainFailure(e: Exception, fallback: String): String {
         val raw = e.message ?: fallback
-        if (e is InsufficientStorageException) return raw
+        // Already say what happened. A cut-off download isn't a storage symptom: a failed
+        // write fails the download task instead of completing it.
+        if (e is InsufficientStorageException || e is IncompleteDownloadException) return raw
         val free = context.cacheDir.usableSpace
         return when {
             raw.contains("ENOSPC") || raw.contains("No space left", ignoreCase = true) ->
@@ -420,6 +471,8 @@ class DownloadOrchestrator(
         }
 
         try {
+            // Before the plan request, which is network work (a licence, for some stores).
+            requireUsableDownloadFolder(outputDirectory)
             val params = JSONObject().apply {
                 put("provider", provider)
                 put("db_path", dbPath)
@@ -439,7 +492,7 @@ class DownloadOrchestrator(
             clearLicenseThrottled(accountJson)
             val planJson = envelope.optJSONObject("data")
                 ?: throw Exception("No download plan returned for $itemRef")
-            enqueuePlan(itemRef, title, DownloadPlan.fromJson(planJson), outputDirectory)
+            enqueuePlan(itemRef, title, DownloadPlan.fromJson(planJson), outputDirectory, folderChecked = true)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue $provider book", e)
             errorCallback?.invoke(itemRef, title, e.message ?: "Unknown error")
@@ -470,6 +523,10 @@ class DownloadOrchestrator(
         }
 
         try {
+            // Before the licence request: a licence spent on a book that can't be saved
+            // still counts towards Audible's throttle.
+            requireUsableDownloadFolder(outputDirectory)
+
             // Step 1: Get download license
             val licenseParams = JSONObject().apply {
                 put("accountJson", accountJson)
@@ -523,7 +580,10 @@ class DownloadOrchestrator(
                     downloadUrl, requestHeaders, aaxcKey.orEmpty(), aaxcIv.orEmpty(), filename
                 )
             }
-            enqueuePlan(asin, title, DownloadPlan(listOf(part), embedMetadata = true), outputDirectory)
+            enqueuePlan(
+                asin, title, DownloadPlan(listOf(part), embedMetadata = true), outputDirectory,
+                folderChecked = true,
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue book", e)
             errorCallback?.invoke(asin, title, e.message ?: "Unknown error")
@@ -1000,7 +1060,11 @@ class DownloadOrchestrator(
         taskId: String,
         isFinalPart: Boolean = true
     ) = withContext(Dispatchers.IO) {
+        // Fresh finalize: clear any stale cancel flag from a previous attempt.
+        cancelledConversions.remove(asin)
         try {
+            requireCompleteDownload(asin, downloadPath, taskId)
+
             updateTaskStatusInDb(taskId, "copying")
             progressCallback?.invoke(asin, "copying", 0.0, 0, 0, 0L)
 
@@ -1025,11 +1089,118 @@ class DownloadOrchestrator(
             clearManuallyPaused(asin)
             completionCallback?.invoke(asin, title, finalPath)
         } catch (e: Exception) {
+            if (e is CancellationException || asin in cancelledConversions) {
+                // User cancelled while validating or copying: not a failure, no error UI.
+                Log.d(TAG, "Plain audio finalize cancelled for $asin")
+                runCatching { File(downloadPath).delete() }
+                updateTaskStatusInDb(taskId, "cancelled")
+                throw CancellationException("Finalize cancelled")
+            }
             Log.e(TAG, "Plain audio copy failed for $asin", e)
+            // An incomplete or damaged download can't be saved by retrying; it has to be
+            // downloaded again, so don't keep it in the cache.
+            if (e is IncompleteDownloadException) runCatching { File(downloadPath).delete() }
             val message = explainFailure(e, "Copy failed")
             updateTaskStatusWithError(taskId, "failed", message)
             errorCallback?.invoke(asin, title, message)
+        } finally {
+            cancelledConversions.remove(asin)
         }
+    }
+
+    /** Thrown when a finished download isn't a whole book; its message is user-facing. */
+    private class IncompleteDownloadException(message: String) : Exception(message)
+
+    /**
+     * Refuse a DRM-free download that isn't whole, before it is saved and marked downloaded.
+     * The download task reaches "completed" whenever its stream ends, including a stream that
+     * ended early, and a plain file has no decrypt step to trip over the damage (the decrypt
+     * and join paths validate their output). Libation #2105 is the same bug.
+     *
+     * - Every file, zip included: at least [MIN_DOWNLOAD_BYTES], and no shorter than the
+     *   size the server announced (the task's `total_bytes`, from Content-Length; 0 when it
+     *   sent none, and then this check is skipped). This is the check that catches a cut
+     *   MP3, which decodes cleanly up to wherever it stops.
+     * - An MP3: only probed, to be sure it is audio at all (an error page saved as the book
+     *   is not). It is not decoded: MP3 is a stream of self-contained frames, so a cut one
+     *   decodes cleanly up to the cut and the size check above is what catches it, while
+     *   real, playable MP3s routinely make FFmpeg log errors ("Header missing", "invalid
+     *   new backstep", junk before the first frame). Failing those deleted a good file, and
+     *   the identical re-download failed the same way, forever.
+     * - Any other single audio file (M4B, M4A): decoded end to end by [validateAudioFile],
+     *   as a decrypted book is, so it honours the validation setting. A cut M4B fails here:
+     *   no `moov` if that sits at the end, a read past the end of the file if it sits first.
+     *   Zips are left to the extractor, which fails on a damaged archive.
+     */
+    private suspend fun requireCompleteDownload(asin: String, downloadPath: String, taskId: String) {
+        val file = File(downloadPath)
+        val actual = if (file.exists()) file.length() else 0L
+        if (actual < MIN_DOWNLOAD_BYTES) {
+            Log.e(TAG, "Download of $asin is $actual bytes; not saving it")
+            throw IncompleteDownloadException(
+                "Download incomplete: the file received is only ${actual / 1024} KB. " +
+                    "Download the book again."
+            )
+        }
+        val expected = taskTotalBytes(taskId)
+        if (expected > 0 && actual < expected) {
+            Log.e(TAG, "Download of $asin ended early: $actual of $expected bytes")
+            throw IncompleteDownloadException(
+                "Download incomplete: received ${formatMb(actual)} of ${formatMb(expected)}. " +
+                    "Download the book again."
+            )
+        }
+        if (file.extension.equals("zip", ignoreCase = true)) return
+        if (file.extension.equals("mp3", ignoreCase = true)) {
+            val duration = runCatching {
+                com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(downloadPath)
+                    .mediaInformation?.duration?.toDoubleOrNull()
+            }.getOrNull() ?: 0.0
+            if (duration <= 0) {
+                Log.e(TAG, "Download of $asin is not readable as MP3 audio")
+                throw IncompleteDownloadException(
+                    "The downloaded file isn't playable audio. Download the book again."
+                )
+            }
+            Log.d(TAG, "MP3 download of $asin probed (${duration}s); not decoded")
+            return
+        }
+
+        updateTaskStatusInDb(taskId, "validating")
+        progressCallback?.invoke(asin, "validating", 0.0, 0, 0, 0L)
+        val result = validateAudioFile(
+            context,
+            downloadPath,
+            isCancelled = { asin in cancelledConversions }
+        ) { pct, eta -> progressCallback?.invoke(asin, "validating", pct.toDouble(), 0, 0, eta.toLong()) }
+        if (!result.isValid) {
+            Log.e(TAG, "Audio validation FAILED for $asin: ${result.errorMessage} (${result.errorCount} errors)")
+            // errorCount > 0: the decode pass ran and FFmpeg reported errors, which is the
+            // check the setting controls. Otherwise the file couldn't be read at all, and
+            // turning validation off wouldn't help.
+            val message = if (result.errorCount > 0) {
+                "The downloaded file failed validation (${result.errorCount} decode errors), so " +
+                    "it wasn't saved. Download the book again. If it keeps failing, the book " +
+                    "may play anyway: turn off Validate Downloads in Settings → Storage and " +
+                    "download it again."
+            } else {
+                "The downloaded file is damaged or incomplete (${result.errorMessage}). " +
+                    "Download the book again."
+            }
+            throw IncompleteDownloadException(message)
+        }
+        Log.d(TAG, "Audio validation passed for $asin (${result.duration}s)")
+    }
+
+    /** The size the server announced for a task's download, or 0 when unknown. */
+    private fun taskTotalBytes(taskId: String): Long {
+        val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("task_id", taskId)
+        }
+        val parsed = parseJsonResponse(ExpoRustBridgeModule.nativeGetDownloadTask(params.toString()))
+        if (parsed["success"] != true) return 0L
+        return ((parsed["data"] as? Map<*, *>)?.get("total_bytes") as? Number)?.toLong() ?: 0L
     }
 
     /**
@@ -1078,7 +1249,7 @@ class DownloadOrchestrator(
             // fresh download, and report an honest message. Audiobooks are always far larger than
             // this floor, so it only trips on empty/truncated files.
             val encFile = File(encryptedPath)
-            if (joinInputs == null && (!encFile.exists() || encFile.length() < 64 * 1024L)) {
+            if (joinInputs == null && (!encFile.exists() || encFile.length() < MIN_DOWNLOAD_BYTES)) {
                 val len = if (encFile.exists()) encFile.length() else -1L
                 Log.e(TAG, "Encrypted source missing/too small for $asin ($len bytes) — download incomplete; resetting for re-download")
                 resolvedTaskId?.let { updateTaskStatusInDb(it, "cancelled") }

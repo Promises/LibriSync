@@ -583,8 +583,16 @@ object ExpectedFiles {
      *   the first is linked, as a download records it. One → the file named
      *   [expectedName] must have that size. None → a single non-empty file named
      *   [expectedName].
+     * @param legacy compare [expectedName] by [LegacyNames.sameFileName] instead of
+     *   exactly, to find a download saved under the old naming rules. The server's file
+     *   names ([expected]) are always compared exactly: the naming rules don't make them.
      */
-    fun pick(entries: List<FolderEntry>, expectedName: String, expected: List<Pair<String, Long>>?): FolderEntry? {
+    fun pick(
+        entries: List<FolderEntry>,
+        expectedName: String,
+        expected: List<Pair<String, Long>>?,
+        legacy: Boolean = false,
+    ): FolderEntry? {
         if (expected != null && expected.size > 1) {
             val byName = entries.associateBy { it.file.name }
             val complete = expected.all { (name, size) ->
@@ -595,10 +603,93 @@ object ExpectedFiles {
         }
 
         val stem = expectedName.substringBeforeLast('.', expectedName)
-        val named = entries.filter { it.file.name.substringBeforeLast('.', it.file.name) == stem }
+        val named = if (legacy) {
+            entries.filter { LegacyNames.sameFileName(it.file.name, expectedName) }
+        } else {
+            entries.filter { it.file.name.substringBeforeLast('.', it.file.name) == stem }
+        }
         val entry = named.singleOrNull() ?: return null
         if (entry.size <= 0) return null
         val expectedSize = expected?.singleOrNull()?.second
         return if (expectedSize == null || expectedSize <= 0 || entry.size == expectedSize) entry else null
     }
+}
+
+/**
+ * Names a download got under the naming rules before 2026-12 (`file::paths` in the Rust
+ * core), which files saved then still carry. `nativeBuildFilePath` now gives these books
+ * a different path, so the single-book check ([ExpectedFiles]) falls back to this.
+ *
+ * What changed: a `/` inside a value ("AC/DC") split the path into extra folders and is
+ * now `∕`; a `\` in a file name was `_` and is now dropped; quotes were ASCII and are now
+ * typographic; a trailing ". ." kept a space and is now trimmed; an over-long name was cut
+ * with "..." and is now cut clean; a title ending in the extension got it twice
+ * ("X.m4b.m4b", now "X.m4b"). None of that touches a name's letters and digits, so names
+ * are compared by those alone ([key]); an over-long one by its start, since the two rules
+ * cut it at slightly different places.
+ *
+ * Only for names the naming pattern makes, in the one folder a download would use: never
+ * for the folder-wide scan, which matches by title words and tags anyway.
+ */
+object LegacyNames {
+    /** Extensions a book file can have; stripped (repeatedly) before comparing. */
+    private val BOOK_EXTENSIONS = setOf("m4b", "m4a", "mp3", "mp4", "aac", "ogg", "opus", "flac", "wav")
+
+    /** Both names at least this long (UTF-8 bytes) can have been cut (the cap is 255). */
+    private const val CUT_NAME_BYTES = 200
+
+    /** A cut name is compared by its first letters and digits, at least this many. */
+    private const val CUT_KEY_CHARS = 64
+
+    /** The letters and digits of [name], lower-cased (any script). */
+    fun key(name: String): String {
+        val normalized = Normalizer.normalize(name, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+        val out = StringBuilder(normalized.length)
+        var i = 0
+        while (i < normalized.length) {
+            val cp = normalized.codePointAt(i)
+            if (Character.isLetterOrDigit(cp)) out.appendCodePoint(cp)
+            i += Character.charCount(cp)
+        }
+        return out.toString()
+    }
+
+    /** Whether two folder or file-stem names are the same name under either rule set. */
+    fun sameName(a: String, b: String): Boolean {
+        val ka = key(a)
+        val kb = key(b)
+        if (ka.isEmpty() || kb.isEmpty()) return false
+        if (ka == kb) return true
+        val cut = a.toByteArray(Charsets.UTF_8).size >= CUT_NAME_BYTES &&
+            b.toByteArray(Charsets.UTF_8).size >= CUT_NAME_BYTES
+        val (short, long) = if (ka.length <= kb.length) ka to kb else kb to ka
+        return cut && short.length >= CUT_KEY_CHARS && long.startsWith(short)
+    }
+
+    /** [sameName] for two file names, ignoring their (possibly doubled) extensions. */
+    fun sameFileName(a: String, b: String): Boolean = sameName(stem(a), stem(b))
+
+    private fun stem(fileName: String): String {
+        var name = fileName
+        while (true) {
+            val ext = name.substringAfterLast('.', "")
+            if (ext.isEmpty() || ext.lowercase(Locale.ROOT) !in BOOK_EXTENSIONS) return name
+            name = name.substringBeforeLast('.')
+        }
+    }
+
+    /**
+     * The folder-and-file layouts a download of [relative] (today's path) may have been
+     * saved under: today's, and, if a value held a `/` (now `∕`), the old split one.
+     */
+    fun layouts(relative: String): List<List<String>> {
+        fun parts(path: String) = path.split('/').filter { it.isNotEmpty() }
+        return listOf(parts(relative), parts(relative.replace('∕', '/')))
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+
+    /** Of the folder [names] in one place, the one [wanted] means: exactly, else by [sameName] if only one fits. */
+    fun pickFolder(names: List<String>, wanted: String): String? =
+        names.firstOrNull { it == wanted } ?: names.filter { sameName(it, wanted) }.singleOrNull()
 }

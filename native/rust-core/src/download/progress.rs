@@ -429,12 +429,19 @@ mod tests {
     fn test_average_speed() {
         let mut speed = AverageSpeed::new();
 
+        let start = std::time::Instant::now();
         speed.add_position(0);
         std::thread::sleep(std::time::Duration::from_millis(100));
         speed.add_position(1000);
+        let elapsed = start.elapsed().as_secs_f64();
 
         let avg = speed.average();
-        // Should be around 10000 bytes/sec (1000 bytes in 0.1 seconds)
-        assert!(avg > 8000 && avg < 12000, "Average speed was {}", avg);
+        // 1000 bytes over the time that actually passed. `sleep` only guarantees a
+        // minimum, and overshoots under load, so a fixed 10 000 B/s window was flaky.
+        let expected = 1000.0 / elapsed;
+        assert!(
+            (avg as f64) <= 10_000.0 && (avg as f64) >= expected * 0.9,
+            "Average speed was {avg}, expected about {expected:.0}"
+        );
     }
 }

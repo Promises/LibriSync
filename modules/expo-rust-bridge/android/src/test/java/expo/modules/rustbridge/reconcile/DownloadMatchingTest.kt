@@ -504,4 +504,60 @@ class DownloadMatchingTest {
         assertNull(ExpectedFiles.pick(listOf(entry("01 - One.mp3", 10)), "Book.m4b", expected))
         assertNull(ExpectedFiles.pick(listOf(entry("01 - One.mp3", 10), entry("02 - Two.mp3", 19)), "Book.m4b", expected))
     }
+
+    // ---- names from the naming rules before 2026-12 ----------------------------------
+
+    @Test
+    fun `legacy names match what the old rules wrote`() {
+        // Old → new: ASCII quotes, a backslash as "_", a kept trailing space, a doubled
+        // extension; none of it changes the letters and digits.
+        assertTrue(LegacyNames.sameFileName("\"Hello\" World.m4b", "“Hello” World.m4b"))
+        assertTrue(LegacyNames.sameFileName("Back_slash.m4b", "Backslash.m4b"))
+        assertTrue(LegacyNames.sameFileName("Vol. 1. .m4b", "Vol. 1.m4b"))
+        assertTrue(LegacyNames.sameFileName("Title.m4b.m4b", "Title.m4b"))
+        assertTrue(LegacyNames.sameName("Jr. ", "Jr"))
+        // Other scripts keep their letters; a name of no letters at all matches nothing.
+        assertTrue(LegacyNames.sameFileName("Война и мир.m4b", "Война и мир.mp3"))
+        assertFalse(LegacyNames.sameFileName("Война.m4b", "Мир.m4b"))
+        assertFalse(LegacyNames.sameFileName("???.m4b", "!!!.m4b"))
+        assertFalse(LegacyNames.sameFileName("Book 1.m4b", "Book 2.m4b"))
+        assertFalse(LegacyNames.sameFileName("Book.m4b", "Book Two.m4b"))
+    }
+
+    @Test
+    fun `legacy over-long names match by their start`() {
+        val full = "A Very Long Title ".repeat(20).trim()
+        val old = full.take(239) + "..."   // cut with an ellipsis
+        val new = full.take(246).trimEnd() // cut clean
+        assertTrue(LegacyNames.sameName(old, new))
+        // Short names are never compared by prefix.
+        assertFalse(LegacyNames.sameName("A Very Long Title", "A Very Long Title Two"))
+    }
+
+    @Test
+    fun `legacy layouts include the old split for a slash inside a value`() {
+        assertEquals(
+            listOf(
+                listOf("AC∕DC", "Back in Black", "Back in Black.m4b"),
+                listOf("AC", "DC", "Back in Black", "Back in Black.m4b"),
+            ),
+            LegacyNames.layouts("AC∕DC/Back in Black/Back in Black.m4b"),
+        )
+        assertEquals(listOf(listOf("A", "B.m4b")), LegacyNames.layouts("A/B.m4b"))
+    }
+
+    @Test
+    fun `legacy folder pick prefers the exact name and refuses a tie`() {
+        assertEquals("Jr", LegacyNames.pickFolder(listOf("Jr. ", "Jr"), "Jr"))
+        assertEquals("Jr. ", LegacyNames.pickFolder(listOf("Jr. ", "Other"), "Jr"))
+        assertNull(LegacyNames.pickFolder(listOf("Jr. ", "Jr.."), "Jr"))
+    }
+
+    @Test
+    fun `expected files pick by legacy name only when asked`() {
+        val entries = listOf(entry("Vol. 1. .m4b", 1000))
+        assertNull(ExpectedFiles.pick(entries, "Vol. 1.m4b", null))
+        assertEquals("Vol. 1. .m4b", ExpectedFiles.pick(entries, "Vol. 1.m4b", null, legacy = true)?.file?.name)
+        assertNull(ExpectedFiles.pick(entries, "Vol. 1.m4b", listOf("x" to 999L), legacy = true))
+    }
 }

@@ -306,6 +306,14 @@ class DownloadWorker(
 
     /**
      * Complete a plain MP3 download without FFmpeg decryption.
+     *
+     * Unreachable today, like the rest of [execute]: TaskType.DOWNLOAD tasks are only
+     * created by `BackgroundTaskManager.enqueueDownload`, whose one caller is
+     * `BackgroundTaskService`'s ENQUEUE_DOWNLOAD intent, which nothing sends (the service's
+     * own `enqueueDownload` routes to `DownloadService`, and `restorePendingTasks` only
+     * logs). It therefore lacks the completeness check and the download-folder pre-check.
+     * The live path is `DownloadOrchestrator.triggerPlainAudioCopy` (with
+     * `requireCompleteDownload`); route anything new there, not here.
      */
     private suspend fun completePlainAudioDownload(
         task: Task,

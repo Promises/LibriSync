@@ -29,7 +29,7 @@
 
 mod args;
 mod chapters;
-mod download;
+pub(crate) mod download;
 mod exec;
 mod extract;
 mod fsutil;

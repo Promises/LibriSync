@@ -84,62 +84,6 @@ class ExpoRustBridgeModule : Module() {
      * @param pkceVerifier The PKCE code verifier from initial OAuth request
      * @return Promise resolving to Map with tokens or rejecting with error
      */
-    /**
-     * Seed the cookies Amazon's sign-in page expects from a real Audible app
-     * (`frc`, `map-md`, `sid`) before the login WebView loads.
-     *
-     * The official app sets these; we never have. Since Audible started denying download
-     * licences to third-party registrations while serving its own app, the registration
-     * handshake is the only place the two still differ — so the login has to look right,
-     * not just the API calls that follow it.
-     */
-    AsyncFunction("prepareSignIn") { localeCode: String, deviceSerial: String ->
-      try {
-        val offsetMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
-        val sign = if (offsetMinutes < 0) "-" else "+"
-        val absolute = kotlin.math.abs(offsetMinutes)
-        val params = JSONObject().apply {
-          put("device_serial", deviceSerial)
-          put("language", java.util.Locale.getDefault().toLanguageTag())
-          put("timezone_offset", String.format("%s%02d:%02d", sign, absolute / 60, absolute % 60))
-          put("device_profile", deviceProfile())
-        }
-
-        val parsed = parseJsonResponse(nativeSignInCookies(params.toString()))
-        if (parsed["success"] != true) throw Exception(parsed["error"]?.toString() ?: "unknown error")
-
-        @Suppress("UNCHECKED_CAST")
-        val cookies = parsed["data"] as? Map<String, Any?> ?: throw Exception("no cookies returned")
-        val amazonDomain = when (localeCode.lowercase()) {
-          "uk" -> "amazon.co.uk"
-          "de" -> "amazon.de"
-          "fr" -> "amazon.fr"
-          "ca" -> "amazon.ca"
-          "au" -> "amazon.com.au"
-          "it" -> "amazon.it"
-          "es" -> "amazon.es"
-          "in" -> "amazon.in"
-          "jp" -> "amazon.co.jp"
-          else -> "amazon.com"
-        }
-
-        val manager = android.webkit.CookieManager.getInstance()
-        manager.setAcceptCookie(true)
-        val base = "https://www.$amazonDomain"
-        // frc and map-md are scoped to /ap, sid to the whole site — as the app sets them.
-        manager.setCookie("$base/ap", "frc=${cookies["frc"]}; Path=/ap; Domain=.$amazonDomain")
-        manager.setCookie("$base/ap", "map-md=${cookies["map_md"]}; Path=/ap; Domain=.$amazonDomain")
-        manager.setCookie(base, "sid=${cookies["sid"]}; Path=/; Domain=.$amazonDomain")
-        manager.flush()
-
-        android.util.Log.d("ExpoRustBridge", "Seeded sign-in cookies for .$amazonDomain")
-        mapOf("success" to true)
-      } catch (e: Exception) {
-        android.util.Log.e("ExpoRustBridge", "Failed to seed sign-in cookies", e)
-        mapOf("success" to false, "error" to (e.message ?: "Failed to seed sign-in cookies"))
-      }
-    }
-
     AsyncFunction("exchangeAuthCode") { localeCode: String, authCode: String, deviceSerial: String, pkceVerifier: String ->
       try {
         val params = JSONObject().apply {
@@ -1185,8 +1129,9 @@ class ExpoRustBridgeModule : Module() {
 
     // --- Licence throttle (wave 2, K2) ---------------------------------------------
     /**
-     * Forget an account's licence-throttle cooldown (`license_throttled_until_<account_id>`)
-     * and its titles' recorded licence denials. Call after the account signs in again: the
+     * Forget an account's licence-throttle cooldowns (keyed per Audible customer, so every
+     * marketplace of the same login: [LicenceThrottleKey]) and its titles' recorded licence
+     * denials. Call after the account signs in again: the
      * refusals belonged to the old registration (upstream fb8b53cf).
      *
      * @return `{success, data: {cleared}}`; `cleared` says whether a cooldown was in effect
@@ -1251,12 +1196,16 @@ class ExpoRustBridgeModule : Module() {
      *
      * @param dbPath Database path
      * @param accountJson Account JSON string
+     * @param fromSignIn The user just signed in: the save may replace the stored device
+     *   registration. Every other save keeps it (a stale copy must not undo a sign-in).
      */
-    AsyncFunction("saveAccount") { dbPath: String, accountJson: String ->
+    AsyncFunction("saveAccount") { dbPath: String, accountJson: String, fromSignIn: Boolean? ->
       try {
         val params = JSONObject().apply {
           put("db_path", dbPath)
           put("account_json", accountJson)
+          // Only a real sign-in may replace a stored registration; absent means "no".
+          put("from_sign_in", fromSignIn == true)
         }
         val result = nativeSaveAccount(params.toString())
         parseJsonResponse(result)
@@ -2020,7 +1969,7 @@ class ExpoRustBridgeModule : Module() {
 
     /**
      * Master stop — cancel all running processes: everything cancelAllDownloads does, plus
-     * quiescing the background task manager (DownloadWorker monitoring + queued tasks) and
+     * quiescing the background task manager (its queued tasks) and
      * cancelling all scheduled WorkManager jobs (library sync + token refresh).
      */
     Function("cancelAllProcesses") {
@@ -3185,7 +3134,6 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeGenerateOAuthUrl(paramsJson: String): String
     @JvmStatic external fun nativeParseOAuthCallback(paramsJson: String): String
     @JvmStatic external fun nativeExchangeAuthCode(paramsJson: String): String
-    @JvmStatic external fun nativeSignInCookies(paramsJson: String): String
     @JvmStatic external fun nativeRefreshAccessToken(paramsJson: String): String
     @JvmStatic external fun nativeGetActivationBytes(paramsJson: String): String
     @JvmStatic external fun nativeInitDatabase(paramsJson: String): String

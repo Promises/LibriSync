@@ -83,6 +83,18 @@ class AutoDownloadPolicyTest {
     }
 
     @Test
+    fun anUnavailableAssetIsHeldBackSixHoursToAWeek() {
+        // Rust's `license_asset_unavailable` (acr:null, no offline URL, Widevine-only),
+        // whatever the text says. Upstream 824ff10d: 6 h doubling to 7 d.
+        assertEquals(
+            RefusalKind.ASSET_UNAVAILABLE,
+            LicenceBackoff.classify("license_asset_unavailable", "Audible has no audio for this title (acr: null)")
+        )
+        assertEquals(6 * 60 * 60 * 1000L, LicenceBackoff.waitMs(RefusalKind.ASSET_UNAVAILABLE, 1))
+        assertEquals(7 * day, LicenceBackoff.waitMs(RefusalKind.ASSET_UNAVAILABLE, 20))
+    }
+
+    @Test
     fun consecutiveRefusalsCountUpAndADifferentKindRestarts() {
         val t0 = 1_000_000L
         val first = LicenceBackoff.next(null, RefusalKind.LICENSE_DENIED, t0)

@@ -47,10 +47,8 @@ class DownloadOrchestrator(
         // often ("CustomerThrottled"). Retrying into that refusal is what prolongs it, so
         // record the refusal and stop asking until this much time has passed.
         private const val LICENSE_THROTTLE_COOLDOWN_MS = 60 * 60 * 1000L
-        // Headroom on top of a book's own size before decrypting or joining it: FFmpeg's
-        // output overshoots the input slightly (cover art, chapter track), and a phone at
-        // its last few MB misbehaves in other ways too.
-        private const val STORAGE_HEADROOM_BYTES = 100L * 1024 * 1024
+        // Headroom on top of a book's own size before decrypting or joining it.
+        private const val STORAGE_HEADROOM_BYTES = StoragePreflight.HEADROOM
         // Smaller than any real audiobook file or archive: a download this small is empty,
         // cut off almost at once, or an error page saved in the book's place.
         private const val MIN_DOWNLOAD_BYTES = 64 * 1024L
@@ -77,11 +75,29 @@ class DownloadOrchestrator(
         /**
          * Remaining licence cooldown for [accountId] in ms after Audible throttled it, or 0.
          * Read by AutoDownloadWorker so a throttled account doesn't start a run at all.
+         *
+         * [automatic]: the request is auto-download's, which also waits out the cooldown a
+         * throttle rescued by the AAX fallback leaves ([LicenceThrottleKey.autoOnlyOf]); the
+         * user's own requests don't.
          */
-        fun licenseCooldownRemainingMs(context: Context, accountId: String?): Long {
+        fun licenseCooldownRemainingMs(
+            context: Context,
+            accountId: String?,
+            automatic: Boolean = false,
+            provider: String? = LicenceThrottleKey.AUDIBLE,
+        ): Long {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            return (throttledUntil(prefs, accountId) - System.currentTimeMillis()).coerceAtLeast(0L)
+            val until = maxOf(
+                throttledUntil(prefs, accountId, provider),
+                if (automatic) autoThrottledUntil(prefs, accountId, provider) else 0L,
+            )
+            return (until - System.currentTimeMillis()).coerceAtLeast(0L)
         }
+
+        /** The provider inside an account JSON; legacy rows without one are Audible's. */
+        fun accountProviderOf(accountJson: String?): String = accountJson?.let {
+            runCatching { JSONObject(it).optString("provider").takeIf(String::isNotBlank) }.getOrNull()
+        } ?: LicenceThrottleKey.AUDIBLE
 
         /** Whole minutes left of a cooldown, rounded up, for messages. */
         fun cooldownMinutes(remainingMs: Long): Long =
@@ -103,8 +119,10 @@ class DownloadOrchestrator(
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             // A blank id is the shared key a cooldown falls back to without an account id.
             val id = accountId.takeIf { it.isNotBlank() }
-            val hadCooldown = throttledUntil(prefs, id) > System.currentTimeMillis()
-            removeThrottle(prefs, id)
+            val hadCooldown = throttledUntil(prefs, id, LicenceThrottleKey.AUDIBLE) > System.currentTimeMillis()
+            removeThrottle(prefs, id, LicenceThrottleKey.AUDIBLE)
+            // The rescued-throttle cooldown belonged to the old registration too.
+            removeAutoThrottle(prefs, id, LicenceThrottleKey.AUDIBLE)
             if (accountId.isBlank()) return hadCooldown
 
             val backoff = backoffPrefs(context)
@@ -170,12 +188,23 @@ class DownloadOrchestrator(
             }
 
         /** When [accountId]'s licence cooldown ends (epoch ms), 0 when none was recorded. */
-        private fun throttledUntil(prefs: SharedPreferences, accountId: String?): Long =
-            LicenceThrottleKey.candidates(accountId).maxOf { prefs.getLong(it, 0L) }
+        private fun throttledUntil(prefs: SharedPreferences, accountId: String?, provider: String?): Long =
+            LicenceThrottleKey.candidates(accountId, provider).maxOf { prefs.getLong(it, 0L) }
 
-        /** Forget [accountId]'s cooldown under every spelling it may be stored under. */
-        private fun removeThrottle(prefs: SharedPreferences, accountId: String?) {
-            val keys = LicenceThrottleKey.candidates(accountId).filter(prefs::contains)
+        /** When [accountId]'s auto-download-only cooldown ends (epoch ms), 0 when none. */
+        private fun autoThrottledUntil(prefs: SharedPreferences, accountId: String?, provider: String?): Long =
+            LicenceThrottleKey.autoOnlyCandidates(accountId, provider).maxOf { prefs.getLong(it, 0L) }
+
+        /** Forget [accountId]'s cooldown under every key it may be stored under. */
+        private fun removeThrottle(prefs: SharedPreferences, accountId: String?, provider: String?) =
+            removeKeys(prefs, LicenceThrottleKey.candidates(accountId, provider))
+
+        /** Forget [accountId]'s auto-download-only cooldown under every key it may be stored under. */
+        private fun removeAutoThrottle(prefs: SharedPreferences, accountId: String?, provider: String?) =
+            removeKeys(prefs, LicenceThrottleKey.autoOnlyCandidates(accountId, provider))
+
+        private fun removeKeys(prefs: SharedPreferences, candidates: List<String>) {
+            val keys = candidates.filter(prefs::contains)
             if (keys.isEmpty()) return
             val editor = prefs.edit()
             keys.forEach { editor.remove(it) }
@@ -271,10 +300,27 @@ class DownloadOrchestrator(
         // The id and the file names become cache paths.
         PlanSafety.requireSafe(asin, plan)
         if (!folderChecked) requireUsableDownloadFolder(outputDirectory)
+        // Room for the download, and for whatever copies the finalize step makes next to it.
+        // With the size the licence (or the plan) announced, the whole book is checked
+        // before its download starts (less what a paused download of it already holds);
+        // without one, a floor: an average decrypted book's for a book to be decrypted, a
+        // small one for a DRM-free book, which is written once.
+        val decrypts = plan.parts.any { it is DownloadPart.AaxcPart || it is DownloadPart.AaxPart }
+        val knownSize = if (expectedTotalBytes > 0) expectedTotalBytes else plan.contentBytes
+        val singleSize = if (plan.parts.size == 1) knownSize else 0L
+        requireCacheSpace(
+            expectedBytes = knownSize,
+            writtenTwice = plan.joinParts || decrypts,
+            alreadyHave = if (singleSize > 0) singlePartCacheFile(asin, plan).length() else 0L,
+            // Only a decrypted book is cut into MP3s beside both of its copies (a join
+            // deletes its parts first; a plain file is copied as it is).
+            mp3Split = decrypts && downloadFormat() == FORMAT_MP3,
+            unknownFloor = if (decrypts) StoragePreflight.MIN_FREE_BEFORE_REQUEST else StoragePreflight.MIN_FREE_UNKNOWN_SIZE,
+        )
         // Downloading it again: no longer a book the user marked not downloaded.
         UserClearedBooks.remove(context, asin)
         if (plan.chapters.isNotEmpty()) planChapters[asin] = plan.chapters
-        val firstPartBytes = if (plan.parts.size == 1) expectedTotalBytes else 0L
+        val firstPartBytes = singleSize
         return enqueuePlanPart(asin, title, plan, 0, outputDirectory, automatic, firstPartBytes)
     }
 
@@ -288,8 +334,39 @@ class DownloadOrchestrator(
             File(audiobooksDir, "$asin-part${i + 1}.$ext").absolutePath
         }
 
-    /** Thrown when the device lacks room to finish a book; its message is user-facing. */
+    /**
+     * The cache file a one-part plan downloads into: the name [enqueuePlanPart] derives for
+     * it (no part prefix for a single part). A paused download's partial bytes live there.
+     */
+    private fun singlePartCacheFile(asin: String, plan: DownloadPlan): File {
+        val audiobooksDir = File(context.cacheDir, "audiobooks")
+        if (plan.joinParts) return File(joinedPartPaths(asin, plan, audiobooksDir).first())
+        return when (val part = plan.parts.first()) {
+            is DownloadPart.AaxcPart -> File(audiobooksDir, part.filename)
+            is DownloadPart.AaxPart -> File(audiobooksDir, part.filename)
+            is DownloadPart.PlainPart -> File(audiobooksDir, part.filename)
+            is DownloadPart.ZipPart -> File(audiobooksDir, "$asin.zip")
+        }
+    }
+
+    /**
+     * Thrown by a free-space check made before anything is written (the pre-flight, or the
+     * check before a decrypt or join): the device lacks room to finish a book. Nothing ran
+     * out, so it never halts the queue. Its message is user-facing.
+     */
     private class InsufficientStorageException(message: String) : Exception(message)
+
+    /**
+     * Auto-download's request was refused by a licence cooldown already reported once. The
+     * caller ends the book without a notification of its own.
+     */
+    class QuietSkipException(message: String) : Exception(message)
+
+    /** A book the download service holds back (sequential mode) and hasn't started yet. */
+    data class HeldBook(val asin: String, val automatic: Boolean, val accountJson: String?, val provider: String?)
+
+    /** An FFmpeg run (decrypt, join, chapter encode) failed; FFmpeg only ever writes to the cache. */
+    private class FfmpegException(message: String) : Exception(message)
 
     /**
      * Fail early, with a message the user can act on, if [dir]'s volume can't hold another
@@ -300,13 +377,150 @@ class DownloadOrchestrator(
         val free = dir.usableSpace
         if (free < needed) {
             throw InsufficientStorageException(
-                "Not enough storage: this book needs about ${formatMb(needed)} free, " +
-                    "${formatMb(free)} available. Free up some space and download again."
+                StoragePreflight.notEnoughMessage(needed, free, StoragePreflight.CACHE_VOLUME)
             )
         }
     }
 
-    private fun formatMb(bytes: Long): String = "${bytes / (1024 * 1024)} MB"
+    /**
+     * The pre-flight before a download costs anything (upstream 77f518f8): the cache must
+     * hold a book of [expectedBytes] (≤ 0 = not known yet: [unknownFloor]), written twice
+     * when [writtenTwice] (decrypted or joined next to its source), and a third time when
+     * [mp3Split]. Run before the licence or plan request, so a full phone doesn't spend a
+     * licence on a book it can't keep, and again once the plan says what the book is.
+     */
+    private fun requireCacheSpace(
+        expectedBytes: Long = 0L,
+        writtenTwice: Boolean = true,
+        alreadyHave: Long = 0L,
+        mp3Split: Boolean = false,
+        unknownFloor: Long = StoragePreflight.MIN_FREE_BEFORE_REQUEST,
+    ) {
+        val needed = StoragePreflight.requiredBytes(expectedBytes, writtenTwice, alreadyHave, mp3Split, unknownFloor)
+        val free = context.cacheDir.usableSpace
+        if (free < needed) {
+            Log.w(TAG, "Not starting a download: ${formatMb(free)} free in the cache, ${formatMb(needed)} needed")
+            throw InsufficientStorageException(
+                StoragePreflight.notEnoughMessage(needed, free, StoragePreflight.CACHE_VOLUME)
+            )
+        }
+    }
+
+    private fun formatMb(bytes: Long): String = StoragePreflight.formatMb(bytes)
+
+    /** Which volume a failed write was on: the app's cache, or the download folder's. */
+    private enum class Volume { CACHE, TARGET }
+
+    /**
+     * Free bytes on the volume holding [outputDirectory], or null when it can't be told: a
+     * SAF tree from a provider other than Android's own external storage, or a volume whose
+     * mount point we can't stat. Upstream f8c5f0da reports the drive that actually failed.
+     */
+    private fun targetFreeBytes(outputDirectory: String): Long? {
+        return try {
+            val root: File? = if (outputDirectory.startsWith("content://")) {
+                val uri = Uri.parse(outputDirectory)
+                if (uri.authority != "com.android.externalstorage.documents") return null
+                val volumeId = android.provider.DocumentsContract.getTreeDocumentId(uri).substringBefore(':')
+                if (volumeId.equals("primary", ignoreCase = true)) {
+                    android.os.Environment.getExternalStorageDirectory()
+                } else {
+                    File("/storage/$volumeId")
+                }
+            } else {
+                // The folder may not exist yet; its nearest existing parent is on the same volume.
+                generateSequence(File(outputDirectory.removePrefix("file://"))) { it.parentFile }
+                    .firstOrNull { it.exists() }
+            }
+            // usableSpace is 0 for a path that can't be stat'ed: unknown, not full.
+            root?.usableSpace?.takeIf { it > 0 }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Set by the download service: drop the books it holds back (sequential mode) that the
+     * filter accepts, quietly, and return how many.
+     */
+    private var dropHeldCallback: (((HeldBook) -> Boolean) -> Int)? = null
+
+    /** Drop the held books [filter] accepts through the service; 0 when it can't. */
+    private fun dropHeld(what: String, filter: (HeldBook) -> Boolean): Int = try {
+        dropHeldCallback?.invoke(filter) ?: 0
+    } catch (e: Exception) {
+        Log.e(TAG, "Couldn't drop the held downloads ($what)", e)
+        0
+    }
+
+    /**
+     * A full disk stops the queue (upstream ad590326 / e9e56182: DiskFull cancels the rest,
+     * with one message), so the next book doesn't spend a licence and a download running
+     * into the same full disk. Every other book's running download is paused, and marked as
+     * the user's pause so regaining Wi-Fi doesn't resume it; the service drops the books it
+     * holds for sequential mode. Only for a write that actually failed: a pre-flight refusal
+     * never pauses anything. Returns the note for the one notification that reports it. Must
+     * run before [errorCallback], which is what starts the service's next book.
+     */
+    private fun haltQueueForFullDisk(failedAsin: String): String {
+        val paused = try {
+            val params = JSONObject().apply { put("db_path", dbPath) }
+            val tasks = JSONObject(ExpoRustBridgeModule.nativeListDownloadTasks(params.toString()))
+                .optJSONObject("data")?.optJSONArray("tasks")
+            // Only downloads this process is running: a "downloading" row left behind by a
+            // killed process isn't moving, and pausing it (as the user's pause) would only
+            // keep it from resuming later, and count it in the note as if it were stopped.
+            val toPause = if (tasks == null) emptyList() else (0 until tasks.length())
+                .mapNotNull { tasks.optJSONObject(it) }
+                .filter {
+                    val asin = it.optString("asin")
+                    asin != failedAsin && it.optString("status") in setOf("queued", "downloading") &&
+                        monitoringJobs[asin]?.isActive == true
+                }
+            toPause.count { task ->
+                val pauseParams = JSONObject().apply {
+                    put("db_path", dbPath)
+                    put("task_id", task.optString("task_id"))
+                }
+                val ok = parseJsonResponse(ExpoRustBridgeModule.nativePauseDownload(pauseParams.toString()))["success"] == true
+                if (ok) markAsManuallyPaused(task.optString("asin"))
+                ok
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Couldn't pause the download queue after running out of storage", e)
+            0
+        }
+        val dropped = dropHeld("out of storage") { true }
+        Log.w(TAG, "Out of storage: paused $paused download(s), dropped $dropped held book(s)")
+        return StoragePreflight.haltNote(paused, dropped)
+    }
+
+    /**
+     * Report a failed book, in its own notification (the only one posted for it).
+     *
+     * A write that ran out of space ([message] reads as a full disk, and [e] isn't a
+     * pre-flight refusal) stops the rest of the queue first ([haltQueueForFullDisk]) and
+     * says so in that notification. A free-space check that refused the book before writing
+     * anything ([InsufficientStorageException]) stops nothing that is running: it refuses
+     * this book only, and drops the held books just when the cache is below what any book
+     * needs ([StoragePreflight.nothingFits]), since each would be refused in turn. Returns
+     * the message reported.
+     */
+    private fun reportFailure(asin: String, title: String, message: String, e: Exception? = null): String {
+        val full = when {
+            e is InsufficientStorageException -> {
+                if (StoragePreflight.nothingFits(context.cacheDir.usableSpace)) {
+                    message + StoragePreflight.haltNote(0, dropHeld("no room for any book") { true })
+                } else {
+                    message
+                }
+            }
+            StoragePreflight.indicatesDiskFull(message) -> message + haltQueueForFullDisk(asin)
+            else -> message
+        }
+        errorCallback?.invoke(asin, title, full)
+        return full
+    }
 
     /** Thrown when the download folder can't take a book; its message is user-facing. */
     private class DownloadFolderException(message: String) : Exception(message)
@@ -349,41 +563,43 @@ class DownloadOrchestrator(
         }
 
     /**
-     * The message to show for a failed finalize step. Storage problems arrive as raw
-     * I/O errors — ENOSPC, or ENOENT when Android cleared the app's cache to free space
-     * mid-book — or as a half-written file that fails validation; say what actually
-     * happened instead.
+     * The message to show for a failed step. Storage problems arrive as raw I/O errors —
+     * ENOSPC, or ENOENT when Android cleared the app's cache to free space mid-book — or as
+     * a half-written file that fails validation; say what actually happened instead.
+     *
+     * [failedOn] is the volume the failing step was writing to: the cache (download,
+     * decrypt, join, encode) or the download folder's ([outputDirectory]; the final copy).
+     * The free space quoted is that volume's (upstream f8c5f0da): an SD card or USB folder
+     * that filled up used to be reported with the internal cache's free space. An FFmpeg
+     * failure, or an error naming a cache path, is the cache's whatever the step.
      */
-    private fun explainFailure(e: Exception, fallback: String): String {
+    private fun explainFailure(
+        e: Exception,
+        fallback: String,
+        failedOn: Volume = Volume.CACHE,
+        outputDirectory: String? = null,
+    ): String {
         val raw = e.message ?: fallback
         // Already say what happened. A cut-off download isn't a storage symptom: a failed
         // write fails the download task instead of completing it.
         if (e is InsufficientStorageException || e is IncompleteDownloadException) return raw
-        val free = context.cacheDir.usableSpace
+        val cachePath = context.cacheDir.absolutePath
+        val cacheFree = context.cacheDir.usableSpace
+        val onTarget = failedOn == Volume.TARGET && outputDirectory != null &&
+            e !is FfmpegException && !raw.contains(cachePath)
+        val volume = if (onTarget) StoragePreflight.TARGET_VOLUME else StoragePreflight.CACHE_VOLUME
+        val free = if (onTarget) targetFreeBytes(outputDirectory!!) else cacheFree
         return when {
-            indicatesDiskFull(raw) ->
-                "Ran out of storage while saving the book (${formatMb(free)} free). " +
-                    "Free up some space and download again."
-            raw.contains("ENOENT") && raw.contains(context.cacheDir.absolutePath) ->
+            StoragePreflight.indicatesDiskFull(raw) -> StoragePreflight.ranOutMessage(free, volume)
+            raw.contains("ENOENT") && raw.contains(cachePath) ->
                 "A temporary file was deleted before the book was finished. Android clears " +
-                    "app cache when storage runs low (${formatMb(free)} free now). " +
+                    "app cache when storage runs low (${formatMb(cacheFree)} free now). " +
                     "Free up some space and download again."
-            free < STORAGE_HEADROOM_BYTES ->
-                "$raw. Storage is nearly full (${formatMb(free)} free), which is the likely cause."
+            free != null && free < STORAGE_HEADROOM_BYTES ->
+                "$raw. Storage is nearly full (${formatMb(free)} free on $volume), which is the likely cause."
             else -> raw
         }
     }
-
-    /**
-     * Disk-full text, ENOSPC's and a quota's (EDQUOT, "Disk quota exceeded": an adopted or
-     * work-profile volume can hit a quota with space left). Upstream b9490966.
-     */
-    private fun indicatesDiskFull(message: String): Boolean =
-        message.contains("ENOSPC") || message.contains("EDQUOT") ||
-            message.contains("No space left", ignoreCase = true) ||
-            message.contains("disk quota", ignoreCase = true) ||
-            message.contains("quota exceeded", ignoreCase = true) ||
-            message.contains("storage quota", ignoreCase = true)
 
     /**
      * The message for a failed licence request (see [LicenceFailureText]). [notEntitled] is
@@ -392,7 +608,6 @@ class DownloadOrchestrator(
      */
     private fun explainLicenceFailure(
         asin: String,
-        accountJson: String?,
         errorCode: String?,
         notEntitled: Boolean,
         error: String,
@@ -401,30 +616,7 @@ class DownloadOrchestrator(
         errorCode = errorCode,
         notEntitled = notEntitled,
         plusTitle = notEntitled && isAudiblePlusTitle(asin),
-        hasAdditionalMarketplaces = errorCode == "license_denied" && hasAdditionalMarketplaces(accountJson),
     )
-
-    /**
-     * Whether the account scans extra marketplaces. Read from the stored account (the JSON a
-     * download is given may predate the list), falling back to the given JSON.
-     */
-    private fun hasAdditionalMarketplaces(accountJson: String?): Boolean = try {
-        val given = accountJson?.let { JSONObject(it) }
-        val stored = accountIdOf(accountJson)?.let { accountId ->
-            val params = JSONObject().apply {
-                put("db_path", dbPath)
-                put("account_id", accountId)
-            }
-            val envelope = JSONObject(ExpoRustBridgeModule.nativeGetAccount(params.toString()))
-            envelope.optJSONObject("data")?.optString("account")
-                ?.takeIf { envelope.optBoolean("success") && it.isNotEmpty() && it != "null" }
-                ?.let { JSONObject(it) }
-        }
-        val account = stored ?: given
-        (account?.optJSONArray(MarketplaceScan.ADDITIONAL_MARKETPLACES)?.length() ?: 0) > 0
-    } catch (e: Exception) {
-        false
-    }
 
     /** Whether [asin] is an Audible Plus catalogue title (`Books.is_ayce`); false when unknown. */
     private fun isAudiblePlusTitle(asin: String): Boolean = try {
@@ -700,7 +892,7 @@ class DownloadOrchestrator(
                     Log.e(TAG, "Failed to enqueue part ${index + 2}/${plan.parts.size} of $asin", e)
                     joinedParts?.forEach { File(it).delete() }
                     planChapters.remove(asin)
-                    errorCallback?.invoke(asin, title, e.message ?: "Failed to start the next part")
+                    reportFailure(asin, title, e.message ?: "Failed to start the next part", e)
                 }
             }
         }
@@ -843,17 +1035,21 @@ class DownloadOrchestrator(
             }
         }
 
-        val cooldown = licenseCooldownRemainingMs(accountJson)
-        if (cooldown > 0) {
-            val message = throttleMessage(cooldown)
-            Log.w(TAG, "Skipping $itemRef: $message")
-            errorCallback?.invoke(itemRef, title, message)
-            throw Exception(message)
-        }
+        refuseDuringCooldown(accountJson, provider, itemRef, title, automatic)
 
         try {
             // Before the plan request, which is network work (a licence, for some stores).
+            // Only an Audible plan carries a licence for a book decrypted next to itself, so
+            // only it needs the average such book's room before asking; a DRM-free store's
+            // plan is checked against its real shape once it is known (enqueuePlan).
             requireUsableDownloadFolder(outputDirectory)
+            requireCacheSpace(
+                unknownFloor = if (LicenceThrottleKey.isAudible(provider)) {
+                    StoragePreflight.MIN_FREE_BEFORE_REQUEST
+                } else {
+                    StoragePreflight.MIN_FREE_UNKNOWN_SIZE
+                },
+            )
             val params = JSONObject().apply {
                 put("provider", provider)
                 put("db_path", dbPath)
@@ -866,21 +1062,27 @@ class DownloadOrchestrator(
             val envelope = JSONObject(ExpoRustBridgeModule.nativeProviderGetDownloadPlan(params.toString()))
             if (!envelope.optBoolean("success")) {
                 if (envelope.optString("error_code") == "license_throttled") {
-                    recordLicenseThrottled(accountJson)
+                    recordLicenseThrottled(accountJson, provider)
                 }
                 throw Exception("Download plan failed: ${envelope.optString("error")}")
             }
-            clearLicenseThrottled(accountJson)
             val planJson = envelope.optJSONObject("data")
                 ?: throw Exception("No download plan returned for $itemRef")
+            // An Audible plan the AAX fallback rescued from a throttled refusal (the
+            // provider's `licence_throttled`), handled as enqueueBook handles the licence's.
+            if (planJson.optBoolean("licence_throttled", false)) {
+                onRescuedThrottle(accountJson, provider, itemRef)
+            } else {
+                clearLicenseThrottled(accountJson, provider)
+            }
             enqueuePlan(
                 itemRef, title, DownloadPlan.fromJson(planJson), outputDirectory,
                 folderChecked = true, automatic = automatic,
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue $provider book", e)
-            errorCallback?.invoke(itemRef, title, e.message ?: "Unknown error")
-            throw e
+            val message = reportFailure(itemRef, title, e.message ?: "Unknown error", e)
+            throw if (message == e.message) e else Exception(message, e)
         }
     }
 
@@ -930,18 +1132,15 @@ class DownloadOrchestrator(
 
         // Don't ask for a licence Audible is currently refusing: auto-download would
         // otherwise retry every book in the library into the same refusal.
-        val cooldown = licenseCooldownRemainingMs(accountJson)
-        if (cooldown > 0) {
-            val message = throttleMessage(cooldown)
-            Log.w(TAG, "Skipping $asin: $message")
-            errorCallback?.invoke(asin, title, message)
-            throw Exception(message)
-        }
+        // Auto-download also waits out the cooldown a rescued throttle left (see below).
+        refuseDuringCooldown(accountJson, LicenceThrottleKey.AUDIBLE, asin, title, automatic)
 
         try {
             // Before the licence request: a licence spent on a book that can't be saved
-            // still counts towards Audible's throttle.
+            // still counts towards Audible's throttle. The size isn't known until the
+            // licence says it, so the floor an average decrypted book needs.
             requireUsableDownloadFolder(outputDirectory)
+            requireCacheSpace(unknownFloor = StoragePreflight.MIN_FREE_BEFORE_REQUEST)
 
             // Step 1: Get download license
             val licenseParams = JSONObject().apply {
@@ -969,19 +1168,26 @@ class DownloadOrchestrator(
                 val errorCode = parsedLicense["error_code"] as? String
                 val error = parsedLicense["error"]?.toString().orEmpty()
                 if (errorCode == "license_throttled") {
-                    recordLicenseThrottled(accountJson)
+                    recordLicenseThrottled(accountJson, LicenceThrottleKey.AUDIBLE)
                 }
                 if (accountId != null) {
                     LicenceBackoff.classify(errorCode, error)?.let { recordRefusal(accountId, asin, it, error) }
                 }
                 throw Exception(
-                    explainLicenceFailure(asin, accountJson, errorCode, parsedLicense["not_entitled"] == true, error)
+                    explainLicenceFailure(asin, errorCode, parsedLicense["not_entitled"] == true, error)
                 )
             }
-            clearLicenseThrottled(accountJson)
             if (accountId != null) clearRefusal(accountId, asin)
 
             val licenseData = parsedLicense["data"] as? Map<*, *> ?: throw Exception("No license data")
+            // Audible refused the licence as throttled and the legacy AAX service rescued the
+            // download (Rust's `throttled_fallback`). The registration is still throttled, so
+            // the cooldown must not be cleared as for a granted licence.
+            if (licenseData["throttled_fallback"] == true) {
+                onRescuedThrottle(accountJson, LicenceThrottleKey.AUDIBLE, asin)
+            } else {
+                clearLicenseThrottled(accountJson, LicenceThrottleKey.AUDIBLE)
+            }
             val downloadUrl = licenseData["download_url"] as? String ?: throw Exception("No download URL")
             val totalBytes = (licenseData["total_bytes"] as? Number)?.toLong() ?: 0L
             val fileType = ((licenseData["file_type"] as? String) ?: "aaxc").lowercase()
@@ -1022,8 +1228,8 @@ class DownloadOrchestrator(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue book", e)
-            errorCallback?.invoke(asin, title, e.message ?: "Unknown error")
-            throw e
+            val message = reportFailure(asin, title, e.message ?: "Unknown error", e)
+            throw if (message == e.message) e else Exception(message, e)
         }
     }
 
@@ -1057,8 +1263,8 @@ class DownloadOrchestrator(
             enqueuePlan(asin, title, DownloadPlan(listOf(part)), outputDirectory)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue LibriVox book", e)
-            errorCallback?.invoke(asin, title, e.message ?: "Unknown error")
-            throw e
+            val message = reportFailure(asin, title, e.message ?: "Unknown error", e)
+            throw if (message == e.message) e else Exception(message, e)
         }
     }
 
@@ -1172,21 +1378,91 @@ class DownloadOrchestrator(
     }
 
     /** Remaining cooldown in ms after Audible throttled this account's licences, or 0. */
-    private fun licenseCooldownRemainingMs(accountJson: String?): Long =
-        licenseCooldownRemainingMs(context, accountIdOf(accountJson))
+    private fun licenseCooldownRemainingMs(accountJson: String?, provider: String, automatic: Boolean): Long =
+        licenseCooldownRemainingMs(context, accountIdOf(accountJson), automatic, provider)
 
-    /** Record that Audible just throttled this account, starting the cooldown. */
-    private fun recordLicenseThrottled(accountJson: String?) {
-        val until = System.currentTimeMillis() + LICENSE_THROTTLE_COOLDOWN_MS
-        val accountId = accountIdOf(accountJson)
-        // Under the normalised key only, so a legacy exact-case entry can't outlive it.
-        removeThrottle(prefs, accountId)
-        prefs.edit().putLong(LicenceThrottleKey.of(accountId), until).apply()
-        Log.w(TAG, "Audible throttled licences; pausing download requests for ${LICENSE_THROTTLE_COOLDOWN_MS / 60000} minutes")
+    /**
+     * Refuse a request during [accountJson]'s licence cooldown. The user's own request is
+     * reported like any failure. Auto-download's is refused quietly ([QuietSkipException]):
+     * a throttle that holds a queue of automatic books back would otherwise post one
+     * notification per book, and the throttle itself has already been reported once (the
+     * book that hit it, or the registration-throttled notice).
+     */
+    private fun refuseDuringCooldown(
+        accountJson: String,
+        provider: String,
+        itemRef: String,
+        title: String,
+        automatic: Boolean,
+    ) {
+        val cooldown = licenseCooldownRemainingMs(accountJson, provider, automatic)
+        if (cooldown <= 0) return
+        val message = throttleMessage(cooldown)
+        Log.w(TAG, "Skipping $itemRef: $message")
+        if (automatic) throw QuietSkipException(message)
+        errorCallback?.invoke(itemRef, title, message)
+        throw Exception(message)
     }
 
-    /** A cleared throttle: the last request went through, so stop holding books back. */
-    private fun clearLicenseThrottled(accountJson: String?) = removeThrottle(prefs, accountIdOf(accountJson))
+    /**
+     * Audible refused [asin]'s licence as throttled and the AAX fallback rescued it (upstream
+     * 3e40e0f2 / 74a028ac). Downloads still work, so the user's requests stay allowed; but
+     * every further auto-download would spend a refused `licenserequest` plus the fallback's
+     * requests on a registration Audible is throttling, so auto-download waits out the usual
+     * cooldown. The user is told, once per registration, that a fresh sign-in ends it.
+     *
+     * When this starts the cooldown, the automatic books the service holds for the same
+     * customer are dropped quietly: each would otherwise start, be refused by the cooldown,
+     * and post a notification of its own.
+     */
+    private fun onRescuedThrottle(accountJson: String?, provider: String, asin: String) {
+        val accountId = accountIdOf(accountJson)
+        val alreadyCooling = autoThrottledUntil(prefs, accountId, provider) > System.currentTimeMillis()
+        val until = System.currentTimeMillis() + LICENSE_THROTTLE_COOLDOWN_MS
+        // Under the customer's key only, so an older per-account entry can't outlive it.
+        removeAutoThrottle(prefs, accountId, provider)
+        prefs.edit().putLong(LicenceThrottleKey.autoOnlyOf(accountId, provider), until).apply()
+        Log.w(TAG, "Licence for $asin was throttled; the AAX fallback rescued it. Auto-download " +
+            "pauses for ${LICENSE_THROTTLE_COOLDOWN_MS / 60000} minutes")
+        if (!alreadyCooling) dropHeldAutomaticBooks(accountJson, provider)
+        val account = accountJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        // The one notification about it (once per registration).
+        expo.modules.rustbridge.workers.AccountSignIn.notifyRegistrationThrottled(context, account)
+    }
+
+    /** Record that Audible just throttled this account, starting the cooldown. */
+    private fun recordLicenseThrottled(accountJson: String?, provider: String) {
+        val until = System.currentTimeMillis() + LICENSE_THROTTLE_COOLDOWN_MS
+        val accountId = accountIdOf(accountJson)
+        val alreadyCooling = throttledUntil(prefs, accountId, provider) > System.currentTimeMillis()
+        // Under the customer's key only, so an older per-account entry can't outlive it.
+        removeThrottle(prefs, accountId, provider)
+        prefs.edit().putLong(LicenceThrottleKey.of(accountId, provider), until).apply()
+        Log.w(TAG, "Audible throttled licences; pausing download requests for ${LICENSE_THROTTLE_COOLDOWN_MS / 60000} minutes")
+        if (!alreadyCooling) dropHeldAutomaticBooks(accountJson, provider)
+    }
+
+    /**
+     * Quietly drop the automatic books the service holds (sequential mode) for the customer
+     * whose cooldown just started; the user's own requests stay queued and are told.
+     */
+    private fun dropHeldAutomaticBooks(accountJson: String?, provider: String) {
+        val key = LicenceThrottleKey.of(accountIdOf(accountJson), provider)
+        val dropped = dropHeld("licence cooldown") { held ->
+            held.automatic &&
+                LicenceThrottleKey.of(
+                    accountIdOf(held.accountJson), held.provider ?: accountProviderOf(held.accountJson)
+                ) == key
+        }
+        if (dropped > 0) Log.w(TAG, "Throttled: dropped $dropped held auto-download(s); the next run picks them up")
+    }
+
+    /** A cleared throttle: a licence was granted outright, so stop holding books back. */
+    private fun clearLicenseThrottled(accountJson: String?, provider: String) {
+        val accountId = accountIdOf(accountJson)
+        removeThrottle(prefs, accountId, provider)
+        removeAutoThrottle(prefs, accountId, provider)
+    }
 
     /** Hold [asin] back from auto-download after a refusal of [kind], doubling the wait. */
     private fun recordRefusal(accountId: String, asin: String, kind: RefusalKind, reason: String) {
@@ -1441,8 +1717,12 @@ class DownloadOrchestrator(
                             "failed" -> {
                                 val error = taskData?.get("error") as? String ?: "Unknown error"
                                 Log.e(TAG, "Download failed for $asin: $error")
-                                errorCallback?.invoke(asin, title, error)
-                                kickDownloadQueue()
+                                // The download writes to the cache.
+                                val message = explainFailure(Exception(error), error, Volume.CACHE)
+                                reportFailure(asin, title, message)
+                                // The slot is free, but not for the next book when the disk
+                                // is full: it would only run into the same wall.
+                                if (!StoragePreflight.indicatesDiskFull(message)) kickDownloadQueue()
                                 break
                             }
                             "cancelled" -> {
@@ -1504,6 +1784,8 @@ class DownloadOrchestrator(
     ) = withContext(Dispatchers.IO) {
         // Fresh finalize: clear any stale cancel flag from a previous attempt.
         cancelledConversions.remove(asin)
+        // The volume the current step writes to, for the failure message.
+        var writingTo = Volume.CACHE
         try {
             requireCompleteDownload(asin, downloadPath, taskId)
 
@@ -1517,6 +1799,7 @@ class DownloadOrchestrator(
                 BookIdentity.writeInto(downloadPath, fetchBookMetadata(asin), rewrite = true)
             }
 
+            writingTo = Volume.TARGET
             val finalPath = copyPlainAudioToFinalDestination(asin, title, downloadPath, outputDirectory)
 
             // Remove the cache file once copied (matches the old LibriVox copy path).
@@ -1542,9 +1825,9 @@ class DownloadOrchestrator(
             // An incomplete or damaged download can't be saved by retrying; it has to be
             // downloaded again, so don't keep it in the cache.
             if (e is IncompleteDownloadException) runCatching { File(downloadPath).delete() }
-            val message = explainFailure(e, "Copy failed")
+            val message = explainFailure(e, "Copy failed", writingTo, outputDirectory)
             updateTaskStatusWithError(taskId, "failed", message)
-            errorCallback?.invoke(asin, title, message)
+            reportFailure(asin, title, message, e)
         } finally {
             cancelledConversions.remove(asin)
         }
@@ -1666,6 +1949,10 @@ class DownloadOrchestrator(
         val resolvedTaskId = taskId ?: findTaskIdForAsin(asin)
         val stage = if (joinInputs != null) "joining" else "decrypting"
         var joinFiles: JoinFiles? = null
+        // The cover's temp file, removed however the conversion ends.
+        var coverArtPath: String? = null
+        // The volume the current step writes to, for the failure message.
+        var writingTo = Volume.CACHE
 
         // Fresh conversion: clear any stale cancel flag from a previous attempt.
         cancelledConversions.remove(asin)
@@ -1713,30 +2000,18 @@ class DownloadOrchestrator(
             // Fetch metadata from database
             val metadata = fetchBookMetadata(asin)
 
-            // Download cover art if available
-            var coverArtPath: String? = null
-            if (metadata != null) {
-                val coverUrl = metadata["picture_large"] as? String
-                if (coverUrl != null && coverUrl.isNotEmpty()) {
-                    try {
-                        val coverFile = File.createTempFile("cover_", ".jpg")
-                        // Timeouts: a hung cover fetch must not stall the whole pipeline.
-                        val conn = (java.net.URL(coverUrl).openConnection() as java.net.HttpURLConnection).apply {
-                            connectTimeout = 10_000
-                            readTimeout = 15_000
-                        }
-                        conn.inputStream.use { input ->
-                            coverFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                        coverArtPath = coverFile.absolutePath
-                        Log.d(TAG, "Downloaded cover art for $asin: $coverArtPath")
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to download cover art for $asin: ${e.message}")
-                    }
-                }
-            }
+            // Download cover art if available; none rather than one FFmpeg can't read.
+            coverArtPath = (metadata?.get("picture_large") as? String)
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { fetchCover(asin, it) }
+
+            // The copyright line: the source file's own wins, the catalogue's is the fallback,
+            // normalised; none at all when neither has one (upstream 178b7ee1). A joined book
+            // starts with empty tags (-map_metadata below), so only the catalogue's applies.
+            val copyright = CopyrightTag.choose(
+                source = if (joinInputs == null) sourceTag(encryptedPath, "copyright") else null,
+                book = metadata?.get("copyright"),
+            )
 
             // Decrypt using FFmpeg-Kit with metadata and cover art
             // Input 0 is the audio; a joined book adds its chapter markers as the next input,
@@ -1831,12 +2106,6 @@ class DownloadOrchestrator(
                     metadata["publisher"]?.let { publisher ->
                         add("-metadata")
                         add("publisher=${escapeMetadata(publisher.toString())}")
-
-                        // Copyright (format: ©YEAR Publisher;(P)YEAR Publisher)
-                        val year = metadata["date_published"]?.toString()?.take(4) ?: "2024"
-                        val copyright = "©$year $publisher;(P)$year $publisher"
-                        add("-metadata")
-                        add("copyright=${escapeMetadata(copyright)}")
                     }
 
                     // Series information (album tag)
@@ -1867,6 +2136,12 @@ class DownloadOrchestrator(
                     // Genre (always Audiobook)
                     add("-metadata")
                     add("genre=Audiobook")
+                }
+
+                // Set even without book metadata: the source's own line gets normalised.
+                copyright?.let {
+                    add("-metadata")
+                    add("copyright=${escapeMetadata(it)}")
                 }
 
                 // Map streams explicitly (audio + optional cover art)
@@ -1944,7 +2219,7 @@ class DownloadOrchestrator(
                 val ffmpegOutput = session.allLogsAsString
                 Log.e(TAG, "FFmpeg failed with return code: ${session.returnCode}")
                 Log.e(TAG, "FFmpeg output: $ffmpegOutput")
-                throw Exception(ffmpegFailureMessage(ffmpegOutput))
+                throw FfmpegException(ffmpegFailureMessage(ffmpegOutput))
             }
 
             Log.d(TAG, "Conversion complete for $asin (with metadata + cover art)")
@@ -1985,6 +2260,9 @@ class DownloadOrchestrator(
             // MP3 output: split the decrypted M4B into one MP3 per chapter rather than
             // saving the single file. Books without usable chapter markers fall back to
             // the single-file copy inside encodeChaptersToMp3.
+            // From here on files go to the download folder (an FFmpeg chapter encode, which
+            // writes to the cache, says so by its exception type).
+            writingTo = Volume.TARGET
             val finalPath = if (downloadFormat() == FORMAT_MP3) {
                 encodeChaptersToMp3(asin, title, decryptedCachePath, outputDirectory, coverArtPath, resolvedTaskId)
             } else {
@@ -1998,9 +2276,6 @@ class DownloadOrchestrator(
 
             // Cleanup encrypted file
             File(encryptedPath).delete()
-
-            // Cleanup cover art temp file
-            coverArtPath?.let { File(it).delete() }
 
             // Mark as completed in DB with the final SAF/file path
             resolvedTaskId?.let { updateTaskStatusInDb(it, "completed", finalPath) }
@@ -2021,15 +2296,17 @@ class DownloadOrchestrator(
             // single source), so drop its half-made output; the user downloads again.
             if (joinInputs != null) runCatching { File(decryptedCachePath).delete() }
             // Mark as failed in DB with error
-            val message = explainFailure(e, "Conversion failed")
+            val message = explainFailure(e, "Conversion failed", writingTo, outputDirectory)
             resolvedTaskId?.let { updateTaskStatusWithError(it, "failed", message) }
-            errorCallback?.invoke(asin, title, message)
+            reportFailure(asin, title, message, e)
         } finally {
             cancelledConversions.remove(asin)
             activeFfmpegSessions.remove(asin)
             // The parts have either become the joined book or are useless on their own.
             joinInputs?.forEach { File(it).delete() }
             joinFiles?.delete()
+            // A retry fetches the cover again.
+            coverArtPath?.let { runCatching { File(it).delete() } }
         }
     }
 
@@ -2327,7 +2604,7 @@ class DownloadOrchestrator(
             val logs = session.allLogsAsString
             Log.e(TAG, "Chapter $number/$total encode failed for $asin: $logs")
             output.delete()
-            throw Exception(ffmpegFailureMessage(logs))
+            throw FfmpegException(ffmpegFailureMessage(logs))
         }
     }
 
@@ -2697,6 +2974,16 @@ class DownloadOrchestrator(
     }
 
     /**
+     * Set how the caller drops books it holds back (sequential mode): quietly, every held
+     * book the filter accepts, returning how many. Used when the disk is full (all of them,
+     * before the failing book's error callback) and when a licence cooldown starts (that
+     * customer's automatic ones).
+     */
+    fun setDropHeldCallback(callback: ((HeldBook) -> Boolean) -> Int) {
+        this.dropHeldCallback = callback
+    }
+
+    /**
      * Manually pause a download (will not auto-resume on WiFi)
      */
     suspend fun manuallyPauseDownload(asin: String, taskId: String): Boolean = withContext(Dispatchers.IO) {
@@ -2856,6 +3143,73 @@ class DownloadOrchestrator(
     }
 
     /**
+     * Download [asin]'s cover to a temp file in the cache, or null. Checked as the pipeline
+     * checks it (upstream 9f255a3b, `pipeline/sidecars.rs`): a 2xx answer, at most
+     * [CoverImage.MAX_BYTES], and a JPEG, PNG or WebP by its magic bytes. Anything else (an
+     * empty body, an HTML error page) would fail the whole decrypt as FFmpeg's cover input,
+     * so the book is saved without a cover instead. Nothing is left behind on failure.
+     */
+    private fun fetchCover(asin: String, url: String): String? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            // Timeouts: a hung cover fetch must not stall the whole pipeline.
+            conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+            }
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                Log.w(TAG, "Cover for $asin: HTTP $status; saving without one")
+                return null
+            }
+            val bytes = conn.inputStream.use { input ->
+                val buffer = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n < 0) break
+                    if (buffer.size() + n > CoverImage.MAX_BYTES) {
+                        Log.w(TAG, "Cover for $asin is larger than ${CoverImage.MAX_BYTES / (1024 * 1024)} MB; saving without one")
+                        return null
+                    }
+                    buffer.write(chunk, 0, n)
+                }
+                buffer.toByteArray()
+            }
+            val extension = CoverImage.sniff(bytes) ?: run {
+                Log.w(TAG, "Cover for $asin is not a JPEG, PNG or WebP image (${bytes.size} bytes); saving without one")
+                return null
+            }
+            // Written only once it passed, so a failed fetch leaves no temp file.
+            val file = File.createTempFile("cover_", ".$extension", context.cacheDir)
+            try {
+                file.writeBytes(bytes)
+            } catch (e: Exception) {
+                file.delete()
+                throw e
+            }
+            Log.d(TAG, "Downloaded cover art for $asin (${bytes.size} bytes, $extension)")
+            file.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to download cover art for $asin: ${e.message}")
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** A format-level tag of the source file (case-insensitive key), or null. Never throws. */
+    private fun sourceTag(path: String, key: String): String? = try {
+        val tags = com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(path).mediaInformation?.tags
+        tags?.keys()?.asSequence()
+            ?.firstOrNull { it.equals(key, ignoreCase = true) }
+            ?.let { tags.optString(it) }
+            ?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
      * Fetch book metadata from database by ASIN
      */
     private fun fetchBookMetadata(asin: String): Map<String, Any?>? {
@@ -2896,6 +3250,8 @@ class DownloadOrchestrator(
                         "authors" to jsonArrayToString(book["authors"]),
                         "narrators" to jsonArrayToString(book["narrators"]),
                         "publisher" to book["publisher"],
+                        // The store's own line (`Books.copyright`); never made up.
+                        "copyright" to book["copyright"],
                         "series_name" to book["series_name"],
                         "series_sequence" to book["series_sequence"],
                         "source" to book["source"],

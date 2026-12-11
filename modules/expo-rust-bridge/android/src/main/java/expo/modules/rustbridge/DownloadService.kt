@@ -325,6 +325,24 @@ class DownloadService : Service() {
             onActiveDownloadsChanged()
         }
 
+        // Out of storage, or a licence cooldown that just started: the books held for
+        // sequential mode (all of them, or that customer's automatic ones) would each start
+        // and fail the same way with a notification of their own. Drop them quietly; the one
+        // notification about it is the orchestrator's.
+        orchestrator.setDropHeldCallback { accepts ->
+            var dropped = 0
+            for (held in pendingDownloads.toList()) {
+                val book = DownloadOrchestrator.HeldBook(held.asin, held.automatic, held.accountJson, held.provider)
+                if (!accepts(book)) continue
+                if (!pendingDownloads.remove(held)) continue // started meanwhile
+                StageProgressStore.clear(held.asin)
+                notificationManager.cancelForAsin(held.asin)
+                dropped++
+            }
+            if (dropped > 0) refreshSummary()
+            dropped
+        }
+
         orchestrator.setErrorCallback { asin, title, error ->
             StageProgressStore.clear(asin)
             val download = activeDownloads.remove(asin)
@@ -405,7 +423,16 @@ class DownloadService : Service() {
     }
 
     // Sequential mode holds not-yet-started downloads here until the current one ends.
-    private data class Pending(val asin: String, val title: String, val start: () -> Unit)
+    // [automatic], [accountJson] and [provider] let a licence cooldown drop one customer's
+    // auto-downloads.
+    private class Pending(
+        val asin: String,
+        val title: String,
+        val automatic: Boolean,
+        val accountJson: String?,
+        val provider: String?,
+        val start: () -> Unit,
+    )
     private val pendingDownloads = java.util.concurrent.ConcurrentLinkedQueue<Pending>()
 
     private fun downloadMode(): String =
@@ -413,9 +440,16 @@ class DownloadService : Service() {
             .getString("download_mode", "parallel") ?: "parallel"
 
     /** Start now, or (sequential mode with one already running) hold until a slot frees. */
-    private fun dispatchDownload(asin: String, title: String, start: () -> Unit) {
+    private fun dispatchDownload(
+        asin: String,
+        title: String,
+        automatic: Boolean = false,
+        accountJson: String? = null,
+        provider: String? = null,
+        start: () -> Unit,
+    ) {
         if (downloadMode() == "sequential" && activeDownloads.isNotEmpty()) {
-            pendingDownloads.add(Pending(asin, title, start))
+            pendingDownloads.add(Pending(asin, title, automatic, accountJson, provider, start))
             // Surface the queued book to the UI so it can't be re-selected.
             StageProgressStore.update(asin, StageProgressStore.STAGE_QUEUED, 0, 0, title)
             Log.d(TAG, "Sequential mode: holding $asin (${pendingDownloads.size} pending)")
@@ -506,7 +540,7 @@ class DownloadService : Service() {
 
         Log.d(TAG, "Enqueueing download via orchestrator: $asin - $title")
 
-        dispatchDownload(asin, title) {
+        dispatchDownload(asin, title, automatic, accountJson, LicenceThrottleKey.AUDIBLE) {
         // Track this download for its own per-book notification (concurrent-safe).
         activeDownloads[asin] = DownloadInfo(asin = asin, title = title, author = null, totalBytes = 0)
         refreshSummary()
@@ -519,13 +553,27 @@ class DownloadService : Service() {
                 reportEnqueue(asin, EnqueueOutcome.Started)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to enqueue book", e)
-                reportEnqueue(asin, EnqueueOutcome.Failed(e.message ?: "Unknown error"))
-                val download = activeDownloads.remove(asin)
-                notificationManager.showError(asin, download?.title ?: title, download?.author, e.message ?: "Unknown error")
-                onActiveDownloadsChanged()
+                endFailedEnqueue(asin, title, e)
             }
         }
         }
+    }
+
+    /**
+     * A book whose enqueue failed: report it, free its slot, and (unless the orchestrator
+     * refused it quietly, an auto-download held back by a cooldown already reported) show
+     * its error.
+     */
+    private fun endFailedEnqueue(asin: String, title: String, e: Exception) {
+        reportEnqueue(asin, EnqueueOutcome.Failed(e.message ?: "Unknown error"))
+        val download = activeDownloads.remove(asin)
+        if (e is DownloadOrchestrator.QuietSkipException) {
+            StageProgressStore.clear(asin)
+            notificationManager.cancelForAsin(asin)
+        } else {
+            notificationManager.showError(asin, download?.title ?: title, download?.author, e.message ?: "Unknown error")
+        }
+        onActiveDownloadsChanged()
     }
 
     /**
@@ -661,7 +709,7 @@ class DownloadService : Service() {
 
         Log.d(TAG, "Enqueueing $provider download: $itemRef - $title")
 
-        dispatchDownload(itemRef, title) {
+        dispatchDownload(itemRef, title, automatic, accountJson, provider) {
             activeDownloads[itemRef] = DownloadInfo(asin = itemRef, title = title, author = author, totalBytes = 0)
             refreshSummary()
 
@@ -672,10 +720,7 @@ class DownloadService : Service() {
                     reportEnqueue(itemRef, EnqueueOutcome.Started)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to enqueue $provider book", e)
-                    reportEnqueue(itemRef, EnqueueOutcome.Failed(e.message ?: "Unknown error"))
-                    val download = activeDownloads.remove(itemRef)
-                    notificationManager.showError(itemRef, download?.title ?: title, download?.author, e.message ?: "Unknown error")
-                    onActiveDownloadsChanged()
+                    endFailedEnqueue(itemRef, title, e)
                 }
             }
         }

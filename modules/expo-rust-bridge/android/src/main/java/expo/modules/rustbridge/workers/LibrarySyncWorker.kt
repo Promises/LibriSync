@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.Data
 import expo.modules.rustbridge.AppPaths
 import expo.modules.rustbridge.AppSettingValues
 import expo.modules.rustbridge.ExpoRustBridgeModule
@@ -23,11 +24,15 @@ import org.json.JSONObject
  * WorkManager-based library sync worker
  *
  * Features:
- * - Syncs library from Audible API page-by-page, in the home store and any extra
- *   marketplaces the account scans (one generation, absent-marking only if all completed)
+ * - Syncs every Audible account in turn, each on its own (one account's failure never
+ *   stops the next), starting after the account the last run served last
+ *   ([AccountRotation])
+ * - Syncs each library page-by-page, in the home store and any extra marketplaces the
+ *   account scans (one generation, absent-marking only if all completed)
  * - Refreshes token if expiring before syncing (Rust single-flight refresh)
  * - Respects network constraints (WiFi-only if configured)
- * - Retries transient failures; stops and notifies when the account must sign in again
+ * - Retries transient failures; stops and notifies when the account must sign in again,
+ *   including after several runs of nothing but 401s ([SignInRejection])
  * - Marks books the sync didn't see as absent, only after a complete sync
  */
 class LibrarySyncWorker(
@@ -47,6 +52,14 @@ class LibrarySyncWorker(
         private const val TOKEN_MIN_SECONDS_LEFT = 1_800L
         /** The stored sync report src/services/diagnostics.ts reads (REPORT_FILE_NAME there). */
         private const val SYNC_REPORT_FILE_NAME = "last-sync-report.txt"
+        /** Where the account the last run served last is kept ([AccountRotation]). */
+        private const val ROTATION_PREFS = "account_rotation"
+        private const val ROTATION_LAST_SERVED = "library_sync_last_served"
+        /** The result's data: how many accounts there were, and how each run ended for them. */
+        const val OUTPUT_ACCOUNTS = "accounts"
+        const val OUTPUT_SYNCED = "accounts_synced"
+        const val OUTPUT_FAILED = "accounts_failed"
+        const val OUTPUT_STOPPED = "accounts_stopped"
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -64,49 +77,18 @@ class LibrarySyncWorker(
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database. Scoped to Audible: this worker syncs
-            // through the Audible-only nativeSyncLibraryPage, so another provider's
-            // account (or the LibriSync Server's) must never reach it.
-            val getAccountParams = JSONObject().apply {
-                put("db_path", dbPath)
-                put("provider", "audible")
+            // Every Audible account, not just the first (upstream auto-scans each account
+            // with LibraryScan on). Scoped to Audible: this worker syncs through the
+            // Audible-only nativeSyncLibraryPage, so another provider's account (or the
+            // LibriSync Server's) must never reach it.
+            val accounts = AccountSignIn.audibleAccounts(dbPath)
+            if (accounts == null) {
+                Log.w(TAG, "Couldn't read the accounts; retrying the library sync later")
+                return@withContext Result.retry()
             }
-            val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
-            val accountResultObj = JSONObject(accountResultJson)
-
-            if (!accountResultObj.getBoolean("success")) {
-                Log.d(TAG, "No account found, skipping library sync")
+            if (accounts.isEmpty()) {
+                Log.d(TAG, "No Audible account in database, skipping library sync")
                 return@withContext Result.failure()
-            }
-
-            var accountJson = accountResultObj.getJSONObject("data").optString("account")
-            if (accountJson.isNullOrEmpty() || accountJson == "null") {
-                Log.d(TAG, "No account in database, skipping library sync")
-                return@withContext Result.failure()
-            }
-
-            val account = JSONObject(accountJson)
-            val accountId = account.optString("account_id")
-
-            // An account with nothing to refresh from can't sync, now or on any retry.
-            if (AccountSignIn.lacksCredentials(account)) {
-                Log.w(TAG, "Account has no stored credentials; it must sign in before it can sync")
-                AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.NEVER_SIGNED_IN)
-                return@withContext Result.success()
-            }
-
-            // Refresh through Rust's single-flight path, which persists by patching the
-            // stored tokens. Never save the account JSON back from here.
-            when (val token = AccountSignIn.ensureValidToken(dbPath, accountId, TOKEN_MIN_SECONDS_LEFT)) {
-                is AccountSignIn.TokenResult.Valid -> accountJson = token.accountJson
-                is AccountSignIn.TokenResult.AuthExpired -> {
-                    Log.w(TAG, "Refresh token refused; stopping library sync: ${token.error}")
-                    AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
-                    return@withContext Result.success()
-                }
-                // Transient: the page call checks the token again, and its failures retry.
-                is AccountSignIn.TokenResult.Failed ->
-                    Log.w(TAG, "Token check failed, syncing with the stored token: ${token.error}")
             }
 
             // Initialize database
@@ -116,94 +98,72 @@ class LibrarySyncWorker(
             ExpoRustBridgeModule.nativeInitDatabase(initParams.toString())
 
             val importPlusTitles = importPlusTitles()
+            // Which scheduled run this attempt belongs to: a run Audible rejects counts once
+            // towards the sign-in notice, however many attempts WorkManager makes at it.
+            val runToken = AccountSignIn.currentRunToken(applicationContext, id.toString(), runAttemptCount)
 
-            // The stores to scan: the home store, then any extra marketplaces the account
-            // was set up to scan (upstream 14.0.0 #1983). Same sign-in for all of them.
-            val stores = MarketplaceScan.storesOf(JSONObject(accountJson))
-
-            // One sync generation for the whole account, so books no store saw can be
-            // flagged absent at the end. Without one the sync still runs; it marks nothing.
-            val generation = beginPagedSync(dbPath, accountId)
-
-            val results = mutableListOf<MarketplaceScan.StoreResult>()
-            for (store in stores) {
-                when (val outcome = syncStore(dbPath, accountJson, store, importPlusTitles)) {
-                    is StoreOutcome.Done -> results += outcome.result
-                    is StoreOutcome.AuthExpired -> {
-                        // Upstream 3cdaa09a: an auth failure ends the background sync instead
-                        // of retrying, for every store (they share the sign-in). No
-                        // absent-marking: the scan never reached the end.
-                        Log.w(TAG, "Library sync stopped in ${storeName(store)}: sign-in expired (${outcome.error})")
-                        AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
-                        return@withContext Result.success()
+            // One account at a time (they share the device, the database and Audible's
+            // patience), each on its own: one account's failure never stops the next. Each
+            // run starts after the account the last one served last, so a run cut short by
+            // WorkManager's time limit doesn't leave the same accounts unsynced every time.
+            val rotationPrefs = applicationContext.getSharedPreferences(ROTATION_PREFS, Context.MODE_PRIVATE)
+            val ids = accounts.map { runCatching { JSONObject(it).optString("account_id") }.getOrDefault("") }
+            val order = AccountRotation.order(ids, rotationPrefs.getString(ROTATION_LAST_SERVED, null))
+            var synced = 0
+            var wantsRetry = 0
+            var rejected = 0
+            var stopped = 0
+            var totalItemsSynced = 0
+            var totalItemsAdded = 0
+            var totalItemsUpdated = 0
+            for ((position, index) in order.withIndex()) {
+                val outcome = try {
+                    syncAccount(dbPath, accounts[index], importPlusTitles, runToken)
+                } catch (e: Exception) {
+                    // Not the account id: logs get shared in bug reports.
+                    Log.e(TAG, "Library sync of account ${position + 1}/${accounts.size} failed", e)
+                    AccountOutcome.Retry
+                }
+                when (outcome) {
+                    is AccountOutcome.Synced -> {
+                        synced++
+                        totalItemsSynced += outcome.itemsSeen
+                        totalItemsAdded += outcome.itemsAdded
+                        totalItemsUpdated += outcome.itemsUpdated
                     }
+                    AccountOutcome.Retry -> wantsRetry++
+                    AccountOutcome.Rejected -> rejected++
+                    AccountOutcome.Stopped -> stopped++
+                }
+                ids[index].takeIf { it.isNotBlank() }?.let {
+                    rotationPrefs.edit().putString(ROTATION_LAST_SERVED, it).apply()
                 }
             }
+            val summary = Data.Builder()
+                .putInt(OUTPUT_ACCOUNTS, accounts.size)
+                .putInt(OUTPUT_SYNCED, synced)
+                .putInt(OUTPUT_FAILED, wantsRetry + rejected)
+                .putInt(OUTPUT_STOPPED, stopped)
+                .build()
 
-            val scan = MarketplaceScan.combine(results, stores.size)
-            val totalItemsSynced = scan.itemsSeen
-            val totalItemsAdded = scan.itemsAdded
-            val totalItemsUpdated = scan.itemsUpdated
-            val homeCode = homeCountryCode(account)
-
-            // A page the library API accepted proves the sign-in works, so an earlier sign-in
-            // notice is stale, even if later pages failed for other reasons (an auth failure
-            // returned above). With no page accepted, nothing about the sign-in is known.
-            if (scan.pagesSynced > 0) AccountSignIn.clearSignInRequired(applicationContext, accountId)
-
-            // Only a scan in which every store ended on its real last page may mark books
-            // absent: a store that failed would make its books look removed. Rust also
-            // refuses when a page was skipped or an item was lost.
-            val storeSkipReason = MarketplaceScan.absentSkipReason(results, stores, homeCode)
-            if (storeSkipReason != null) {
-                Log.w(TAG, "Not marking books absent: $storeSkipReason")
+            // Nothing synced and something worth retrying: let WorkManager try again later.
+            // Once any account synced, the run counts: a retry would sync it (and trigger
+            // auto-download) again, and the failed one is tried on the next periodic run.
+            // The failures are logged and returned in the result's data, not hidden behind a
+            // plain success.
+            if (synced == 0) {
+                if (wantsRetry > 0) {
+                    Log.w(TAG, "No account synced ($wantsRetry failed, $rejected refused, $stopped need the user); retrying later")
+                    return@withContext Result.retry()
+                }
+                Log.w(TAG, "No account synced ($rejected refused, $stopped need the user)")
+                return@withContext Result.success(summary)
             }
-            val rustSkipReason = if (generation != null) {
-                markAbsentAfterSync(
-                    dbPath = dbPath,
-                    accountId = accountId,
-                    generation = generation,
-                    reachedEnd = scan.reachedEnd,
-                    pagesSkipped = scan.pagesSkipped,
-                    itemsFailed = scan.itemsFailed,
-                    itemsSeen = scan.itemsSeen,
-                )
-            } else {
-                Log.w(TAG, "No sync generation; books missing from the library are not marked absent")
-                "no sync generation could be started"
+            if (wantsRetry + rejected > 0) {
+                Log.w(TAG, "${wantsRetry + rejected} of ${accounts.size} account(s) didn't sync; they are tried again on the next run")
             }
 
-            // A store that didn't finish is invisible from the counts alone, so leave the
-            // sync report Settings → Diagnostics shows, as a sync the user runs does.
-            if (storeSkipReason != null) {
-                storeSyncReport(
-                    MarketplaceScan.report(
-                        appLine = appLine(),
-                        whenIso = isoNow(),
-                        accountLabel = account.optString("account_name").ifBlank { accountId },
-                        results = results,
-                        stores = stores,
-                        homeCode = homeCode,
-                        absentSkipped = storeSkipReason,
-                    )
-                )
-            } else if (rustSkipReason != null) {
-                Log.d(TAG, "Books not marked absent: $rustSkipReason")
-            }
-
-            // The home store gave up without importing anything: the account's own library
-            // couldn't be read, so this is no clean run for reconcile or auto-download even
-            // if an extra store worked. Let WorkManager try again later.
-            if (MarketplaceScan.shouldRetry(results)) {
-                Log.e(TAG, "Library sync imported nothing from ${MarketplaceScan.storeLabel(null, homeCode)}; retrying later")
-                return@withContext Result.retry()
-            }
-
-            if (scan.pagesSkipped > 0 || scan.itemsFailed > 0) {
-                Log.w(TAG, "Library sync finished with ${scan.pagesSkipped} skipped page(s) and ${scan.itemsFailed} unreadable item(s)")
-            }
-
-            Log.d(TAG, "Library sync complete: $totalItemsSynced items ($totalItemsAdded added, $totalItemsUpdated updated)")
+            Log.d(TAG, "Library sync complete: $totalItemsSynced items ($totalItemsAdded added, $totalItemsUpdated updated) across $synced account(s)")
 
             // Reconcile the download folder against the freshly synced library: link files
             // already there, report ones deleted. An automatic run never marks books not
@@ -232,7 +192,7 @@ class LibrarySyncWorker(
                 Log.w(TAG, "Failed to notify auto-download after library sync", e)
             }
 
-            return@withContext Result.success()
+            return@withContext Result.success(summary)
 
         } catch (e: Exception) {
             Log.e(TAG, "Library sync worker failed", e)
@@ -240,11 +200,184 @@ class LibrarySyncWorker(
         }
     }
 
+    /** How one account's sync ended. */
+    private sealed class AccountOutcome {
+        /** Its library was read (in part, at least). */
+        class Synced(val itemsSeen: Int, val itemsAdded: Int, val itemsUpdated: Int) : AccountOutcome()
+        /** Nothing imported for a reason a later attempt may not have. */
+        object Retry : AccountOutcome()
+        /**
+         * Nothing but 401s although the token refreshes ([SignInRejection]). Not retried
+         * within the run: the run ends, so the next scheduled run is the next one counted
+         * (a run retried until it succeeds would never reach the notice).
+         */
+        object Rejected : AccountOutcome()
+        /** It can't sync until the user signs in; the user has been told. */
+        object Stopped : AccountOutcome()
+    }
+
+    /**
+     * Sync one account: refresh its token, scan its home store and extra marketplaces in
+     * one generation, and mark books absent only after a complete scan. [runToken] names
+     * the scheduled run this attempt belongs to ([SignInRejection.runToken]).
+     */
+    private fun syncAccount(
+        dbPath: String,
+        storedJson: String,
+        importPlusTitles: Boolean,
+        runToken: String,
+    ): AccountOutcome {
+        var accountJson = storedJson
+        val account = JSONObject(accountJson)
+        val accountId = account.optString("account_id")
+
+        // An account with nothing to refresh from can't sync, now or on any retry.
+        if (AccountSignIn.lacksCredentials(account)) {
+            Log.w(TAG, "Account has no stored credentials; it must sign in before it can sync")
+            AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.NEVER_SIGNED_IN)
+            return AccountOutcome.Stopped
+        }
+
+        // Refresh through Rust's single-flight path, which persists by patching the
+        // stored tokens. Never save the account JSON back from here.
+        when (val token = AccountSignIn.ensureValidToken(dbPath, accountId, TOKEN_MIN_SECONDS_LEFT)) {
+            is AccountSignIn.TokenResult.Valid -> accountJson = token.accountJson
+            is AccountSignIn.TokenResult.AuthExpired -> {
+                Log.w(TAG, "Refresh token refused; stopping this account's library sync: ${token.error}")
+                AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
+                return AccountOutcome.Stopped
+            }
+            // Transient: the page call checks the token again, and its failures retry.
+            is AccountSignIn.TokenResult.Failed ->
+                Log.w(TAG, "Token check failed, syncing with the stored token: ${token.error}")
+        }
+
+        // The stores to scan: the home store, then any extra marketplaces the account
+        // was set up to scan (upstream 14.0.0 #1983). Same sign-in for all of them.
+        val stores = MarketplaceScan.storesOf(JSONObject(accountJson))
+
+        // One sync generation for the whole account, so books no store saw can be
+        // flagged absent at the end. Without one the sync still runs; it marks nothing.
+        val generation = beginPagedSync(dbPath, accountId)
+
+        val results = mutableListOf<MarketplaceScan.StoreResult>()
+        for (store in stores) {
+            when (val outcome = syncStore(dbPath, accountJson, store, importPlusTitles)) {
+                is StoreOutcome.Done -> results += outcome.result
+                is StoreOutcome.AuthExpired -> {
+                    // Upstream 3cdaa09a: an auth failure ends the background sync instead
+                    // of retrying, for every store (they share the sign-in). No
+                    // absent-marking: the scan never reached the end.
+                    Log.w(TAG, "Library sync stopped in ${storeName(store)}: sign-in expired (${outcome.error})")
+                    AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
+                    return AccountOutcome.Stopped
+                }
+                is StoreOutcome.Rejected -> {
+                    if (results.none { it.pagesSynced > 0 }) {
+                        // Nothing but 401s from this account this run (upstream 4a70c41f).
+                        return rejectedRun(account, accountId, outcome.error, runToken)
+                    }
+                    // Another store accepted the sign-in, so this one store refuses it
+                    // (an extra marketplace, say): a failed store, not a refused sign-in.
+                    Log.w(TAG, "${storeName(store)} refused the requests (${outcome.error}); skipping it")
+                    results += MarketplaceScan.StoreResult(
+                        marketplace = store, reachedEnd = false, gaveUp = true, pagesSynced = 0,
+                        pagesSkipped = 1, itemsFailed = 0, itemsSeen = 0, itemsAdded = 0, itemsUpdated = 0,
+                    )
+                }
+            }
+        }
+
+        val scan = MarketplaceScan.combine(results, stores.size)
+        val homeCode = homeCountryCode(account)
+
+        // A page the library API accepted proves the sign-in works, so an earlier sign-in
+        // notice is stale, even if later pages failed for other reasons (an auth failure
+        // returned above). With no page accepted, nothing about the sign-in is known.
+        if (scan.pagesSynced > 0) {
+            AccountSignIn.clearSignInRequired(applicationContext, accountId)
+            AccountSignIn.recordRejectedRun(applicationContext, accountId, rejected = false)
+        }
+
+        // Only a scan in which every store ended on its real last page may mark books
+        // absent: a store that failed would make its books look removed. Rust also
+        // refuses when a page was skipped or an item was lost.
+        val storeSkipReason = MarketplaceScan.absentSkipReason(results, stores, homeCode)
+        if (storeSkipReason != null) {
+            Log.w(TAG, "Not marking books absent: $storeSkipReason")
+        }
+        val rustSkipReason = if (generation != null) {
+            markAbsentAfterSync(
+                dbPath = dbPath,
+                accountId = accountId,
+                generation = generation,
+                reachedEnd = scan.reachedEnd,
+                pagesSkipped = scan.pagesSkipped,
+                itemsFailed = scan.itemsFailed,
+                itemsSeen = scan.itemsSeen,
+            )
+        } else {
+            Log.w(TAG, "No sync generation; books missing from the library are not marked absent")
+            "no sync generation could be started"
+        }
+
+        // A store that didn't finish is invisible from the counts alone, so leave the
+        // sync report Settings → Diagnostics shows, as a sync the user runs does.
+        if (storeSkipReason != null) {
+            storeSyncReport(
+                MarketplaceScan.report(
+                    appLine = appLine(),
+                    whenIso = isoNow(),
+                    accountLabel = account.optString("account_name").ifBlank { accountId },
+                    results = results,
+                    stores = stores,
+                    homeCode = homeCode,
+                    absentSkipped = storeSkipReason,
+                )
+            )
+        } else if (rustSkipReason != null) {
+            Log.d(TAG, "Books not marked absent: $rustSkipReason")
+        }
+
+        // The home store gave up without importing anything: the account's own library
+        // couldn't be read, so this is no clean run for reconcile or auto-download even
+        // if an extra store worked. Let WorkManager try again later.
+        if (MarketplaceScan.shouldRetry(results)) {
+            Log.e(TAG, "Library sync imported nothing from ${MarketplaceScan.storeLabel(null, homeCode)}; retrying later")
+            return AccountOutcome.Retry
+        }
+
+        if (scan.pagesSkipped > 0 || scan.itemsFailed > 0) {
+            Log.w(TAG, "Library sync finished with ${scan.pagesSkipped} skipped page(s) and ${scan.itemsFailed} unreadable item(s)")
+        }
+        return AccountOutcome.Synced(scan.itemsSeen, scan.itemsAdded, scan.itemsUpdated)
+    }
+
+    /**
+     * A run in which the account's library answered nothing but 401s although its token
+     * refreshes. After [SignInRejection.RUNS_BEFORE_NOTICE] such runs in a row, ask the user
+     * to sign in again: retrying alone has stopped being able to fix it. Counted once per
+     * scheduled run ([runToken]), not per WorkManager attempt at it.
+     */
+    private fun rejectedRun(account: JSONObject, accountId: String, error: String, runToken: String): AccountOutcome {
+        val count = AccountSignIn.recordRejectedRun(applicationContext, accountId, rejected = true, run = runToken)
+        Log.w(TAG, "Library requests refused with 401 after a token refresh ($count run(s) in a row): $error")
+        if (SignInRejection.shouldNotify(count)) {
+            AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.REJECTED)
+        }
+        return AccountOutcome.Rejected
+    }
+
     /** How one store's page loop ended. */
     private sealed class StoreOutcome {
         class Done(val result: MarketplaceScan.StoreResult) : StoreOutcome()
         /** The sign-in was refused: every store would fail the same way. */
         class AuthExpired(val error: String) : StoreOutcome()
+        /**
+         * Nothing synced, and a page's every attempt came back 401 although the token
+         * refreshes ([SignInRejection]). The rest of the store would answer the same.
+         */
+        class Rejected(val error: String) : StoreOutcome()
     }
 
     private fun storeName(store: String?): String = store?.let { "the $it store" } ?: "the home store"
@@ -288,6 +421,8 @@ class LibrarySyncWorker(
 
             var statsObj: JSONObject? = null
             var lastError = "unknown error"
+            // Every failed attempt at this page was a 401 that survived a token refresh.
+            var allUnauthorized = true
             for (attempt in 1..PAGE_ATTEMPTS) {
                 val pageResultObj = try {
                     JSONObject(ExpoRustBridgeModule.nativeSyncLibraryPage(syncParams.toString()))
@@ -303,13 +438,28 @@ class LibrarySyncWorker(
                 }
                 if (pageResultObj != null) {
                     lastError = pageResultObj.optString("error", "Sync failed")
+                    val errorCode = pageResultObj.optString("error_code").takeIf { it.isNotEmpty() }
                     // A refused credential fails every page and every retry the same way.
-                    if (pageResultObj.optString("error_code") == AccountSignIn.AUTH_EXPIRED) {
+                    if (errorCode == AccountSignIn.AUTH_EXPIRED) {
                         return StoreOutcome.AuthExpired(lastError)
                     }
+                    // The HTTP status, when the envelope carries one (newer cores do).
+                    val httpStatus = if (pageResultObj.has("http_status") && !pageResultObj.isNull("http_status")) {
+                        pageResultObj.optInt("http_status", -1).takeIf { it > 0 }
+                    } else {
+                        null
+                    }
+                    if (!SignInRejection.isUnauthorized(errorCode, lastError, httpStatus)) allUnauthorized = false
+                } else {
+                    allUnauthorized = false
                 }
                 Log.w(TAG, "Page $page of $where attempt $attempt failed: $lastError")
                 if (attempt < PAGE_ATTEMPTS) Thread.sleep(1000L * attempt)
+            }
+
+            // 401s before any page of this store synced: the next pages would get the same.
+            if (statsObj == null && allUnauthorized && pagesSynced == 0) {
+                return StoreOutcome.Rejected(lastError)
             }
 
             if (statsObj == null) {

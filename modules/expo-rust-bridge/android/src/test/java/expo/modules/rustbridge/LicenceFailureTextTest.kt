@@ -11,14 +11,13 @@ class LicenceFailureTextTest {
         errorCode: String? = "license_denied",
         notEntitled: Boolean = false,
         plusTitle: Boolean = false,
-        hasAdditional: Boolean = false,
-    ) = LicenceFailureText.explain("Denied", errorCode, notEntitled, plusTitle, hasAdditional)
+    ) = LicenceFailureText.explain("Denied", errorCode, notEntitled, plusTitle)
 
     @Test
     fun aPlusRefusalExplainsMembershipAndRecovery() {
         val text = explain(notEntitled = true, plusTitle = true)
         assertTrue(text.contains("Audible Plus title"))
-        assertTrue(text.contains("sign out of this account and sign in again"))
+        assertTrue(text.contains("Sign In Again"))
     }
 
     @Test
@@ -26,32 +25,36 @@ class LicenceFailureTextTest {
         val text = explain()
         assertTrue(text.startsWith("License request failed: Denied"))
         assertTrue(text.contains("temporary interruption of service"))
-        assertTrue(text.contains("sign in again"))
+        assertTrue(text.contains("Sign In Again"))
     }
 
-    // Upstream: the extra-marketplace note only for an account that has extra marketplaces.
+    // The in-place Sign In Again keeps the account row: nothing has to be ticked again.
     @Test
-    fun extraMarketplaceAdviceOnlyWhenTheAccountHasThem() {
-        for (has in listOf(true, false)) {
-            assertEquals(has, explain(hasAdditional = has).contains("other marketplaces"))
-            assertEquals(
-                has,
-                explain(notEntitled = true, plusTitle = true, hasAdditional = has).contains("other marketplaces"),
-            )
+    fun theRecoveryNoLongerSaysToSignOutOrReTickMarketplaces() {
+        for (text in listOf(explain(), explain(notEntitled = true, plusTitle = true))) {
+            assertFalse(text.contains("sign out", ignoreCase = true))
+            assertFalse(text.contains("tick", ignoreCase = true))
+            assertTrue(text.contains("keeps the account's library, downloads and other marketplaces"))
         }
     }
 
     @Test
+    fun anUnavailableAssetSaysSoInsteadOfTheRawError() {
+        val text = explain(errorCode = "license_asset_unavailable")
+        assertEquals(LicenceFailureText.ASSET_UNAVAILABLE, text)
+        assertTrue(text.contains("pre-order"))
+        assertFalse(text.contains("Denied"))
+    }
+
+    @Test
     fun anOwnedTitleNotEntitledIsReportedAsItIs() {
-        assertEquals("License request failed: Denied", explain(notEntitled = true, hasAdditional = true))
+        assertEquals("License request failed: Denied", explain(notEntitled = true))
     }
 
     @Test
     fun otherFailuresAreReportedAsTheyAre() {
         for (code in listOf(null, "network", "license_throttled")) {
-            val text = explain(errorCode = code, hasAdditional = true)
-            assertEquals("License request failed: Denied", text)
-            assertFalse(text.contains("marketplaces"))
+            assertEquals("License request failed: Denied", explain(errorCode = code))
         }
     }
 }

@@ -5,7 +5,6 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
-import expo.modules.rustbridge.ExpoRustBridgeModule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -14,7 +13,8 @@ import org.json.JSONObject
  * WorkManager-based token refresh worker
  *
  * Features:
- * - Refreshes the Audible access token when it has less than 30 minutes left
+ * - Refreshes every Audible account's access token when it has less than 30 minutes left,
+ *   one account at a time, each on its own (one account's failure never skips the next)
  * - Runs periodically (recommended: 12 hours)
  * - Refreshes through Rust's single-flight path (`nativeEnsureValidToken`), which
  *   persists by patching the stored tokens. This worker never writes the account JSON
@@ -31,7 +31,13 @@ class TokenRefreshWorker(
         private const val TAG = "TokenRefreshWorker"
         /** Refresh if less than 30 minutes remain. */
         private const val REFRESH_THRESHOLD_SECONDS = 1_800L
+        /** Where the account the last run served last is kept ([AccountRotation]). */
+        private const val ROTATION_PREFS = "account_rotation"
+        private const val ROTATION_LAST_SERVED = "token_refresh_last_served"
     }
+
+    /** How one account's refresh ended. */
+    private enum class Outcome { DONE, RETRY }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
@@ -40,57 +46,78 @@ class TokenRefreshWorker(
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database. Only Audible tokens refresh; scoped so a
-            // store or LibriSync Server account is never handed to Audible's token endpoint.
-            val getAccountParams = JSONObject().apply {
-                put("db_path", dbPath)
-                put("provider", "audible")
+            // Every Audible account. Only Audible tokens refresh; scoped so a store or
+            // LibriSync Server account is never handed to Audible's token endpoint.
+            val accounts = AccountSignIn.audibleAccounts(dbPath)
+            if (accounts == null) {
+                Log.w(TAG, "Couldn't read the accounts; retrying later")
+                return@withContext Result.retry()
             }
-            val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
-            val accountResultObj = JSONObject(accountResultJson)
-
-            if (!accountResultObj.getBoolean("success")) {
-                Log.d(TAG, "No account found, skipping token refresh")
+            if (accounts.isEmpty()) {
+                Log.d(TAG, "No Audible account in database, skipping token refresh")
                 return@withContext Result.success()
             }
 
-            val accountJson = accountResultObj.getJSONObject("data").optString("account")
-            if (accountJson.isNullOrEmpty() || accountJson == "null") {
-                Log.d(TAG, "No account in database, skipping token refresh")
-                return@withContext Result.success()
-            }
-
-            val account = JSONObject(accountJson)
-            if (AccountSignIn.lacksCredentials(account)) {
-                Log.w(TAG, "Account has no stored credentials; it must sign in")
-                AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.NEVER_SIGNED_IN)
-                return@withContext Result.success()
-            }
-
-            val accountId = account.optString("account_id")
-            return@withContext when (
-                val token = AccountSignIn.ensureValidToken(dbPath, accountId, REFRESH_THRESHOLD_SECONDS)
-            ) {
-                is AccountSignIn.TokenResult.Valid -> {
-                    AccountSignIn.clearSignInRequired(applicationContext, accountId)
-                    Log.d(TAG, "Token is valid (refreshed if it was expiring)")
-                    Result.success()
+            // Starting after the account the last run served last, so a refresh that hangs
+            // until WorkManager's time limit doesn't keep the same accounts waiting.
+            val rotationPrefs = applicationContext.getSharedPreferences(ROTATION_PREFS, Context.MODE_PRIVATE)
+            val ids = accounts.map { runCatching { JSONObject(it).optString("account_id") }.getOrDefault("") }
+            val order = AccountRotation.order(ids, rotationPrefs.getString(ROTATION_LAST_SERVED, null))
+            val outcomes = order.mapIndexed { position, index ->
+                val outcome = try {
+                    refresh(dbPath, JSONObject(accounts[index]))
+                } catch (e: Exception) {
+                    // Not the account id: logs get shared in bug reports.
+                    Log.e(TAG, "Token refresh of account ${position + 1}/${accounts.size} failed", e)
+                    Outcome.RETRY
                 }
-                is AccountSignIn.TokenResult.AuthExpired -> {
-                    // Retrying a refused refresh token can't succeed; only a sign-in can.
-                    Log.w(TAG, "Refresh token refused: ${token.error}")
-                    AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
-                    Result.success()
+                ids[index].takeIf { it.isNotBlank() }?.let {
+                    rotationPrefs.edit().putString(ROTATION_LAST_SERVED, it).apply()
                 }
-                is AccountSignIn.TokenResult.Failed -> {
-                    Log.e(TAG, "Token refresh failed: ${token.error}")
-                    Result.retry()
-                }
+                outcome
             }
-
+            // A retry re-checks every account, but one whose token is fresh costs no request.
+            val failed = outcomes.count { it == Outcome.RETRY }
+            if (failed > 0) {
+                Log.w(TAG, "$failed of ${accounts.size} account(s) couldn't refresh; retrying later")
+                Result.retry()
+            } else {
+                Result.success()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Token refresh worker failed", e)
-            return@withContext Result.retry()
+            Result.retry()
+        }
+    }
+
+    private fun refresh(dbPath: String, account: JSONObject): Outcome {
+        if (AccountSignIn.lacksCredentials(account)) {
+            Log.w(TAG, "Account has no stored credentials; it must sign in")
+            AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.NEVER_SIGNED_IN)
+            return Outcome.DONE
+        }
+
+        val accountId = account.optString("account_id")
+        return when (val token = AccountSignIn.ensureValidToken(dbPath, accountId, REFRESH_THRESHOLD_SECONDS)) {
+            is AccountSignIn.TokenResult.Valid -> {
+                // A refreshing token doesn't mean Audible accepts the registration again; the
+                // library sync clears that notice once a page goes through.
+                if (!AccountSignIn.isRejected(applicationContext, accountId)) {
+                    AccountSignIn.clearSignInRequired(applicationContext, accountId)
+                }
+                Log.d(TAG, "Token is valid (refreshed if it was expiring)")
+                Outcome.DONE
+            }
+            is AccountSignIn.TokenResult.AuthExpired -> {
+                // Retrying a refused refresh token can't succeed; only a sign-in can.
+                Log.w(TAG, "Refresh token refused: ${token.error}")
+                AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
+                Outcome.DONE
+            }
+            is AccountSignIn.TokenResult.Failed -> {
+                Log.e(TAG, "Token refresh failed: ${token.error}")
+                Outcome.RETRY
+            }
         }
     }
 }

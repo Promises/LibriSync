@@ -62,9 +62,11 @@ object LicenceBackoff {
         val message = error.orEmpty()
         return when {
             errorCode == "license_throttled" -> null
-            // A granted licence with no offline URL: nothing to deliver yet (upstream's
-            // `acr:null` case). The text is Rust's `LibationError::MissingOfflineUrl`, which
-            // is what the envelope's `error` carries; Rust never emits "acr:null" itself.
+            // Nothing to deliver yet: `acr:null`, a granted licence with no offline URL, or a
+            // Widevine-only title (upstream 824ff10d). Rust classifies these itself.
+            errorCode == "license_asset_unavailable" -> RefusalKind.ASSET_UNAVAILABLE
+            // The same refusal from a core that predates that code: the text is Rust's
+            // `LibationError::MissingOfflineUrl`.
             message.contains("doesn't contain an offline URL", ignoreCase = true) ->
                 RefusalKind.ASSET_UNAVAILABLE
             errorCode == "license_denied" ->

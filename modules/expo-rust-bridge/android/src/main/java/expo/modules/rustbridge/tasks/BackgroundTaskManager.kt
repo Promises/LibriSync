@@ -54,8 +54,8 @@ class BackgroundTaskManager private constructor(
     private val activeTasks = ConcurrentHashMap<String, Task>()
     private val taskHistory = ConcurrentHashMap<String, Task>()
 
-    // Workers
-    private lateinit var downloadWorker: DownloadWorker
+    // Workers. Downloads are not among them: every download, auto-download's included,
+    // goes through DownloadService / DownloadOrchestrator.
     // REMOVED: Now using WorkManager for periodic tasks
     // private lateinit var tokenRefreshWorker: TokenRefreshWorker
     // private lateinit var librarySyncWorker: LibrarySyncWorker
@@ -88,7 +88,6 @@ class BackgroundTaskManager private constructor(
         Log.d(TAG, "Coroutine scope recreated")
 
         // Initialize workers
-        downloadWorker = DownloadWorker(context, this)
         // tokenRefreshWorker = TokenRefreshWorker(context, this) // REMOVED: Now using WorkManager
         // librarySyncWorker = LibrarySyncWorker(context, this)   // REMOVED: Now using WorkManager
         autoDownloadWorker = AutoDownloadWorker(context, this)
@@ -99,9 +98,6 @@ class BackgroundTaskManager private constructor(
 
         // Start event loop
         startEventLoop()
-
-        // Restore pending tasks from database
-        restorePendingTasks()
 
         // OLD: Start automatic workers - REMOVED, now using Android WorkManager
         // tokenRefreshWorker.start()
@@ -138,48 +134,6 @@ class BackgroundTaskManager private constructor(
     // ========================================================================
     // Public API - Task Management
     // ========================================================================
-
-    /**
-     * Enqueue a download task
-     */
-    fun enqueueDownload(
-        asin: String,
-        title: String,
-        author: String? = null,
-        accountJson: String,
-        outputDirectory: String,
-        quality: String = "High"
-    ): String {
-        Log.d(TAG, "Enqueueing download: $asin - $title")
-
-        val taskId = "download_$asin"
-        // Idempotent: a book already downloading or waiting in the queue must not be stacked
-        // a second time, e.g. when successive sync-complete checks pick the same book.
-        val alreadyQueued = synchronized(taskQueue) { taskQueue.any { it.id == taskId } }
-        if (activeTasks.containsKey(taskId) || alreadyQueued) {
-            Log.d(TAG, "Download already active or queued for $asin; skipping duplicate enqueue")
-            return taskId
-        }
-
-        val task = Task(
-            id = taskId,
-            type = TaskType.DOWNLOAD,
-            priority = TaskPriority.HIGH,
-            status = TaskStatus.PENDING,
-            metadata = mutableMapOf<String, Any>(
-                DownloadTaskMetadata.ASIN to asin,
-                DownloadTaskMetadata.TITLE to title,
-                "account_json" to accountJson,
-                DownloadTaskMetadata.OUTPUT_DIR to outputDirectory,
-                "quality" to quality
-            ).apply {
-                author?.let { put(DownloadTaskMetadata.AUTHOR, it) }
-            }
-        )
-
-        enqueueTask(task)
-        return taskId
-    }
 
     /**
      * Start a library sync
@@ -277,13 +231,9 @@ class BackgroundTaskManager private constructor(
             return false
         }
 
-        return when (task.type) {
-            TaskType.DOWNLOAD -> downloadWorker.pause(taskId)
-            else -> {
-                Log.w(TAG, "Cannot pause task type: ${task.type}")
-                false
-            }
-        }
+        // Downloads are paused through DownloadService; no task here can be.
+        Log.w(TAG, "Cannot pause task type: ${task.type}")
+        return false
     }
 
     /**
@@ -297,13 +247,9 @@ class BackgroundTaskManager private constructor(
             return false
         }
 
-        return when (task.type) {
-            TaskType.DOWNLOAD -> downloadWorker.resume(taskId)
-            else -> {
-                Log.w(TAG, "Cannot resume task type: ${task.type}")
-                false
-            }
-        }
+        // Downloads are resumed through DownloadService; no task here can be.
+        Log.w(TAG, "Cannot resume task type: ${task.type}")
+        return false
     }
 
     /**
@@ -317,15 +263,10 @@ class BackgroundTaskManager private constructor(
             return false
         }
 
-        return when (task.type) {
-            TaskType.DOWNLOAD -> downloadWorker.cancel(taskId)
-            else -> {
-                task.status = TaskStatus.CANCELLED
-                activeTasks.remove(taskId)
-                emitEvent(TaskEvent.TaskCancelled(task))
-                true
-            }
-        }
+        task.status = TaskStatus.CANCELLED
+        activeTasks.remove(taskId)
+        emitEvent(TaskEvent.TaskCancelled(task))
+        return true
     }
 
     /**
@@ -343,14 +284,6 @@ class BackgroundTaskManager private constructor(
      */
     fun clearAllTasks() {
         Log.d(TAG, "Clearing all tasks")
-
-        // Stop the download worker's monitoring loops and abort any in-flight conversion so a
-        // cleared task actually stops (otherwise it keeps polling/logging forever — the
-        // "residual undeletable task" symptom). Guarded: the worker only exists once started.
-        if (isStarted) {
-            runCatching { downloadWorker.cancelAllMonitoring() }
-                .onFailure { Log.w(TAG, "cancelAllMonitoring failed", it) }
-        }
 
         // Cancel all active tasks
         activeTasks.keys.toList().forEach { taskId ->
@@ -543,7 +476,15 @@ class BackgroundTaskManager private constructor(
         scope.launch {
             try {
                 when (task.type) {
-                    TaskType.DOWNLOAD -> downloadWorker.execute(task)
+                    TaskType.DOWNLOAD -> {
+                        // Nothing creates these any more; the old DownloadWorker requested
+                        // licences with no cooldown, backoff or cap. DownloadService owns downloads.
+                        Log.w(TAG, "DOWNLOAD tasks go through DownloadService, ignoring")
+                        task.status = TaskStatus.FAILED
+                        task.error = "Downloads are handled by the download service."
+                        emitEvent(TaskEvent.TaskFailed(task, task.error!!))
+                        unregisterActiveTask(task.id)
+                    }
                     // REMOVED: These task types are now handled by WorkManager
                     // TaskType.TOKEN_REFRESH -> tokenRefreshWorker.execute(task)
                     // TaskType.LIBRARY_SYNC -> librarySyncWorker.execute(task)
@@ -594,24 +535,6 @@ class BackgroundTaskManager private constructor(
             TaskType.AUTO_DOWNLOAD -> {
                 // Auto-download requires WiFi (queried live)
                 isWifiAvailable()
-            }
-        }
-    }
-
-    /**
-     * Restore pending tasks from database on startup
-     */
-    private fun restorePendingTasks() {
-        scope.launch {
-            try {
-                Log.d(TAG, "Restoring pending tasks from database")
-
-                // Restore download tasks
-                downloadWorker.restorePendingTasks()
-
-                Log.d(TAG, "Pending tasks restored")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to restore pending tasks", e)
             }
         }
     }

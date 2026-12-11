@@ -1,0 +1,1156 @@
+# Upstream parity ledger
+
+Every upstream commit since our port's baseline, triaged against this repo (rust-core, the
+Android Kotlin engine, the TS app) and, where noted, the server's `pipeline`.
+
+| | Baseline (ported from) | Triaged through |
+|---|---|---|
+| Libation (`references/Libation`) | `2c882e8` v12.5.4, 2025-09-30 | **`449fcc0a`** v14.3.0-rc.3 (+version bump), 2026-12-04 |
+| AudibleApi (`references/AudibleApi`) | `7789bd4`, 2025-08-20 | **`33be801`** v14.1.4, 2026-12-04 |
+
+Triaged 2026-12-11. **Triaged is not the same as at parity**: every commit below has a
+status, but the MISSING/PARTIAL ones are open work (see *Port list*). Once the port list
+is done (or each item is consciously moved to DIVERGED), we match the commits above.
+
+Next time: `git -C references/Libation log --no-merges 449fcc0a..origin/master` (and the
+same from `33be801` in AudibleApi) is the new range. Triage only that.
+
+## Status meanings
+
+- **N/A** — doesn't apply to our architecture: desktop UI, .NET/EF/Serilog plumbing,
+  installers, upgrader, docs site, CI, CLI-only, Lucene search, token-at-rest encryption of
+  desktop files, parallel process queue, PDFs (we don't download them), Widevine (stub).
+- **HAVE** — we already do the equivalent (evidence cited).
+- **MISSING** / **PARTIAL** — applies to us; open port work.
+- **DIVERGED** — deliberately different. The big ones: iPhone 4.60 registration instead of
+  upstream's Android default; fixed naming presets (app) and a `{token}` template (server)
+  instead of Libation's naming-template language; our own `LIBRISYNC_*` identity tags;
+  server-side Audiobookshelf hand-off instead of ABS upload; sequential Android downloads.
+- **SUPERSEDED** — replaced later in the range; judged by what's in the target commit.
+
+## Totals
+
+| Batch | Commits | N/A | HAVE | MISSING | PARTIAL | DIVERGED | SUPERSEDED |
+|---|---|---|---|---|---|---|---|
+| AudibleUtilities | 82 | 58 | 4 | 7 | 10 | 3 | 0 |
+| AudibleApi | 81 | 64 | 4 | 2 | 4 | 6 | 1 |
+| AaxDecrypter / FileLiberator | 71 | 42 | 4 | 4 | 9 | 12 | 0 |
+| DtoImporter / DataLayer / ApplicationServices | 64 | 54 | 1 | 5 | 3 | 1 | 0 |
+| FileManager / LibationFileManager | 125 | 98 | 7 | 0 | 2 | 17 | 1 |
+| AppScaffolding / LibationCli / repo infra | 171 | 171 | 0 | 0 | 0 | 0 | 0 |
+| Desktop UI / tests / docs paths only | 366 | 353 | 0 | 6 | 2 | 3 | 2 |
+| **Total** | **960** | **840** | **20** | **24** | **30** | **42** | **4** |
+
+Batches were assigned by the first matching directory in the order above, so each commit
+appears exactly once. The "UI only" batch was still read for behaviour (process-queue logic,
+tests that document core fixes).
+
+## Port list
+
+Consolidated and de-duplicated across batches. Upstream shas in parentheses.
+
+### A. Android download engine (`download/persistent_manager.rs`, `DownloadOrchestrator.kt`)
+The server's `pipeline/download.rs` already has all of this; the Android engine has none of
+it. Simplest fix is for Android to reuse `pipeline::download::fetch_part`.
+- A 200 answer to a ranged resume is appended at the old offset → corrupt file
+  (`persistent_manager.rs:548,604`). Restart from 0 instead (44cae690).
+- Stream end is treated as success without comparing bytes to `total_bytes` → truncated
+  file marked `Completed` (`:456`). Fail and keep the partial (a606a552, 8cc9da4f).
+- No reconnect on stream error / early EOF / short 206; no stall or client timeout
+  (`reqwest::Client::new()`, `:528`) (e165d300, 0debb98d, 5503a9d7, 4cd78478).
+- `triggerPlainAudioCopy` saves plain single-file downloads without validation.
+- Pre-flight the SAF download folder before enqueueing, not after download+decrypt (1839eebb).
+- *Ours, not upstream:* pause/cancel makes the worker return `Ok`, so the task is marked
+  `Completed` and the completion callback fires before `Paused` is written (`:265-272`, `:625`).
+
+### B. Auth and accounts
+- *Ours:* `AudibleClient::refresh_tokens` is a stub that always errors (`api/client.rs:899`),
+  so every 401 becomes `auth_failed "Token refresh failed"`. Implement it, and keep the
+  transient/auth distinction `refresh_access_token` already makes.
+- Single-flight token refresh per account, re-checking expiry under the lock (a17c263).
+- `LibrarySyncWorker` ignores `auth_expired` and returns `Result.retry()` forever; stop and
+  notify "sign in again" naming the account (3cdaa09a, 712568b1, 0f4cfac3).
+- Clear the `license_throttled_until_<account>` cooldown when the account signs in again (fb8b53cf).
+- Activation bytes: always `https://www.audible.com`, not `www.{locale.domain}`
+  (`auth.rs:2017`); add status + blob length to the short-blob error (09af399, 99f00d3).
+- Sign-in WebView should be `incognito` so a second account doesn't reuse the first
+  account's Amazon session (04827f81).
+- Refuse to send an empty access token (da6f39f). Low.
+
+### C. Licences and errors
+- Retry the licence POST on transport errors only (connect/timeout/TLS), ≤2 times; never on
+  an HTTP status, denial or throttle (`api/license.rs:645`) (3c99a914).
+- Per-title licence-refusal backoff in `AutoDownloadWorker` (1 day doubling to 30); today a
+  refused title is re-requested every run (824ff10d, 854cb280).
+- HTML response pages (VPN, captcha, sign-in) reported by `<title>` instead of a serde parse
+  error (`api/client.rs:826-870`) (2c2ae2c8, 3df222d).
+- Treat "disk quota exceeded" as disk full in `pipeline/tools.rs:463` and `explainFailure` (b9490966).
+- Explain Plus-title refusals (`is_ayce = 1`) instead of showing Audible's raw reason (b694e319). Low.
+
+### D. Metadata and tags
+- Flatten Audible's HTML `publisher_summary` to plain text once, at import; it's written raw
+  into `comment`/`description`, `desc.txt` and the OPF by both engines. Generalise
+  `providers/librivox.rs::strip_html` (bc72aad3, 09be09bd, 272241be).
+- Real copyright line: add the `product_details` response group, `Books.copyright`, prefer it
+  over the synthesised `©year publisher` (`pipeline/args.rs:108`) (178b7ee1).
+- Version-matched chapters: `get_content_metadata` with `acr`/`drm_type`/`file_version`, and
+  prefer its chapters when its `content_reference` matches the licence (0fa5c4eb, 6d315bb).
+- Merge chapters shorter than ~3 s into the next when splitting to MP3, both engines (068f3731).
+
+### E. Library sync and data
+- Absent marking never runs: the paged sync (app and server) never calls `mark_absent_books`.
+  Port the guarded version — only after a sync with no skipped pages and no failed items —
+  and fix `fetch_all_library_items` ending on the first empty page (94cf665b, 240454ef).
+- `IncludedUntil` for Plus titles: `Plan.end_date`, `BookAccounts.included_until` migration,
+  set each scan (fa8f7617, b07e61e6, ba988209, fcd79c55, 07e51f21).
+- Import hygiene: skip blank-named contributors and tolerate `null` entries (09e610fe); null
+  out sentinel `episode_number` ≥ 1e9 (67b476ea); put still-missing episode ASINs into
+  `SyncStats.errors`, not `eprintln!` (a01fece2).
+- Orphaned episodes (parent not in Books) are hidden by `storage/queries.rs:611` (4e6bba54).
+- Category renames never update an existing row (`queries.rs:1269`) (b8616a6d).
+- Don't null `Books.pdf_url` when a response just omits it; honour `is_pdf_url_available` (f0d34409). Low.
+- One transaction per imported page (f9ac0253, inferred perf).
+
+### F. Optional features (decide, then port or mark DIVERGED)
+- Android rolling 24 h download cap; the server already has one (818510d1, 59066b71, ac19e9e8, 492d2e9a).
+- Setting to skip importing Audible Plus titles (368e6952).
+- Remove Plus titles from the Audible library (1514de54, c95dccd2).
+- Multiple marketplaces per account, licence from the book's marketplace
+  (72927943, 5b2c620b, 5268e0c3, 05e55be, 336a01db).
+- Case-insensitive `account_id` lookups (958a31a3, 6ca78b04). N/A for Audible (our id comes
+  from the registration), but Libro.fm keys accounts by bare email.
+- Bundled SQLite 3.44 predates the CVE-2025-6965 fix (4a138bb4). Not exploitable without
+  attacker SQL; needs the sqlx bump, which must be joint with the server.
+
+### Deferred: Widevine (decided 2026-12-11 — not now, revisit later)
+Audible's third DRM scheme (DASH + Google Widevine), alongside AAX and AAXC. Upstream uses
+it for Dolby Atmos/spatial and higher-quality encodings (xHE-AAC, "scan for higher quality"),
+and for the few titles Audible offers *only* as Widevine. We request only `Adrm`/`Mpeg` with
+`spatial: false` (`api/license.rs`), so we always get AAXC/AAX; `crypto/widevine.rs` is a stub.
+Every Widevine commit in the range is marked N/A on that basis.
+
+What it would take: a user-supplied CDM (private key + client id extracted from an Android
+device; Google revokes leaked ones), an Android device registration (upstream: "the iPhone
+profile cannot use Widevine" — ours is iPhone), and a port of
+`AudibleUtilities/Widevine/` (Cdm, Device, LicenseProtocol, MpegDash). It is also a heavier
+kind of DRM removal than AAXC, so it's a Play-policy / Amazon-ToS decision before an
+engineering one.
+
+Cheap first step when picked up: detect Widevine-only titles (licence error `000307` with
+`acr: null`) as their own error code, so the app says "not available in a format LibriSync
+can download" instead of a generic licence failure (4bd7796f).
+
+### G. Found while checking (pre-existing, not from an upstream commit in range)
+- `prune_removed_episodes` (`api/library.rs:891`) deletes `Books` rows, downloaded ones
+  included, when the catalogue's episode list omits them — and #1925 showed it does.
+- AudibleApi reads the library total from the `Total-Count` **response header**
+  (`Api.Library.cs`, present at our baseline too). We only look in the body, so CLAUDE.md's
+  "no total, so no safety net" is probably wrong. Confirm with one live request.
+- `file/paths.rs:506,512` return ASCII `"` where the comments say U+201C/U+201D.
+- `file/paths.rs:422,459` compare a char index to a byte length (non-ASCII titles), O(n²).
+- `PathTemplate::render` (`file/paths.rs:128`) inserts raw values before the path is split on
+  `/`, so "AC/DC" creates an extra folder in the app.
+- CLAUDE.md says the client sends `Authorization: Bearer`; it sends `x-amz-access-token`
+  (`api/client.rs:795`).
+
+## Per-commit ledger
+
+Evidence paths are relative to `native/rust-core/src/` unless they start with `src/` (TS)
+or `modules/`. Kotlin files live under
+`modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/`.
+
+
+### AudibleUtilities (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| f98adef9 | 2025-11-03 | Update Dependencies | N/A | NuGet version bumps only |
+| 7507044b | 2025-11-04 | Improve detection and logging of download capabilities | N/A | Checks Widevine support before use, plus Serilog logging. Our Widevine is a stub (`crypto/widevine.rs`, 210 lines, no CDM path) |
+| 0fa5c4eb | 2025-11-04 | Request metadata for the audiobook version being downloaded (#1261) | PARTIAL | `providers/audible.rs:53-59` calls `get_content_metadata` only when the licence has no chapter_info, and `api/content.rs:879` sends no `acr`/`drm_type`/`file_version`. Upstream always fetches the version-specific metadata and uses its chapters when `content_reference` matches the licence |
+| e8c911e6 | 2025-11-16 | Improve management and validation of Libation settings | N/A | Desktop settings/LibationFiles plumbing |
+| fde78f41 | 2025-11-20 | Update to .NET 10 | N/A | Framework/solution bump |
+| dfbc5ec9 | 2025-11-21 | Use the new `field` keyword where appropriate. | N/A | C# refactor, no behaviour change |
+| 04827f81 | 2025-11-23 | Tweak in-app web browser login | PARTIAL | Pre-seeded sign-in cookies: DIVERGED (no frc; `src/screens/LoginScreen.tsx:75`). Private session missing: our `<WebView>` (`LoginScreen.tsx:249`) has no `incognito`, so the Amazon session persists between sign-ins |
+| c34b1e75 | 2025-12-01 | Update dependencies | N/A | Version bump |
+| 368e6952 | 2025-12-02 | Allow users to shoose whether Libation imports Audible Plus titles. | MISSING | We store `is_ayce` (`api/library.rs:1623`) but import every Plus title and offer no "import Plus titles" setting |
+| 0303db15 | 2025-12-06 | update audibleapi | N/A | AudibleApi version bump (AudibleApi changes are triaged in their own batch) |
+| e850465e | 2025-12-29 | Add more null safety | N/A | Nullable annotations, no behaviour change |
+| 09e610fe | 2025-12-31 | Sanitize contributor names (#1518) | PARTIAL | `Person.name` defaults to "" (`api/library.rs:469-473`), so a nameless contributor is upserted as a blank contributor. It is linked as author/narrator, and it defeats the "no narrators means authors narrate" fallback (`library.rs:1868`). A `null` array element still fails the whole item. Port: drop null and blank-named people before import |
+| 804bac5c | 2026-01-07 | Add LibraryBook.IsAudiblePlus property | HAVE | `is_ayce` is written on create and on update (`api/library.rs:1623`, `:1707`) |
+| 6f7cd4d5 | 2026-01-08 | Fix narrators with null ASINs not importing (#1545 ) | HAVE | `Person.asin` is `Option` (`api/library.rs:476`), and contributors are keyed by name |
+| 79e2bca8 | 2026-01-12 | Update dependencies | N/A | Version bump |
+| c1298e9f | 2026-01-13 | Update dependencies | N/A | Version bump |
+| 3ef0bce9 | 2026-01-19 | No reason to restrict CDM type to Android or Level to L3 | N/A | Widevine CDM file parsing; we have no CDM (`crypto/widevine.rs` stub) |
+| d6769235 | 2026-02-05 | Enable project-wide nullable reference types | N/A | Refactor, no behaviour change (checked the ApiExtended/Account diff with `-w`) |
+| 3ab1edc0 | 2026-02-05 | Code Cleanup | N/A | Refactor, no behaviour change |
+| a218ed5e | 2026-02-28 | update AudibleApi | N/A | Version bump |
+| ad2101ab | 2026-03-30 | fix bug with importing mkb79 auth with website_cookies: null vs empty | N/A | Importing audible-cli auth files is a desktop/CLI feature we don't offer (sign-in is the WebView or device code) |
+| a5912efa | 2026-04-15 | upgrade nuget | N/A | Version bump |
+| 6d326eba | 2026-04-18 | #1732 add CLI auth options ... | N/A | CLI-only: mkb79 import and external-browser login |
+| df531de2 | 2026-05-04 | Update Avalonia to v12 | N/A | Desktop UI framework |
+| 505c6142 | 2026-05-04 | Code Cleanup | N/A | Refactor |
+| 0cc2ef77 | 2026-05-05 | Default Scan library to on for new accounts ... | HAVE | `library_scan` defaults to true (`storage/migrations.rs:529`, `api/auth.rs:453`). The CLI and GUI parts are N/A |
+| 2c2ae2c8 | 2026-06-02 | #1845 - improve error message for common VPN blocking errors | MISSING | An HTML page (VPN, proxy or captcha block) becomes `InvalidApiResponse "Parse error … line 1 col 1"` (`api/client.rs:843-853`). Port: detect an HTML body, pull out its `<title>`, and return a "VPN/proxy, try again, sign in in a browser" message |
+| 1ad458fe | 2026-06-10 | CSPRNG-safe | N/A | Random numbers in the Widevine CDM, which we don't have. Our device serial already uses `rand::thread_rng` (a CSPRNG), `api/auth.rs:983` |
+| 4345971e | 2026-06-10 | escape string to avoid accidental json injection | N/A | JSONPath into the desktop AccountsSettings.json; our accounts are SQLite rows |
+| 3cdaa09a | 2026-07-07 | Pause auto-scan on auth failure instead of spamming login dialogs | PARTIAL | No dialogs to spam, but on `auth_expired` `LibrarySyncWorker.kt:143-185` still retries every page 3x for 3 pages, then returns `Result.retry()` forever and never tells the user. Port: stop on auth error and show a "sign in again" notification |
+| a9e6f754 | 2026-07-25 | update dependencies | N/A | Version bump |
+| bb18e9ad | 2026-07-25 | Add TokenStorageMethod preference and AudibleApi token-storage wiring | N/A | Desktop token-at-rest encryption |
+| 20150cc4 | 2026-07-25 | update dependencies | N/A | Version bump |
+| 79b6521a | 2026-08-01 | surfaced encrypted-token decrypt failure for Docker and CLI | N/A | Token-at-rest encryption, Docker/CLI |
+| 5f4a75aa | 2026-08-01 | Detect identity decrypt failures by exception type | N/A | Token-at-rest encryption |
+| 785ec7bf | 2026-08-01 | Resolve portable master key from file or env before OS store | N/A | Token-at-rest encryption |
+| 7d9882c5 | 2026-08-01 | Add LibationCli export-master-key for portable encryption keys | N/A | Token encryption, CLI |
+| 2b4cde62 | 2026-08-01 | Document portable master-key export for Docker and CLI | N/A | Docs plus an encryption message |
+| 712568b1 | 2026-08-02 | Surface real CLI/Docker auth failures and fix login-external locales | PARTIAL | Same gap as 3cdaa09a. We do return `auth_expired` with the account id (`api/client.rs:706`, `error.rs:466`), but the background worker swallows it. The login-external locale part is CLI-only |
+| 134f895c | 2026-08-03 | Add last-resort portable master key when OS secret store is unavailable | N/A | Token-at-rest encryption |
+| fcefc27a | 2026-08-03 | Warn loudly when auto-creating a last-resort portable master key | N/A | Token-at-rest encryption |
+| e0d49b57 | 2026-08-05 | Encrypt-fail plaintext fallback | N/A | Token-at-rest encryption, docs |
+| 065118cf | 2026-08-07 | Fail fast on invalid Settings.json enums and broken Serilog structure ... | N/A | Desktop settings and Serilog |
+| a01fece2 | 2026-08-10 | bugfix #1925: stop library scans from silently dropping titles | PARTIAL | Re-requesting omitted catalog ASINs: HAVE (`api/library.rs:1236-1266` refetches each missing ASIN). Not done: ASINs still missing after that only reach `eprintln!` (`:1260`), and import has no tally of the scan |
+| 8f56046a | 2026-08-10 | test: cover episode-to-series linking and the drop it performs | N/A | Refactor plus tests of link-then-prune. We don't prune: episodes are imported from each parent's relationships (`api/library.rs:1178-1215`) |
+| 4e6bba54 | 2026-08-10 | bugfix #1925: show orphaned episodes as standalone rows | PARTIAL | Episodes found in the library are imported, but the main list hides every `content_type = 2` row (`storage/queries.rs:611-612`). An episode whose `origin_asin` parent is not in Books can't be reached. Port: let orphaned episodes through as top-level rows |
+| 90856b29 | 2026-08-12 | Add single-instance guard and make SQLite WAL/SHM cleanup data-safe | N/A | Desktop single instance and WAL deletion. The account-id case fix is in 6ca78b04 |
+| 6ca78b04 | 2026-08-12 | Use Dinah.Core EqualsInsensitive for account id comparison | N/A | Our Audible `account_id` is `user_id:country_code` taken from the registration (`src/screens/LoginScreen.tsx:166`), not a typed email, so it can't drift in case |
+| 0f4cfac3 | 2026-08-16 | Name the account and the real cause when auto-scan pauses for a login | PARTIAL | Folded into 3cdaa09a: the worker has no "missing credentials vs expired" message and no account name to show |
+| 9afcb098 | 2026-08-16 | Keep account addresses out of the auto-scan pause log line | N/A | Masking in desktop log files; our ids are Amazon user ids, not emails |
+| 337cb316 | 2026-08-17 | Adopt Dinah.Core 10.2.2.1 and AudibleApi 11.0.0.1 | N/A | .NET SecretString adoption, version bump |
+| 625c0f23 | 2026-08-17 | Keep the account out of the failure that reports it | N/A | Serilog exception-destructuring leak, .NET-specific |
+| 742e58d2 | 2026-08-17 | Mask the account on the paths that do not go through an exception | N/A | Log masking policy (Serilog) |
+| 9ea66dda | 2026-08-17 | Point at AudibleApi 11.0.2.1 | N/A | Version bump |
+| e6e8ba73 | 2026-08-17 | Upgrade to Dinah.Core 10.2.4.1 and AudibleApi 11.0.3.1 | N/A | Version bump |
+| fc973d4f | 2026-08-18 | Keep MaskedLogEntry out of AccountsSettings.json | N/A | Desktop settings-file serialization |
+| 71e8d8ee | 2026-08-19 | Adopt Dinah.Core 10.2.5.1 and AudibleApi 11.0.4.1 | N/A | Version bump |
+| 178b7ee1 | 2026-08-26 | feat(metadata): carry the publisher's copyright line from the API to the tag | PARTIAL | We make up a copyright line, `©{year} {publisher};(P){year} {publisher}` (`pipeline/args.rs:107-108`, `DownloadOrchestrator.kt:1224`). We never request `product_details`, so the real line is never read or stored. Port: add the `product_details` response group, store `Books.copyright`, and prefer it |
+| bc72aad3 | 2026-08-26 | refactor(metadata): flatten Audible's HTML at the API boundary, not on read | MISSING | Audible's `publisher_summary` HTML is stored raw and written raw into the `comment` tag (`DownloadOrchestrator.kt:1188-1200`) and the pipeline `description` (`jni_bridge.rs:2810`). Only the UI strips it (`LibraryScreen.tsx:855`). Port: one Rust `html_to_plain_text` at import (librivox.rs:315 `strip_html` is a start) |
+| 0c0b72cd | 2026-08-26 | Update AudibleApi to 11.0.5.1 and Dinah.Core.WindowsDesktop to 10.2.6.1 | N/A | Version bump |
+| 72927943 | 2026-08-26 | Let one account scan more than one marketplace | MISSING | Already verified: we have no multi-marketplace scan. Titles bought while the Amazon address was set to another country stay invisible. Low priority |
+| 5b2c620b | 2026-08-26 | Add the marketplaces dialog to the accounts grid | MISSING | UI for 72927943 (the mkb79 part is N/A). Folded into the multi-marketplace item |
+| 5268e0c3 | 2026-08-26 | Drop the registered marketplace from the extras on the way out too | MISSING | Edge case of 72927943; folded into it |
+| 7538491f | 2026-08-26 | update dependencies | N/A | Version bump |
+| 19a86748 | 2026-08-30 | Update dependencies | N/A | Version bump |
+| 09be09bd | 2026-08-30 | Cull dead code. Simplify | N/A | Refactor (HtmlText switches from HtmlAgilityPack to regex, same output). It is covered by the bc72aad3 port |
+| 74a028ac | 2026-09-02 | Show a dialog when Audible throttles a download license. | HAVE | `license_throttled` (`error.rs:463`) gets a user message and a 1-hour cooldown (`DownloadOrchestrator.kt:414-439`, `:709`) |
+| 67b476ea | 2026-09-03 | Do not use Audible's sentinel episode numbers as podcast series order. | PARTIAL | We don't derive a series order from episode_number, so that part doesn't apply. But a sentinel `episode_number` (2147483647) is stored as-is (`api/library.rs:1625`, `:1709`, import_episode) and shown as "Episode N" (`src/screens/LibraryScreen.tsx:1681`). Port: null out values `<0` or `>=1e9` at import |
+| f4dee947 | 2026-09-04 | Add an experimental device-registration setting ... | DIVERGED | We register as iPhone with no switch (CLAUDE.md "Known Audible inconsistency"; verified earlier: iPhone 4.60, 40-char serial) |
+| 70909a40 | 2026-09-05 | Update Dependencies | N/A | Version bump plus desktop UI |
+| aa829df2 | 2026-09-08 | log accounts changes | N/A | Serilog lines on account add/remove |
+| d1477a76 | 2026-09-12 | Remove PrivateAssets, PublicAssets from protobuf ref | N/A | csproj |
+| 74836114 | 2026-10-26 | Improve import/export from/to mkb79/Audible | N/A | audible-cli file import/export, not offered |
+| 12307cdb | 2026-10-26 | Increment Version | N/A | Version bump |
+| 3e40e0f2 | 2026-11-12 | feat: first-class account re-registration lifecycle with automatic throttling recovery | DIVERGED | We flag obsolete registrations already: `isLegacyAudibleRegistration` (`src/services/providers/audible.ts:57`) plus `LegacyAccountBanner`. We don't switch to Android + Widevine on a throttle: the iPhone profile and a 1-hour cooldown are deliberate (CLAUDE.md "Download licences: denials, and the throttle") |
+| 4a70c41f | 2026-11-12 | feat(auth): upgrade AudibleApi to 14.1.3 and support Bearer tokens with graceful legacy fallback | DIVERGED | We send bearer and sign only 2 endpoints by design (CLAUDE.md "Audible auth: bearer works"). Legacy accounts are detected (`audible.ts:57`, and `AudibleAccountDetails` treats a missing adp_token as legacy). Upstream now presents ADP + bearer on every request; that is for the AudibleApi batch |
+| b88d7998 | 2026-11-15 | fix(auth): re-check disk state in InteractiveLoginGate and sync tokens | N/A | Concurrency of desktop interactive-login dialogs over a shared settings file |
+| e5236c71 | 2026-11-16 | fix(auth): sync IdentityTokens before clearing RequiresReRegistration | N/A | Same desktop login-gate state sync |
+| 3eb22065 | 2026-11-16 | refactor(auth): use AudibleApiStorage.GetAccountsSettingsPersister by default ... | N/A | Refactor |
+| fb8b53cf | 2026-11-18 | fix: clear LicenseDenied deferrals on account re-registration ... | MISSING | Our throttle cooldown `license_throttled_until_<account_id>` (`DownloadOrchestrator.kt:686-708`) is cleared only by a successful licence. Signing in again keeps the same `account_id`, so a user who re-registers to get past a throttle is still blocked for up to an hour |
+| f61c1ecd | 2026-11-18 | test: cover manual re-registration and throttled device recovery deferral clearing | N/A | Tests plus an internal hook for fb8b53cf |
+| 614342a9 | 2026-12-04 | Update dependencies | N/A | Version bump |
+
+### AudibleApi
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| b8679eb | 2025-10-23 | Update Android device details | DIVERGED | Android OAuth params, map-md cookie, 20-byte serial. We register as iPhone app 4.60 on the iOS login surface (auth.rs:1141-1150 `amzn_audible_ios_*`, auth.rs:1598). Serial size later changed by dcb57e8 |
+| 6d315bb | 2025-11-04 | Add support to specify file versions for content metadata | PARTIAL | content.rs:874 `get_content_metadata(asin)` takes no `acr`/`drm_type`/`file_version`. providers/audible.rs:48-60 uses metadata only when the licence has no chapters. Libation (DownloadOptions.Factory.cs:51-80) always fetches with these keys and replaces licence chapters when `content_reference` matches |
+| 7166e40 | 2025-11-04 | Update DevOps | N/A | CI/nuspec |
+| 55f0056 | 2025-11-04 | incr ver | N/A | version bump |
+| 27eaf12 | 2025-11-20 | Update to .NET 10 | N/A | framework bump |
+| ffb65a4 | 2025-11-20 | incr ver: 10.0.0.1 | N/A | version bump |
+| aa19d9e | 2025-11-22 | Make OAuth return_to domain always www.audible.tld. | DIVERGED | At master this applies only to the Android surface (RegistrationOptions.cs:50). The iOS surface keeps `www.amazon.tld/ap/maplanding` (RegistrationOptions.cs:42), which ours matches (auth.rs:1137-1140) |
+| 90f776a | 2025-11-23 | Add initial sign-in cookies | N/A | By design: WebView sign-in sets no frc/map-md cookies (LoginScreen.tsx:75, already verified) |
+| 361a14f | 2025-11-23 | * Incr ver * dotnet sln migrate | N/A | sln→slnx |
+| ed49f69 | 2025-11-30 | Add better http request error loggging | N/A | .NET exception-to-JSON logging |
+| 99f00d3 | 2025-11-30 | Improve error logging in GetActivationBytesAsync | PARTIAL | Also changes `player_manuf` iPhone→Android. Ours keeps `Audible,iPhone` (auth.rs:2016), consistent with our iPhone registration. Our short-blob error (auth.rs:2067-2075) leaves out the HTTP status and content length that upstream adds |
+| 0cf06df | 2025-11-30 | incr ver | N/A | version bump |
+| 09af399 | 2025-12-05 | Fix GetActivationBytesAsync incorrectly localized | MISSING | auth.rs:2017 uses `https://www.{locale.domain}`; upstream pins `https://www.audible.com` (Libation#1468) |
+| b7e6a6d | 2025-12-05 | incr ver | N/A | version bump |
+| 9b89092 | 2026-02-03 | Enable project-wide nullable | N/A | Nullable annotations and file-scoped namespaces only |
+| 8f2f01d | 2026-02-03 | Create ModuleInitializer.cs | N/A | tests |
+| 2caf188 | 2026-02-04 | Tweak nullables for compatibility with Libation | N/A | Nullable annotations |
+| 9b2643d | 2026-02-05 | incr ver | N/A | version bump |
+| 707f320 | 2026-02-28 | Address Libation NREs | N/A | C# NRE in a concurrent page iterator. Our sync is a sequential page loop |
+| 01760f5 | 2026-04-15 | #66 - fix languages | N/A | `Locale.Language` is used only for the wishlist `locale=` and the Android sign-in cookie `DeviceLanguage`. We have neither, and our `Locale` has no language field (auth.rs:343-365) |
+| b4c3244 | 2026-04-15 | incr ver | N/A | version bump |
+| 3c97d1e | 2026-05-13 | add verbose logging to debug a ticket | N/A | Serilog verbose logging |
+| 3df222d | 2026-06-02 | Better handling of rare non-json/html responses | PARTIAL | An HTML page in a 200 response becomes a generic `Parse error ... line 1 col 1` (client.rs:843-853). Error responses carry 300 raw chars (client.rs:858-870). No HTML detection or `<title>` extraction |
+| 73af6a9 | 2026-07-24 | use NuGet trusted publishing instead of API key | N/A | CI |
+| 034d144 | 2026-07-25 | Add characterization tests for legacy plaintext Identity serialization | N/A | tests |
+| 016846c | 2026-07-25 | Add encrypted Identity token persistence with legacy and hybrid support | N/A | Desktop token-at-rest encryption |
+| 3ead474 | 2026-07-25 | Add all-or-nothing Identity token storage conversion with safe file replace | N/A | Desktop token-at-rest encryption |
+| d1b3d5d | 2026-07-25 | incr ver | N/A | version bump |
+| 0eec9f2 | 2026-07-25 | Use System.Threading.Lock | N/A | .NET |
+| 898996a | 2026-07-25 | Allow null Identity JSON | N/A | Desktop identity file |
+| 34a738b | 2026-08-01 | Redact identity token ToString output | N/A | .NET ToString redaction. Note: our Account, Identity and AccessToken `#[derive(Debug)]` without redaction (auth.rs:164,216,274), but no call site logs them |
+| 1dbd719 | 2026-08-01 | Throw typed exceptions for identity token encrypt/decrypt failures | N/A | Desktop token-at-rest encryption |
+| 2af7bcd | 2026-08-01 | incr ver | N/A | version bump |
+| 1f3e1f8 | 2026-08-02 | Resolve locales by country code; fail closed on unknown values | HAVE | `Locale::from_country_code` matches case-insensitively (auth.rs:853-857). Bridges fail closed with `Invalid locale` (jni_bridge.rs:259-265). We have no pre-Amazon locales, so no tie-break is needed |
+| 808a0ea | 2026-08-05 | On identity encrypt failure, fall back to plaintext save | N/A | Desktop token-at-rest encryption |
+| 9bae728 | 2026-08-05 | Keep Encrypted conversion fail-closed when Protect is unavailable | N/A | Desktop token-at-rest encryption |
+| 50ac4cf | 2026-08-05 | update dependencies | N/A | deps |
+| bd2f3ea | 2026-08-06 | Preserve access-token refresh failure when EnsureState recovery fails | SUPERSEDED | by a17c263 (deregister/register recovery removed) |
+| efc2f12 | 2026-08-06 | Retrigger CI / NuGet publish for 10.3.5.1 | N/A | empty commit |
+| 9a5aa5f | 2026-08-07 | Retrigger CI / NuGet publish for 10.3.5.1 again | N/A | empty commit |
+| 27eb48b | 2026-08-17 | Update Dinah.Core to 10.2.2.1 | N/A | deps |
+| f0bd51b | 2026-08-17 | Redact the token types through SecretString | N/A | .NET log redaction |
+| 3a99d1a | 2026-08-17 | Hold token and key values in a SecretString | N/A | .NET log redaction |
+| f9a1fa3 | 2026-08-17 | Hold cookie values in a SecretString | N/A | .NET log redaction |
+| b876a1b | 2026-08-17 | Version AudibleApi at 11.0.0.1 | N/A | version bump |
+| 530134a | 2026-08-17 | Update Dinah.Core to 10.2.3.1 | N/A | deps |
+| dd1762a | 2026-08-17 | Version AudibleApi at 11.0.0.2 | N/A | version bump |
+| 71e1813 | 2026-08-17 | Version AudibleApi at 11.0.1.1 instead | N/A | version bump |
+| 1af4d02 | 2026-08-17 | Declare the Dinah.Core floor the code actually needs | N/A | nuspec |
+| ce7110b | 2026-08-17 | Test that the nuspec declares what the code builds against | N/A | tests |
+| 65c1c17 | 2026-08-17 | Update Dinah.Core to 10.2.4.1 | N/A | deps |
+| 6aad464 | 2026-08-17 | Version AudibleApi at 11.0.3.1 | N/A | version bump |
+| c8cd177 | 2026-08-19 | Run the tests on Microsoft.Testing.Platform | N/A | tests |
+| c850e6b | 2026-08-19 | Update Dinah.Core to 10.2.5.1 | N/A | deps |
+| 837f599 | 2026-08-19 | Version AudibleApi at 11.0.4.1 | N/A | version bump |
+| ffe87f7 | 2026-08-26 | Update Dinah.Core to 10.2.6.1 | N/A | deps |
+| 1162255 | 2026-08-26 | Retrigger CI: Dinah.Core 10.2.6.1 is now on nuget.org | N/A | empty commit |
+| 0847314 | 2026-08-26 | Version AudibleApi at 11.0.5.1 | N/A | version bump |
+| 05e55be | 2026-08-26 | Let an Api read a marketplace its identity is not registered with | MISSING | No StoreLocale/identity-locale split. Every store call (api host, CDS host) uses the account's single registered locale (already verified) |
+| 2202b7a | 2026-08-26 | incr ver | N/A | version bump |
+| a2048c3 | 2026-08-30 | Remove huge, fragile, complex login flow | N/A | We never ported the scraped credentials/captcha/MFA flow. Sign-in is WebView OAuth plus device_code.rs |
+| f9b6466 | 2026-08-30 | Remove obsolete tests and demo | N/A | tests/demo |
+| 5552dba | 2026-08-30 | update dependencies | N/A | deps |
+| 7704205 | 2026-08-30 | fix nuspec | N/A | nuspec |
+| 7ab7bd5 | 2026-09-02 | Catch `CustomerThrottled` rejection reason | HAVE | license.rs:750 and license.rs:1060-1097 (throttled LicenseDenied, cooldown) |
+| 97c94c1 | 2026-09-04 | Add device registration profiles and stop naming the Amazon device Libation. | DIVERGED | We have one fixed iPhone profile. Device name is `Audible for iPhone` (auth.rs:1598-1599), matching upstream's Mkb79IPhone `AmazonDeviceName`, so the "not Libation" part is in effect |
+| dcb57e8 | 2026-09-05 | Fix Android device registration | DIVERGED | 10-byte Android serial. Ours is a 40-char iPhone serial (already verified) |
+| 70cc032 | 2026-09-05 | Add Frc data to registration block | DIVERGED | Android `user_context_map.frc`, which upstream itself calls "unnecessary". Our iPhone registration sends no Frc (already verified) |
+| 098b4ec | 2026-09-05 | Remove "Android Retail" device profile. | N/A | Removes a profile we never had |
+| 798a10c | 2026-09-05 | Increment to version 14.1 | N/A | version bump |
+| ecce4e5 | 2026-09-06 | comment about device registration | N/A | comment only |
+| 9329242 | 2026-09-07 | incr ver to 14.1.1.0 | N/A | version bump |
+| 9443976 | 2026-09-11 | Improve private key parsing | HAVE | signing.rs:102-138 `parse_private_key` (PKCS#1/PKCS#8, armoured or bare) |
+| 28352b5 | 2026-09-11 | Remove finalizer | N/A | .NET finalizer |
+| f6e8afe | 2026-09-11 | incr ver | N/A | version bump |
+| 95e1989 | 2026-09-12 | incl nuspec in slnx | N/A | solution file |
+| d723e27 | 2026-10-28 | Rethrow primary ApiErrorException when AAX download workaround fails | HAVE | license.rs:1086-1097 `with_fallback_failure(error, &fallback)` keeps the primary error |
+| da6f39f | 2026-11-08 | feat: support Bearer access token alongside ADP request signing | DIVERGED | We send `x-amz-access-token` on every request (client.rs:795-810) and sign only `/1.0/customer/information` and `/license/token` (client.rs:520-530, signing.rs). CLAUDE.md: "We sign only the two endpoints that require it". Upstream's empty/`Atna\|` placeholder-token guard is not ported |
+| 51b1e04 | 2026-11-12 | increment version | N/A | version bump |
+| a17c263 | 2026-11-25 | fix(auth): preserve identity and serialize refresh on access token refresh failure | PARTIAL | Nothing deregisters on refresh failure, and `ensure_valid_token` propagates the original error (auth.rs:1888): HAVE. Refreshes are not single-flight: MISSING. Also `client.rs:704-709`: the 401 path calls the `refresh_tokens` stub (client.rs:899, always NotImplemented) and maps it to `auth_failed`, which discards the cause |
+| 33be801 | 2026-12-04 | Increment Version | N/A | version bump |
+
+### AaxDecrypter / FileLiberator (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| 27a23a16 | 2025-11-10 | Update AAXClean | N/A | NuGet bump; we decrypt with ffmpeg, not AAXClean |
+| 1daf07b8 | 2025-11-10 | Improve logging | N/A | Log-level/text only; the "metadata chapters only if ContentReference matches" rule predates the range |
+| 717dfcd9 | 2025-11-11 | Fix trying to cancel disposed cancellation token source | N/A | .NET NetworkFileStream dispose race; no equivalent object in our engines |
+| ce2b8103 | 2025-11-17 | Add license and settings overrides to LibationCli | N/A | CLI get-license / licence-from-stdin / settings overrides |
+| a55da5f1 | 2025-11-20 | Refactor DbContext access and disposal | N/A | EF Core context lifetime plumbing |
+| b0a40e12 | 2025-11-21 | Create some extension members | N/A | .NET 10 extension-member refactor, no behaviour change |
+| 805f42b1 | 2025-11-22 | Add warnings for inaccessable InProgress directory (#1446) | N/A | Desktop configurable InProgress dir; we use app cache (Android) / job work dir (pipeline) |
+| 74afbbf5 | 2025-11-23 | Add more liberation logging | N/A | Verbose logging only |
+| af85ea92 | 2025-11-25 | Fix exception being throw in Dispose() | N/A | .NET Dispose() awaiting a faulted task; no equivalent |
+| d8104a4d | 2025-11-25 | Check is stream is disposed before reading position. | N/A | .NET disposed-stream race; no equivalent |
+| 4c5fdf05 | 2025-12-01 | Add "Download split by chapters" context menu item (#1436) | N/A | Desktop per-book menu override; our MP3-per-chapter is the global `download_format` setting |
+| 9c3881c6 | 2025-12-02 | Fix LibationCli reusing content licenses (#1473) | N/A | Fixes a bug introduced by ce2b8103's CLI licence override; we fetch a licence per download |
+| 1615c6ef | 2025-12-16 | Update AAXClean | N/A | NuGet bump |
+| 1087ffb1 | 2025-12-18 | Add support for converting AC-4 files to mp3 | N/A | We never request spatial audio (`spatial: false`, codec `mp4a.40.2`, api/license.rs:213), so no AC-4 |
+| c6c36c74 | 2025-12-27 | Allow converting already downloaded AC-4 to mp3 | N/A | Same as 1087ffb1; no AC-4 files and no "convert existing to MP3" feature |
+| 7dfdc068 | 2025-12-27 | Add some more useful tags | DIVERGED | We write our own identity set (LIBRISYNC_SOURCE/ID/TAGS + ASIN/ISBN, tags/write.rs:46-53; CLAUDE.md "Identity tags"), not AUDIBLE_ACR/DRM_TYPE/LOCALE; MP3 gets TXXX via ffmpeg (pipeline/tagging.rs:69) |
+| bb8b4358 | 2025-12-30 | Improve Find Better Quality Audiobooks scanner | N/A | Desktop "find better quality" dialog; we have no such feature |
+| 6e562974 | 2026-01-05 | LogFriendly | N/A | Logging |
+| 54485ae1 | 2026-01-05 | LogFriendly | N/A | Logging |
+| 11d9cdef | 2026-01-05 | typo | N/A | Typo |
+| 3fa805d5 | 2026-01-07 | Verify correct Serilog parameters used (#1536 ) | N/A | Serilog template fixes |
+| 068f3731 | 2026-01-08 | Add option to adjust minimum file duration | MISSING | Neither engine merges short chapters before MP3-per-chapter split (already verified); port `combineShortChapters` (default 3 s, merged titles joined with a space) into pipeline/chapters.rs and Kotlin `encodeChaptersToMp3` |
+| 3948e25c | 2026-01-12 | Add file move progress | N/A | Desktop move-to-Books progress bar |
+| d498c094 | 2026-01-21 | Update AAXClean | N/A | NuGet bump |
+| 471fd1e7 | 2026-01-22 | Remove unwanted meta box from dash files | N/A | Widevine/DASH only; we request Adrm/Mpeg only (license.rs:199-219) |
+| dc1919f4 | 2026-01-30 | Update AAXClean to 3.0.2 and fix deprecation warnings | N/A | API rename (AppleTags -> MetadataItems), no behaviour change |
+| 7dd55a25 | 2026-03-11 | Refactorings | N/A | Naming-template engine refactor |
+| e477c298 | 2026-03-22 | New tags <minutes>, <tag> and <if abridged->...<-if abridged> | DIVERGED | We offer fixed naming patterns (file/paths.rs:66-110, `NamingPattern`), not a user template language |
+| 14d8bb22 | 2026-03-25 | As stated in the "Naming Templates" documentation, support custom formatters on numbers. Only trim spaces on tags where they are disruptive. | DIVERGED | Template-language formatter; see e477c298 |
+| fc92c633 | 2026-03-26 | No made up format for minutes as .NET already knows how to format them. User documentation needs to follow. | DIVERGED | Template-language formatter; see e477c298 |
+| a7c7bd99 | 2026-04-05 | #1716 - fix NAS bug | N/A | Guards setting file creation/write times from metadata; we never set file times |
+| 0ef73464 | 2026-04-09 | Extend <language> and <locale> tags to allow different outputs like ISO-codes or names in different languages | DIVERGED | Template-language tag; see e477c298 |
+| b4f48cb5 | 2026-04-09 | Extend <language> and <locale> tags to allow different outputs like ISO-codes or names in different languages | DIVERGED | Duplicate of 0ef73464 (same change on another branch) |
+| a4bc39ee | 2026-04-15 | switched from RegionInfo to AudibleApi.Locale | DIVERGED | Template-language <locale> formatter; see e477c298 |
+| f610ccdf | 2026-04-27 | #1744 Make Explorer folder icons reliable by running them after other post-download work, retrying briefly when the 300×300 cover or ICO write fails, and logging clear, actionable messages when it still cannot succeed. | N/A | Windows Explorer folder icons |
+| 849f5f50 | 2026-05-01 | trying again to fix the intermittent cover image issue | N/A | Windows folder icon follow-up |
+| 4d1b78f7 | 2026-06-12 | #1865 - Add in-dialog "Apply to all" and "Remember in Settings" for bad-book errors. Also a testing section when run in debug (ie: from visual studio) | N/A | Desktop bad-book dialog |
+| b654a8b5 | 2026-06-12 | #1867 - Fix duplicate-ASIN crashes. New Hangover recovery | HAVE | Duplicate Books rows impossible: `audible_product_id TEXT NOT NULL UNIQUE` (storage/migrations.rs:129); Hangover repair tool N/A |
+| 4bd7796f | 2026-06-16 | #1872 : Suggest Widevine when ADRM licenserequest fails with Sable acr:null | MISSING | No Widevine, and no detection either (no `000307`/`acr:null` in src). Classify licenserequest Sable 000307 + `acr:null` as a distinct error code ("only available with Widevine, unsupported") so the UI says so and the server title-backoff treats it as a denial |
+| ad61618c | 2026-07-26 | Add Audiobookshelf auto-upload integration | DIVERGED | Server hands off by writing into the ABS library folder + ABS sidecars (pipeline/sidecars.rs) and triggering a scan (server: notify.rs:567-690), not multipart upload |
+| b5e87847 | 2026-07-26 | fix: Address review feedback - UI parity, soft-fail, token encryption, pagination, CLI wiring | DIVERGED | Follow-up to ad61618c's upload client; see ad61618c |
+| 0dfee1ff | 2026-07-31 | Update AAXClean.Codecs to 3.1.0 | N/A | xHE-AAC stss / edit-list fixes; we never request xHE-AAC (codec mp4a.40.2) and split via ffmpeg |
+| 4a5c81b5 | 2026-08-08 | Add CLI 'upload' verb to send already-liberated books to Audiobookshelf | DIVERGED | CLI backfill upload; our ABS hand-off is folder-based, so existing books are already in the library dir |
+| 9ac1f640 | 2026-08-10 | Fix Audiobookshelf CLI upload follow-ups | N/A | CLI upload follow-up |
+| 818510d1 | 2026-08-14 | feat(limit): add opt-in daily download limit core, history store and enforcement | PARTIAL | Server HAVE: rolling 24 h licence cap (server: pacing.rs:13,116). Android MISSING: no daily cap in AutoDownloadWorker (already verified) |
+| 824ff10d | 2026-08-16 | fix(download): stop asking Audible for a license it just refused | PARTIAL | Server HAVE: per-title backoff on `license_denied`, 1 d doubling to 30 d (server: pacing.rs:155, executor.rs:66) plus 30 min unavailable hold. Android MISSING: AutoDownloadWorker (:268-285) re-requests refused titles every run; neither has the 6 h preorder/no-audio or 1 h GenericError tiers |
+| 854cb280 | 2026-08-16 | test: cover the retry backoff, the store and the failure classifier | PARTIAL | Tests + backoff overflow fix for 824ff10d; server's backoff is capped/overflow-safe (server: pacing.rs:376-381); Android has no backoff to test |
+| 17871549 | 2026-08-16 | refactor: keep the deferral gating and its messaging in one place each | N/A | Refactor of 824ff10d, no behaviour change |
+| 54485c08 | 2026-08-16 | fix(pdf): save a PDF with its book instead of loose in the Books directory | N/A | PDF |
+| 8fd3b918 | 2026-08-16 | fix(cli): do not fetch the PDF of a title Audible just refused | N/A | PDF + CLI |
+| 6a6e1ce3 | 2026-08-16 | fix(metadata): keep a title's metadata when Audible's catalog has none | DIVERGED | We don't fetch the catalog product at download time; sidecars are built from the DB (pipeline/sidecars.rs, exec.rs:887-897) |
+| 537f53d8 | 2026-08-16 | fix(pdf): do not save a non-PDF response as a title's PDF | N/A | PDF (audio equivalent already exists: text/error-page sniffing in pipeline/sniff.rs -> InvalidPlan) |
+| e97c6825 | 2026-08-19 | fix(pdf): fetch a supplement from the license the audiobook download already has | N/A | PDF licence reuse + CLI PDF retry semantics |
+| f870612f | 2026-08-24 | Rename the 'Not Downloaded' status label to 'Download Pending' | N/A | UI label |
+| 272241be | 2026-08-26 | fix(metadata): flatten Audible's HTML description before writing it to a tag | MISSING | Both engines write publisher_summary HTML verbatim (pipeline/args.rs:110-114, DO.kt ~1190; already verified). Add an HTML-to-text + entity-decode helper in core and use it for description/comment tags and desc.txt |
+| 5ff1a4f8 | 2026-08-26 | fix(metadata): replace Audible's placeholder 01-Jan-2000 release date | HAVE | Both engines overwrite `date` with the catalog year when known: pipeline/args.rs:103-106, DO.kt:1236-1240 (we write year only, not rldt) |
+| 5503a9d7 | 2026-08-30 | Allow the download to resume from the last flushed position when TLS corruption occurs, just like it already does for premature connection closures. | PARTIAL | Pipeline HAVE: any stream error -> Retry, resume via Range (pipeline/download.rs:443,483). Android MISSING: stream error fails the task (pm.rs:630-633), no reconnect |
+| 4cd78478 | 2026-08-30 | avoid infinite retry loops | PARTIAL | Pipeline HAVE: MAX_ATTEMPTS=5 without progress, backoff to 30 s (download.rs:43,252-260). Android has no retry loop at all (see 5503a9d7) |
+| 336a01db | 2026-09-02 | Request download licenses from the marketplace the book was scanned from, not only the account's home store. | N/A | We sync only the account's home marketplace, so book store == account store; revisit if extra-marketplace scanning is ported (AudibleApi batch) |
+| 82fb235d | 2026-09-02 | Drop the ApiExtendedFunc test hook. Pass the book's marketplace straight to CreateAsync. | N/A | Refactor of 336a01db |
+| a922cfdf | 2026-09-05 | Add option to overwrite existing files in DownloadPdf | N/A | PDF |
+| 44cae690 | 2026-09-14 | Experiment: RequestNextByteRangeAsync expects `PartialContent`. One user ( #2047 ) is getting `OK`. Attempting to support it | PARTIAL | Pipeline HAVE (better): 200 to a Range restarts from zero (download.rs:390-399). Android MISSING: accepts 200 and appends at old offset, corrupting the file (pm.rs:548,604; already verified) |
+| cd8f3df9 | 2026-09-14 | #2044: Add optional PDF inclusion in ABS uploads | N/A | PDF + ABS upload |
+| 83b87e64 | 2026-09-17 | bug fix #2071 -- better metadata serialization | DIVERGED | No .metadata.json catalog dump; our sidecars are staged and committed by rename (exec.rs:887-904), so a failed write can't clobber the old file |
+| b3933e0b | 2026-10-08 | Surface download failure cause so disk-full detection fires | HAVE | Pipeline: ENOSPC/EDQUOT -> FailureKind::DiskFull (pipeline/fsutil.rs:78-99). Android: `explainFailure` maps ENOSPC/"No space left" (DO.kt:174-181) and `requireFreeSpace` |
+| 452b0ebf | 2026-11-12 | refactor(recovery): remove defensive AAX fallback workaround (#2083) (#2147) | HAVE | Underlying AudibleApi fix (keep the primary refusal when AAX fallback fails) is in license.rs:827-837 `with_fallback_failure` (+ test :1821); Widevine-hint part N/A |
+| ec140d8a | 2026-11-12 | Update Dependencied and tweak new pre-release setting (#2152) | N/A | Dependency bumps + desktop pre-release setting |
+| a606a552 | 2026-11-13 | Fail an unencrypted download that ends early | PARTIAL | Pipeline HAVE: on_disk < total -> Retry, never Complete (download.rs:468-476). Android MISSING: early EOF marked Completed without size check (pm.rs:456) and triggerPlainAudioCopy (DO.kt ~995) doesn't validate, so a truncated DRM-free book is saved |
+| e165d300 | 2026-11-19 | fix(download): log and resume when CDN stream ends early at EOF | PARTIAL | Pipeline HAVE: early close -> Retry with progress -> Range resume (download.rs:468-476, 252). Android MISSING (pm.rs:456) |
+| 0debb98d | 2026-11-23 | fix(download): request next byte range after valid short 206 block (#2185) | PARTIAL | Pipeline HAVE: total from Content-Range, short body -> resume next range (download.rs:346-364, 468). Android MISSING: total = Content-Length + offset, short 206 ends as Completed (pm.rs:562-575, 456) |
+| 3c99a914 | 2026-11-27 | fix(download): retry transient transport/TLS errors during license acquisition | MISSING | Licence request is post_once with no transport retry (license.rs:645; already verified). Server only adds a 30 min unavailable hold. Add up to 2 retries with short backoff for transport errors only (never for HTTP status or denials) |
+
+### DtoImporter / DataLayer / ApplicationServices (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| fa8f7617 | 2025-10-17 | Added IncludedUntil Date | MISSING | Plus/free-title expiry from `plans[].end_date` (is_ayce, not 2099/9999). Our `Plan` (library.rs:550) has no `end_date`; no column. Column moved to LibraryBook in ba988209, logic survives as `Item.GetExpirationDate()` (AudibleUtilities/Extensions.cs). |
+| b07e61e6 | 2025-10-17 | fix UntilDate | MISSING | Year-9999 sentinel exclusion survives in master `GetExpirationDate` (plus "end >= now"). Port together with IncludedUntil. |
+| ba988209 | 2025-10-18 | move code to LibraryBook | MISSING | IncludedUntil lives on LibraryBook (per-account). Our equivalent would be `BookAccounts.included_until`; none exists. |
+| fcd79c55 | 2025-10-20 | InludedUntil fixes by Mbucari | MISSING | IncludedUntil re-set on every scan for existing rows too (LibraryBookImporter.cs:89). IsAudiblePlus refresh = HAVE (Books.is_ayce updated each scan, library.rs:1707/1727). |
+| 07e51f21 | 2025-10-20 | IncludedUntil migration | MISSING | Schema: `LibraryBooks.IncludedUntil` (nullable datetime). We have no equivalent column (migrations.rs has none); needs a new migration on BookAccounts. |
+| f7cd2b10 | 2025-10-20 | fix migration files | N/A | Renames EF migration files only. |
+| afffeb95 | 2025-10-22 | Enforce sequential access to DbContext. | N/A | EF DbContext threading (InstanceQueue); sqlx pool has no equivalent issue. |
+| 1b5db9b2 | 2025-10-27 | Add support for postgres | N/A | Postgres/EF split + CLI copydb; we (and the server) are SQLite-only. |
+| a2b1f136 | 2025-11-02 | remove migration calls | N/A | EF migration plumbing. |
+| 0c512162 | 2025-11-03 | Reverting migration notes from #1402 | N/A | Dev docs / csproj. |
+| 47207793 | 2025-11-03 | Bug fix. DesignTimeDbContextFactoryBase used to call context.Database.Migrate() . Must now do so ourselves | N/A | EF migrate call; ours runs migrations in `Database::new` (storage/database.rs). |
+| 9533f80e | 2025-11-03 | Replace NPOI excel workbook library with ClosedXML | N/A | XLSX export. |
+| 69a8eaad | 2025-11-05 | Add mock LibraryBook and Configuration capabilities | N/A | Design-time mocks for desktop UI. |
+| f9ac0253 | 2025-11-20 | Improve import performance on large batches | N/A | EF load-whole-library optimisation; we do per-item indexed lookups (library.rs:1480). Related perf gap (no per-page transaction) listed below. |
+| b9a17092 | 2025-11-22 | Use release version of EntityFrameworkCore.PostgreSQL | N/A | Package version. |
+| ffbb3c35 | 2025-11-25 | Make namespace name match assembly name | N/A | Namespace rename. |
+| b577ef71 | 2025-11-25 | Improve SetBeckupCounts | N/A | Desktop backup-count UI. |
+| fa30c104 | 2025-12-01 | Fix PDF validation error (#1470 ) | N/A | `PdfExists` predicate used by PDF liberation; we never download PDFs (no pdf_status=Liberated writer anywhere). |
+| 31087c08 | 2025-12-28 | Add feature to scan library for higher quality books | N/A | Desktop dialog comparing licence codec/bitrate (xHE-AAC/EC-3/AC-4) to last download; we have no Widevine/quality-upgrade path. |
+| 32979b59 | 2026-01-02 | Bug fix #1524 - Fix export columns | N/A | Library export. |
+| 7b68415b | 2026-01-08 | Add more properties to search engine and library export | N/A | Lucene + export fields. |
+| 659f793e | 2026-01-09 | Improve TrashBinDialog functionality | N/A | Trash UI + temp Lucene index. |
+| 94cf665b | 2026-01-11 | Fix books not being marked absent on large imports | DIVERGED | Full path `mark_absent_books` (library.rs:2134) is equivalent, but the live page path never marks absent by design (CLAUDE.md "page path never calls mark_absent_books"; library.rs:825). Net: removed books are never flagged in app or server. |
+| f026d415 | 2026-01-13 | Fix library export #1552 | N/A | Export csproj packaging. |
+| f54a789a | 2026-01-19 | Improve querying UnLiberated books | HAVE | Excluding parents from "needs download": AutoDownloadWorker.kt:272 skips `!is_downloadable`; parents forced non-downloadable (library.rs:1702-1706). Absent filter moot (never set live). |
+| 29501bdd | 2026-01-22 | Clean up queries | N/A | Query refactor, no behaviour change. |
+| 054f7437 | 2026-02-02 | Fix importer NRE | N/A | EF null navigation; our absent query is an INNER JOIN on Books (library.rs:2163). |
+| e3e55a30 | 2026-02-28 | Bug fix #1628 , #1636 : Address lucene search engine corruption | N/A | Lucene. |
+| 0b0f5184 | 2026-03-12 | Validate essential files early | N/A | Desktop startup file validation. |
+| b0e79faa | 2026-04-07 | #1719 - add defensive code to recover from a corrupt search engine | N/A | Lucene. |
+| 78e6d7c5 | 2026-04-08 | Better handling of sqlite readonly | N/A | Desktop read-only DB detection; app DB is app-private. |
+| ccef50d6 | 2026-04-08 | move new check into datalayer | N/A | Same as above, relocated. |
+| 26946e8a | 2026-04-09 | Log initial db state, esp to capture books in trash | N/A | Desktop startup logging; our diagnostics is the sync report. |
+| cfe47703 | 2026-04-15 | Attempt to recover from corrupt search engine | N/A | Lucene. |
+| b8616a6d | 2026-04-27 | Re-add Category Name Column to database | PARTIAL | We store ladder names (CategoryLadders.ladder JSON, library.rs:1536-1568) but `upsert_category_ladder` returns an existing row without refreshing names (queries.rs:1278-1280), so Audible renames never land. Upstream now updates Category.Name on every scan. |
+| 13bdebbe | 2026-04-30 | #1776. better messages to users. improve all exception display | N/A | Desktop exception display. |
+| dd059a0c | 2026-05-01 | #1776 - Make Linux Snap SQLite startup failures easier to understand ... | N/A | Snap/desktop startup + docs. |
+| 63325b9c | 2026-06-06 | Skip EF migration lock when no migrations are pending (#1729) | N/A | EF `__EFMigrationsLock` row; our custom migrations take no persisted lock. |
+| b5485f77 | 2026-07-25 | update dependencies | N/A | Package versions. |
+| a7f6075a | 2026-07-28 | fix: ABS duplicate detection, Connect button toggle, token encryption edge cases | N/A | Desktop ABS upload API client; core only writes ABS sidecars (pipeline/sidecars.rs). Server's ABS hand-off is in the other repo. |
+| a6d637c7 | 2026-07-31 | Harden Audiobookshelf Server URL handling and connection errors | N/A | Desktop ABS settings/URL handling. |
+| 1c5119e2 | 2026-07-31 | Share Audiobookshelf connect orchestration across Classic and Chardonnay | N/A | Desktop ABS UI refactor. |
+| 252decb3 | 2026-08-16 | test(logging): prove the log actually rolls on size | N/A | Serilog tests + deferred-retry wording. |
+| 79bdbe6d | 2026-08-16 | Tell the user how to delete the search index when repair fails | N/A | Lucene recovery UI. |
+| c813d6ee | 2026-08-17 | Drop AsScalar; SecretString reports its own shape now | N/A | Logging/package. |
+| 2b3325ed | 2026-08-17 | Point at Dinah.Core 10.2.3.1 | N/A | Package version. |
+| 240454ef | 2026-08-18 | bugfix: don't offer to remove books based on a scan that failed | PARTIAL | Full `sync_library` propagates errors and returns early on empty (library.rs:687-694), but `fetch_all_library_items` ends on the first empty page with no confirmation (library.rs:1037-1052), so a transient empty page truncates and `mark_absent_books` then flags the rest. Only reachable via `nativeSyncLibrary` (no TS caller). No removal UI exists. |
+| 4df08d38 | 2026-08-18 | Show when the trash is not empty | N/A | Desktop status bar. |
+| 12cbc7e0 | 2026-08-18 | Name the caller in the book and PDF count logs | N/A | Logging. |
+| 6288bc54 | 2026-08-18 | Log trash changes, and reveal a searched-for book that is in the trash | N/A | Trash logging + desktop filter hint. |
+| 4a138bb4 | 2026-08-19 | Move the .NET 10 package references to 10.0.11 | N/A | .NET bump for CVE-2025-6965 (SQLite < 3.50.2). Advisory: we bundle SQLite 3.44 via libsqlite3-sys 0.27 (Cargo.lock:1284); see port list. |
+| f0d34409 | 2026-08-19 | fix(scan): keep a book's supplement in step with what the last scan says | PARTIAL | Have: supplement upserted/URL refreshed for existing books every scan (library.rs:2015, 2096). Missing: drop the supplement when `is_pdf_url_available == false` (field not parsed). Also we overwrite Books.pdf_url with NULL when the response omits it (library.rs:1726), where upstream treats "missing" as "not asked". |
+| d4b5a48b | 2026-08-19 | test: cover the supplement download's license, status and selection rules | N/A | Tests; `syncSupplement` made internal. |
+| 5ce147ef | 2026-08-19 | test: keep the supplement sync tests out of a project of their own | N/A | Test project layout. |
+| a0ef5c3d | 2026-08-24 | fix: repair a search index that is missing books | N/A | Lucene completeness check. |
+| a0045156 | 2026-08-24 | docs: drop Neil Gaiman from the examples | N/A | Docs + a comment in Contributor.cs. |
+| 23ecdf56 | 2026-08-26 | test(metadata): cover both shapes of file Audible delivers | N/A | Tests; MockLibraryBook copyright knob (copyright itself tracked as MISSING elsewhere). |
+| 5c5d1bd9 | 2026-08-26 | Replace CsvHelper with a minimal internal CSV writer | N/A | CSV export. |
+| 1c32149c | 2026-08-26 | Update Dinah.Core to 10.2.6.1 | N/A | Package version. |
+| 77cb6bf7 | 2026-08-26 | chore: keep the two Dinah package references adjacent | N/A | csproj ordering. |
+| 31ad21f6 | 2026-08-26 | Update Dinah.EntityFrameworkCore to 10.2.6.1 | N/A | Package version. |
+| fd459af0 | 2026-09-12 | update dependencies | N/A | Package versions. |
+| 84c55a69 | 2026-09-16 | Fix crash reporting and handle library operation failures | N/A | EF tracked-entity fix for trash/restore/delete + desktop crash log. |
+| 09a97a8a | 2026-11-12 | Add support for semantic versions and pre-releases (#2151) | N/A | Libation's own version type (LastDownloadedVersion as NuGetVersion), installers, updater. |
+
+### FileManager / LibationFileManager (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| fa238a09 | 2025-11-03 | Use xplat webview control for Audible login | N/A | Desktop Avalonia webview login; app uses RN WebView OAuth / server device-code |
+| 19efa8c9 | 2025-11-03 | Improve error messages for Chardonnay | N/A | Desktop crash-time message box + LogFileFilter |
+| e98e4f10 | 2025-11-04 | Ensure FileSystemWatcher is disposed | N/A | FileSystemWatcher disposal (desktop Books file cache) |
+| 5634fee2 | 2025-11-05 | Add Account column #1398 | N/A | Grid "Account" column + persisted column setting (desktop UI) |
+| 0cbffc3f | 2025-11-05 | Only allow mocking settings while debugging | N/A | Debug-only settings mocking (desktop Configuration) |
+| d4139861 | 2025-11-06 | Only allow mocking lobby bugging | N/A | Follow-up to 0cbffc3f, debug mocking |
+| bfee5797 | 2025-11-06 | Fix DirectoryOrCustomSelectControl | N/A | Desktop directory picker control |
+| def0b1f6 | 2025-11-06 | Prevent crash if watched RootDirectory is deleted | N/A | FileSystemWatcher on deleted root (desktop file cache) |
+| c878b9fe | 2025-11-10 | Detect webview crash and disable webview login | N/A | Webview crash detection setting (desktop login) |
+| d6b232f3 | 2025-11-13 | Update Logging and Error Handling | N/A | Serilog/InteropFactory error handling (desktop) |
+| e05dcd6f | 2025-11-14 | Don't overwrite LibationFiles setting in appsettings.json | N/A | appsettings.json LibationFiles plumbing |
+| 59f66ff4 | 2025-11-14 | Fix subdirectory create failing on root drive (#1432) | N/A | .NET DirectoryInfo.CreateSubdirectory bug on Windows drive roots |
+| 65d24ce2 | 2025-11-17 | Fix NRE in FileSystemTest when Books dir is invalid (#1435) | N/A | FileSystemTest NRE (desktop settings validation) |
+| 050a4867 | 2025-11-24 | Fix database lock from -wal and -whm files | N/A | Deletes EF -wal/-shm at startup; desktop EF lock workaround (deleting WAL would lose our recent writes) |
+| cdb91ae2 | 2025-12-01 | Add dark mode to winforms | N/A | WinForms dark mode / theme setting |
+| a230605e | 2025-12-02 | Improve GetCounts performance. | N/A | AudibleFileStorage.GetCounts perf (desktop file cache) |
+| a7e9479e | 2025-12-06 | Fix file utility modifying file extension using replacement character | HAVE | Extension kept out of sanitising: paths.rs:665-683 sanitises the stem then appends ext; pipeline exec.rs:190-201 sanitises file_stem only |
+| fd64d394 | 2026-01-13 | Remove spatial audio options #1553 | N/A | Spatial-audio settings removal (desktop settings UI) |
+| 647eb8b9 | 2026-01-13 | Use MemoryPool | N/A | MoveWithProgress MemoryPool (desktop move) |
+| ce92e79c | 2026-01-21 | Fix SaferEnumerateFiles creating too manu open file handles (#1565) | N/A | SaferEnumerateFiles handle leak (desktop file cache; our file/scanner.rs is unused outside its test) |
+| b2eef182 | 2026-01-31 | Fix typos | N/A | Typo in settings description |
+| d637068f | 2026-03-04 | AutoScan defaultValue: false | N/A | AutoScan setting default |
+| 5cf71075 | 2026-03-11 | Bug fix #1664 - WebView breaks catastrophically under Linux Snap -- segfault with no logged errors | N/A | Linux Snap webview setting |
+| 56720124 | 2026-03-12 | Add info in walkthrough for screen-reader users | N/A | Screen-reader walkthrough text |
+| 14e4ea45 | 2026-03-12 | Resolve to an absolute path when reading | N/A | LibationFiles appsettings path resolution (desktop) |
+| 24d82560 | 2026-03-12 | * Reads relative paths from appsettings and resolves them to absolute once. * Writes only absolute paths fo... | N/A | LibationFiles absolute-path persistence (desktop) |
+| 0a576069 | 2026-03-12 | clean up essential file validation | N/A | Essential-file validation at desktop startup |
+| a6aa14c7 | 2026-03-11 | Collect formatters into CommonFormatters | DIVERGED | Libation template-engine formatters; we have no Libation template language (server template.rs: fixed {token} set per DESIGN.md "Output layout"; app: 3 presets, paths.rs:614) |
+| d161bdfa | 2026-03-12 | Introduce culture parameter for formatting. | DIVERGED | Culture parameter for template formatting; series seq is a raw string in our templates (server template.rs:63, paths.rs:181) |
+| 812e0c3b | 2026-03-12 | Format details on fields specified in format. Introduce by colon. | DIVERGED | Template field-format sub-specifiers/list sorting; not in our token templates |
+| 10fc5837 | 2026-03-13 | Allow sorting in reverse order by specifying the sort key with lowercase | DIVERGED | Reverse-order list sorting in templates; not in our token templates |
+| db3a810f | 2026-03-13 | Regular Expressions with capture names on coments | DIVERGED | Regex capture names in conditional tags; not in our token templates |
+| 1d6d4ff9 | 2026-03-13 | GetTagExpression uses Dictionary for capture names from Regexes | N/A | Internal refactor of template regex capture lookup (engine not ported) |
+| d8ce7cc9 | 2026-03-14 | Formats are now escapable and the evaluation of HasValue has been transformed into a configuration parameter. | DIVERGED | Escapable formats / HasValue config in template engine; not ported |
+| cd9a0707 | 2026-03-21 | Allow two step formatting to get checkable values and not only single stringa | DIVERGED | <is-> conditional tag, two-step formatting; not in our token templates |
+| a8621699 | 2026-03-21 | Add numerical checks for conditional tag. - numbers are compared with their value - strings are compared by... | DIVERGED | Numeric checks in conditional tags; not in our token templates |
+| 32f3e6a8 | 2026-03-22 | Introduces the slice() format directive | DIVERGED | slice() list directive in templates; not in our token templates |
+| 7ecd5713 | 2026-03-22 | Corrections to documentation and comments. | N/A | Template docs/comments |
+| 02b9b4fa | 2026-03-22 | QS updates: - fixed documentation - regexp-checks running with timeout and culture-invariant matching - cha... | N/A | Template engine QA (regex timeout, tests) — engine not ported |
+| dbd5af8a | 2026-03-22 | QS second part: Made Evaluate() more resilient. Added tests to CommonFormatters. | N/A | NamingTemplate.Evaluate resilience + tests — engine not ported |
+| fb277cff | 2026-03-23 | Faulty regex patterns will throw InvalidOperationException during evaluation. | N/A | Faulty template regex throws — engine not ported |
+| 6d2b0b95 | 2026-03-24 | - Inspect exception on regexp timeout - special tests for checks with whitespace - Escaping allows whitespa... | N/A | Template regex timeout/whitespace escaping — engine not ported |
+| 6b26280a | 2026-03-25 | Get formats for properties in given form to the formatters by no unescaping them in advance. | N/A | Template format unescaping internals — engine not ported |
+| 3c71cb10 | 2026-03-26 | some minor fixes | N/A | Template engine minor fixes/tests |
+| b694e319 | 2026-03-31 | Give better feedback to user when they're getting persistent 'license denied' errors which are likely cause... | PARTIAL | We classify the Plus denial (error.rs:187-199 not_entitled, no AAX fallback) but show only Audible's raw reason; no "Plus title, wait 24-48h" copy when Books.is_ayce=1 |
+| 3e3da229 | 2026-04-03 | Add `<first tag[...]>` | DIVERGED | <first tag[...]> template tag; server tokens omit tags/genres (template.rs:12) |
+| a010da52 | 2026-04-13 | #1714 Convert the evaluation of the 'is' tag into two-parameter logic | DIVERGED | Two-operand 'is' tag; not in our token templates |
+| 810ea907 | 2026-04-14 | introduce cmp tag as check with two operands | DIVERGED | <cmp> conditional tag; not in our token templates |
+| 56c15d31 | 2026-04-14 | add checks on lists | DIVERGED | List checks in conditional tags; not in our token templates |
+| c1b8cc89 | 2026-04-14 | add mathematical symbols | DIVERGED | Math comparison symbols in conditional tags; not ported |
+| 5fd8ac48 | 2026-04-14 | review fixes | N/A | Template DTO (Culture/RegionInfo) review fixes + docs |
+| c72e5a35 | 2026-04-14 | fixed matching of first property | N/A | Conditional-tag first-property matching fix — engine not ported |
+| d5258b7e | 2026-04-17 | fixed merge collision | N/A | Merge-collision fix in template engine |
+| 6d7af0a8 | 2026-04-17 | Some optimizations after last update to AudibleApi | N/A | LocaleDto template DTO simplification |
+| 9f255a3b | 2026-04-17 | #1744 - attempt to harded code for cover image/folder image | HAVE | Cover fetch without Content-Length + size cap: sidecars.rs:50-75 streams body, caps MAX_COVER_BYTES; Windows/macOS folder-icon part N/A |
+| 87e8c6a3 | 2026-04-17 | fixed pr remarks | N/A | LocaleDto PR remark |
+| ccc74cef | 2026-04-20 | #1748: In-app upgrades now wait for the real installer and treat failures as failures. | N/A | Desktop in-app upgrader |
+| 962a5055 | 2026-04-20 | Fixed PR comments | N/A | Conditional-tag PR fixes — engine not ported |
+| c1e9911a | 2026-04-20 | Small fixes on auto checks | N/A | Conditional-tag auto-check fixes — engine not ported |
+| 30809fb3 | 2026-04-20 | fixed quoting errors in format-strings | N/A | Template format-string quoting fixes — engine not ported |
+| e3508b29 | 2026-04-20 | rebased and small fixes | N/A | Template engine rebase fixes |
+| fa64be7a | 2026-04-20 | fixed typoo ;-) | N/A | Typo in CommonFormatters |
+| 417e6547 | 2026-04-20 | #1754 Conditional output on format templates | DIVERGED | Conditional output inside format templates; not in our token templates |
+| 727c869b | 2026-05-08 | #1711 : Linux/Docker: the default in-progress download/decrypt folder is now per-user (/tmp/Libation-<usern... | N/A | Per-user /tmp/Libation-<user> 0700: app uses private app cache; server work dir is under its single-tenant /config volume |
+| 0a644695 | 2026-05-09 | #1762 extract comparison to separate reusable class | N/A | Refactor: CompareCondition class extracted |
+| 7ef10b1e | 2026-05-09 | #1762 add unique() and count() to list properties | DIVERGED | unique()/count() list template functions; not ported |
+| 6996fb1b | 2026-05-10 | When formatting ContributorDto, retain the IFormatProvider even if the format is empty | N/A | ContributorDto IFormatProvider retention — engine not ported |
+| 4ffcbeb1 | 2026-05-10 | Fix typos | N/A | Comment typos in ReplacementCharacters.cs |
+| 50fde66a | 2026-05-12 | #1804 - Fix Windows folder picker crash on custom paths. Normalize stored paths before opening the OS folde... | N/A | Windows folder-picker crash |
+| a21bb817 | 2026-05-14 | #1762 introduce CommonFormatters.TryGetLiteral | N/A | CommonFormatters.TryGetLiteral refactor |
+| f1940321 | 2026-05-14 | #1762 add filter() to list properties | DIVERGED | filter() list template function; not ported |
+| c2c7b04a | 2026-05-14 | minor fixes and comment corrections | N/A | Template comments/docs |
+| 4be0361e | 2026-05-14 | fixing typos and naming of test method | N/A | Template typos/test names |
+| 74b18c17 | 2026-05-18 | #1822 - Fix the startup crash after auto-upgrade by loading the library only after InteropFactory assembly ... | N/A | Desktop post-upgrade assembly bootstrap |
+| 77f518f8 | 2026-05-18 | #1823 - Address full disk better. Fail clearly and early when possible, fail safely when space cannot be qu... | HAVE | Early clear disk-full failure, unknown free space passes: fsutil.rs:50-77 + FailureKind::DiskFull; Android DownloadOrchestrator.kt:155-190 |
+| b9490966 | 2026-05-18 | * Multi-step backup: PDF and later steps now run in the same awaited chain, so disk full on PDF stops the q... | PARTIAL | EDQUOT counted as disk full for I/O (fsutil.rs:79-88) but ffmpeg stderr classifier (tools.rs:463) only matches "no space left", not "Disk quota exceeded"; Kotlin explainFailure same |
+| f8c5f0da | 2026-05-25 | #1836 - Fix misleading "Not enough disk space" warnings when Books and In progress are on different drives | HAVE | Each step checks the filesystem it writes to (fsutil.rs:4-7; exec.rs:421,592,707,772), not one combined drive |
+| 6bd1ea7c | 2026-05-25 | fix unit tests for windows-only logic | N/A | Windows-only DiskSpaceHelper tests |
+| 3cf5d0b3 | 2026-05-25 | unit test bug fix: culture info | N/A | CultureInfoDto unit-test fix |
+| e6c17053 | 2026-06-02 | #1844 - add lock to avoid race/NRE | N/A | AudibleFileStorage lock (desktop file cache) |
+| b7ce96e9 | 2026-06-08 | Finish windows installers, phase 1 | N/A | Windows installer |
+| d955cb76 | 2026-06-16 | #1873 , #1876 - Handle Windows Application Control blocking after in-app upgrades | N/A | Windows Application Control after upgrade |
+| 82d4001f | 2026-06-17 | #1878 : Detect incomplete in-app upgrades, roll back install files, and show clear recovery messages | N/A | Desktop upgrade rollback |
+| d30086e5 | 2026-06-17 | bugfix | N/A | Fix for 82d4001f |
+| abea874d | 2026-07-25 | Add Important settings UI for encrypted token storage | N/A | Encrypted token storage settings UI (desktop) |
+| 4513a800 | 2026-08-03 | Quiet Docker ConfigApp.dll noise and document login-external via /config | N/A | Docker ConfigApp.dll log noise |
+| 16e6a6f6 | 2026-08-09 | bugfix #1919: resolve Unix mount points for disk-space preflight | HAVE | statvfs() on the target dir itself resolves mounts/symlinks (fsutil.rs:26-41); no GetPathRoot("/") trap |
+| da23a7dd | 2026-08-09 | fix: use '/' in Unix mount prefix matching (Windows CI) | N/A | Windows CI separator in mount matching |
+| a5b1df0d | 2026-08-12 | Centralize best-effort file deletion in FileUtility | N/A | FileUtility best-effort delete refactor (desktop) |
+| 31292215 | 2026-08-14 | docs(limit): document the daily download limit and add a history seeding script | N/A | Daily-limit docs + seeding script |
+| 562b5634 | 2026-08-14 | feat(cli): stop a liberate run at a per-run download limit | N/A | CLI --limit-books/--limit-mb; server paces via its own licence budget (DESIGN.md "Audible licence pacing") |
+| 4d807592 | 2026-08-16 | fix(logging): roll the log on size, not only on the calendar month | N/A | Serilog size-based rolling |
+| d93d3259 | 2026-06-16 | Added Multi Threading for downloads and Auto Scroll to view current downloads | SUPERSEDED | MultiThreadEnabled + ProcessorCount default replaced by 2db63a8e |
+| 2db63a8e | 2026-08-14 | Review #1885: one concurrency setting with a safe default and a numeric control | HAVE | Single concurrency setting, 1 = serial: server downloads.concurrency default 1 (DESIGN.md queue section) |
+| 986dda5e | 2026-08-14 | Review #1885: Avalonia parity, and cap concurrency by processor count | N/A | Avalonia concurrency control parity, processor-count cap (desktop UI) |
+| 325af3a4 | 2026-08-16 | Address the remaining review points on concurrent processing | N/A | Desktop process-queue concurrency review (faulted tasks, bad-book dialog) |
+| 4187712c | 2026-08-16 | Add HasSubtitle and TitleHasColon search fields | N/A | Search fields for <title short> colon collisions; we never shorten titles (server template.rs:58, paths.rs:155) |
+| d0cf4594 | 2026-08-17 | fix(config): serialize PersistentDictionary cache and file access | N/A | Settings.json PersistentDictionary locking (we use SQLite/SharedPreferences) |
+| 4ac94d1f | 2026-08-17 | Say AsScalar instead of restating ToString | N/A | Serilog SecretString destructuring |
+| f472334f | 2026-08-17 | fix(config): replace Settings.json atomically instead of truncating it | N/A | Atomic Settings.json replace |
+| bbb401ef | 2026-08-17 | fix(config): outlast a brief lock on Settings.json, and scope the reader test to unix | N/A | Settings.json lock retry |
+| d27445a1 | 2026-08-17 | Stop a disposing file watcher from crashing the process | N/A | FileSystemWatcher dispose crash (desktop) |
+| 6fa65238 | 2026-08-18 | Apply the same Smart App Control correction to the in-app dialog | N/A | Smart App Control dialog text |
+| d240ab12 | 2026-08-18 | Present waiting for signed builds as an option now that signing is in motion | N/A | Signed-builds dialog text |
+| a0ca5749 | 2026-08-18 | Detect Application Control enforcement and stop upgrading into a broken install | N/A | Windows Application Control detection |
+| 099b01af | 2026-08-18 | Ask Windows which folders are synced instead of guessing from OneDrive variables | N/A | Windows Cloud Files sync-root detection |
+| 1d9b41c2 | 2026-08-19 | Fix QuickFilters not loading from disk after restart (#1979) | N/A | QuickFilters persistence (desktop) |
+| 49e8164b | 2026-08-19 | Use System.Threading.Lock for the QuickFilters locker | N/A | QuickFilters lock type |
+| 10c1cc2a | 2026-08-19 | Restore MaxSampleRate clamping lost with migrate_to_v11_6_5 | N/A | MaxSampleRate setting clamp; we have no sample-rate setting (MP3 encode uses source rate, bitrate clamp only) |
+| 7cb58c79 | 2026-08-19 | fix: one unreadable path no longer stops the file cache tracking anything | N/A | File cache tracking on unreadable path (desktop) |
+| 29a9cb38 | 2026-08-21 | Fix the sidebar entry, a test race, and comments left pointing at deleted members | N/A | Docs sidebar, test race, comments |
+| 5ef3f3e1 | 2026-08-24 | fix: a directory that stops being readable no longer throws at whoever lists it | N/A | SaferEnumerateFiles lazy I/O errors (desktop; our file/scanner.rs unused) |
+| cc40d5e4 | 2026-08-24 | fix: an unreadable Books folder no longer poisons AudibleFileStorage | N/A | AudibleFileStorage static init failure (desktop) |
+| c2f9392f | 2026-08-25 | Let users turn off the startup update check | N/A | Startup update-check toggle (desktop; app updater is separate) |
+| e4dde1e6 | 2026-08-25 | Point the update-check copy at Settings > About, not Help > About | N/A | Help text menu path |
+| 1729f84d | 2026-08-26 | Log startup recovery without Serilog so a broken install cannot silence it | N/A | Serilog-free startup log |
+| c4b4fa69 | 2026-08-26 | Recognise any install-folder assembly failure, and let the rollback finish | N/A | Install-folder assembly failure recovery |
+| 06356f24 | 2026-08-26 | Share one crash log between both UIs, and stop after a rollback | N/A | Shared crash log between desktop UIs |
+| bfaab98e | 2026-08-26 | Fit a longer startup message in the crash dialog | N/A | Crash dialog layout |
+| 47980e1f | 2026-08-26 | Check the rollback's own work, and offer a restart when it went well | N/A | Upgrade rollback verification |
+| 3ab22a97 | 2026-08-26 | Report the crash log path without the Windows long-path prefix | N/A | Windows long-path prefix in crash log path |
+| 8050e11a | 2026-09-06 | Revert SkiaSharp to 3.119.4, matching Avalonia | N/A | SkiaSharp version |
+| b0bb60b7 | 2026-09-16 | Improve throttling recovery guidance in apps and docs | HAVE | Re-register guidance: LegacyAccountBanner.tsx:26-35 tells legacy-registration accounts to sign out/in; throttle cooldown DownloadOrchestrator.kt:434,707; root cause fixed (40-char serial) |
+| 9bd43fae | 2026-09-17 | Fix annoying incorrect 'cloud folder' status in logs | N/A | Windows cloud-folder log status |
+| 503904e6 | 2026-11-09 | Fix Linux WebView blank window on Wayland (#2129) (#2130) | N/A | Linux Wayland WebView |
+
+### AppScaffolding / LibationCli / repo infra (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| b4cfd189 | 2025-10-20 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 71552f24 | 2025-10-23 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| f4e7cf34 | 2025-11-01 | Bugfix #1403 : Trash bin actions result in app crashes | N/A | Only bumps AppScaffolding.csproj version (fix itself lives in another commit/batch) |
+| 365ac816 | 2025-11-03 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| ba15eb1a | 2025-11-06 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| d47a2595 | 2025-11-10 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 7fe170ac | 2025-11-20 | Fix CLI help tex being squashed to a single column | N/A | CLI help formatting |
+| 8a84a083 | 2025-11-23 | Fix removed field | N/A | CLI console progress bar field rename |
+| b72e5039 | 2025-11-24 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 9fc5a7d8 | 2025-11-24 | Add liberate option `--license` to use license file. | N/A | CLI `liberate --license <file\|->` debug path (feed get-license output back in). Our pipeline already takes a pre-resolved DownloadPlan (licence and execution separable); no user-facing need in app/server |
+| 2bf6f7a4 | 2025-11-24 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| cf571148 | 2025-11-25 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 7852067b | 2025-11-29 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| ad5a9874 | 2025-12-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 986dbd67 | 2025-12-03 | Don't throw exceptions from failure to delete db-wal and db-shm files (#1478) | N/A | Desktop startup deletes stale -wal/-shm; we never delete WAL (CLAUDE.md: WAL is live data), nothing to port |
+| 5fe6f931 | 2025-12-04 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| bdae155a | 2025-12-11 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| a59c73ca | 2025-12-22 | Add win-arm64 release identfier | N/A | Desktop release identifier (win-arm64) for upgrader |
+| 4f44c26b | 2025-12-23 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 2b1ca132 | 2025-12-31 | Prevent migrations from running more than once | N/A | Guard against running desktop post-migration scaffolding twice |
+| e3ad4a2c | 2026-01-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 042f2e13 | 2026-01-06 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| dc58a101 | 2026-01-08 | Add cli export option to specify Asins | N/A | CLI export --asin filter; we have no library export feature |
+| 6df47d4d | 2026-01-12 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| db9c810c | 2026-01-13 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| a43f25db | 2026-01-22 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 946d4779 | 2026-01-28 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| b39e2c3e | 2026-01-30 | Remove progress bar in non interactive mode (#1481) | N/A | CLI progress bar in non-interactive mode |
+| 443d1f64 | 2026-01-31 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| eed7f181 | 2026-01-31 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| c7e844a5 | 2026-02-03 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 9fec47e8 | 2026-03-01 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 41e0aa0d | 2026-03-02 | Upgrade checks to include: yes, no, don't know | N/A | Desktop upgrader tri-state version check; our updater is src/utils/versionCheck.ts against GitHub releases |
+| 2b0b1ac7 | 2026-03-02 | comment | N/A | Log message wording in version check |
+| db4ef4b3 | 2026-03-03 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 73712196 | 2026-03-05 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| bf1e90c3 | 2026-03-05 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 58095f29 | 2026-03-07 | When displaying upgrade notes, exclude <!-- NO-APP --> blocks | N/A | Upgrader release-notes rendering |
+| ddef3b64 | 2026-03-11 | Fix naming template links | N/A | Desktop naming-template help links |
+| 20c7d721 | 2026-03-12 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 3144506a | 2026-03-17 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 338715d5 | 2026-03-17 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| f159bcdb | 2026-03-26 | 2nd attempt | N/A | Avalonia grid context menu + version bump |
+| 0da8af3b | 2026-03-26 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 6efc64b9 | 2026-04-16 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 9d6f0f77 | 2026-04-20 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| d934511c | 2026-05-01 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 5b898dcd | 2026-05-04 | #1732 - fix: `--help`, `-h`, `/?`, `/h`, `/help` | N/A | CLI help-flag parsing |
+| 673ff153 | 2026-05-04 | #1732 - new CLI list accounts option | N/A | CLI list-accounts verb (we list accounts in AccountsScreen) |
+| 7b1dd649 | 2026-05-04 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 78371e35 | 2026-05-05 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| f330d8be | 2026-05-05 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| bb4a5298 | 2026-05-19 | #1827 - CLI option to liberate single book | N/A | CLI `--id` / targeted run always re-downloads; CLI semantics. App download button on a row is already an explicit per-book request |
+| ca52ed4b | 2026-05-19 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 9ee59738 | 2026-05-21 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 0c22b821 | 2026-05-25 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 66233008 | 2026-06-05 | Update AppScaffolding.csproj | N/A | Version bump |
+| b2c5ae3c | 2026-06-08 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| d03955a2 | 2026-06-08 | Add Windows installers to release build | N/A | Windows installer build |
+| 1547e6be | 2026-06-08 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| a85179f5 | 2026-06-12 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 9ff15a07 | 2026-06-17 | #1881 - Fix Linux in-app upgrades on RHEL/Fedora by selecting .rpm packages instead of .deb when dnf is the native package manager. | N/A | Linux in-app upgrader rpm/deb selection |
+| 07c2f2b2 | 2026-07-17 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| e372bae1 | 2026-07-25 | Add donate link to 'About' form | N/A | Donate link in About dialog |
+| 2c52513e | 2026-07-25 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| a079752c | 2026-07-28 | incr ver. add contributor @Demoniskk | N/A | Version bump + contributor list |
+| f12f5d42 | 2026-08-01 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 680e4863 | 2026-08-01 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 8a61e4d7 | 2026-08-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 3872c10c | 2026-08-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| a40e9e7c | 2026-08-09 | release: bump version to 13.7.7 | N/A | Version bump (AppScaffolding.csproj only) |
+| f8bd2cee | 2026-08-12 | Log advisory when CLI runs alongside GUI | N/A | CLI warns when GUI running concurrently (desktop single-machine concern) |
+| 198d3998 | 2026-08-12 | feat: add CLI command group router | N/A | CLI command-group router |
+| a0d1c592 | 2026-08-12 | feat: add ABS command group help | N/A | CLI `abs` group help |
+| 5b8e6eae | 2026-08-12 | feat: route ABS upload command | N/A | CLI `abs upload` routing (upload logic is UploadToAudiobookshelf in another batch; server does ABS hand-off itself) |
+| fde3c98b | 2026-08-12 | test: cover ABS command dispatch | N/A | CLI dispatch tests |
+| 2257cdbb | 2026-08-12 | feat: complete nested CLI help routing | N/A | CLI nested help |
+| a9af8a71 | 2026-08-13 | fix(cli): finalize nested command group review | N/A | CLI nested command review fixes |
+| 8240d29e | 2026-08-13 | feat(cli): remove legacy abs-upload alias | N/A | CLI alias removal |
+| edc73629 | 2026-08-13 | fix(cli): match nested commands case-insensitively | N/A | CLI case-insensitive verbs |
+| 80e88cb3 | 2026-08-13 | fix(cli): polish abs group help discoverability and branding | N/A | CLI help branding |
+| 031627d4 | 2026-08-14 | refactor(cli): pin the stop message and rename the run loop's helper | N/A | Rename of run-loop helper + test string pin, no behaviour change (per-run limit itself is 562b5634, other batch) |
+| cf5903e5 | 2026-08-14 | Bump version to 13.7.8 | N/A | Version bump (AppScaffolding.csproj only) |
+| 0aa9cb00 | 2026-08-16 | Heal a search index Lucene cannot open, instead of retrying it as a lock conflict | N/A | Heals corrupt Lucene search index; we have no Lucene index (search is SQL over SQLite) |
+| 870b596d | 2026-08-16 | fix(cli): download the PDFs of titles whose audio is already downloaded | N/A | CLI liberate also back-fills PDFs for already-downloaded titles. We download no PDFs at all (pdf_url stored only: storage/queries.rs:168, requested in api/license.rs:195) - see port-list note |
+| 209fd3aa | 2026-08-16 | Bump version to 13.7.9 | N/A | Version bump (AppScaffolding.csproj only) |
+| 294608d9 | 2026-08-17 | Bump version to 13.7.10 | N/A | Version bump (AppScaffolding.csproj only) |
+| 7e89a96f | 2026-08-19 | fix(cli): count only the absent titles a run would have attempted | N/A | CLI reporting: count of absent-from-scan titles skipped; reporting only (the skip rule is d4b5a48b/e97c6825, other batch) |
+| 04a7103a | 2026-08-24 | Bump version to 13.7.11 | N/A | Version bump (AppScaffolding.csproj only) |
+| e0c780c9 | 2026-08-25 | Make --download-pending the CLI flag, with --not-downloaded as a legacy alias | N/A | CLI flag rename --download-pending |
+| c7f68150 | 2026-08-26 | Add marketplaces to Classic and to list-accounts | N/A | Marketplaces UI (WinForms) + list-accounts; we have no per-account additional marketplaces |
+| eca013e7 | 2026-08-26 | Bump version to 14.0.0 | N/A | Version bump (AppScaffolding.csproj only) |
+| 635780a4 | 2026-09-02 | Bump version to 14.0.1 | N/A | Version bump (AppScaffolding.csproj only) |
+| 014beaf7 | 2026-09-02 | incr ver | N/A | Version bump (AppScaffolding.csproj only) |
+| af7a1e8f | 2026-09-06 | Increment version to 14.2 | N/A | Version bump (AppScaffolding.csproj only) |
+| f3fe4aa6 | 2026-09-12 | incr ver to 14.2.1 | N/A | Version bump + Mac release notes |
+| d926b8b9 | 2026-09-16 | Preserve additional marketplaces in registration recovery guidance | N/A | Licence-denied recovery text: preserve additional marketplaces when re-adding account; we have no additional-marketplace concept (no AdditionalLocale anywhere in our code). Base guidance is b0bb60b7, other batch |
+| 9c51b695 | 2026-09-16 | Show additional marketplace recovery advice only when applicable | N/A | Same: show marketplace advice only when account has additional marketplaces; concept absent in our accounts |
+| 2f5b91e5 | 2026-09-16 | incr ver to 14.2.2 | N/A | Version bump (AppScaffolding.csproj only) |
+| c99edae0 | 2026-10-26 | Fix liberater pdf command marking book as unliberated (#2088) | N/A | CLI `liberate --pdf <asin>` no longer resets audio status; we have no PDF download |
+| b2ef92f2 | 2026-10-26 | Update project version to 14.2.4 | N/A | Version bump (AppScaffolding.csproj only) |
+| 8003ae6f | 2026-10-27 | Increment Version | N/A | Version bump (AppScaffolding.csproj only) |
+| 4d354deb | 2026-11-12 | inc ver alpha1 | N/A | Version bump (AppScaffolding.csproj only) |
+| 98a96ae2 | 2026-11-12 | inv ver rc.1 | N/A | Version bump (AppScaffolding.csproj only) |
+| 49fdb380 | 2026-11-13 | inc ver | N/A | Version bump (AppScaffolding.csproj only) |
+| cc12b394 | 2026-11-18 | fix(cli): add missing ApplicationServices and DataLayer usings in LoginExternalOptions | N/A | Missing `using` build fix in LoginExternalOptions |
+| 678e2354 | 2026-11-18 | inc ver | N/A | Version bump (AppScaffolding.csproj only) |
+| 449fcc0a | 2026-12-04 | increment version | N/A | Version bump (AppScaffolding.csproj only) |
+| f29c19be | 2025-11-13 | Update .gitignore | N/A | Libation repo infra only (.gitignore): docs site/deps/Docker/release index/build |
+| 2213f5c8 | 2025-11-13 | Change msaOS updater to get DMGs | N/A | Libation repo infra only (.releaseindex.json): docs site/deps/Docker/release index/build |
+| 98d3f855 | 2025-12-15 | install vitepress and configure | N/A | Libation repo infra only (.vitepress package-lock.json package.json): docs site/deps/Docker/release index/build |
+| b70f9739 | 2025-12-15 | update .gitignore for vitepress | N/A | Libation repo infra only (.gitignore): docs site/deps/Docker/release index/build |
+| 90bb4d91 | 2025-12-15 | fix favicon and logo not visible | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 348ec224 | 2025-12-15 | update package-lock.json | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| 3df8a974 | 2025-12-15 | configure config for clean urls | N/A | Libation repo infra only (.vitepress package-lock.json): docs site/deps/Docker/release index/build |
+| 6fa69b60 | 2025-12-15 | rename files | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| d60ec070 | 2025-12-16 | update nav and homepage buttons | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 6961bd72 | 2025-12-16 | rename 'report issues' button to 'issues & requests' and simple installation routes | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 2b6b5d08 | 2025-12-18 | fix nav link increase website width in tablet view | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| f620234e | 2025-12-18 | add docs overview in homepage and in nav bar links | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 03ed8e6b | 2025-12-21 | Migrate from VSTest to MTP | N/A | Libation repo infra only (Directory.Build.props global.json): docs site/deps/Docker/release index/build |
+| cf932bd6 | 2025-12-23 | redirect old doc links to new doc links | N/A | Libation repo infra only (.vitepress package-lock.json package.json): docs site/deps/Docker/release index/build |
+| 87c2cb6e | 2025-12-24 | add separete section for development related | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 4d47ab3e | 2025-12-25 | update old docs links | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| a29da731 | 2025-12-27 | remove routex packgage | N/A | Libation repo infra only (.vitepress package-lock.json package.json): docs site/deps/Docker/release index/build |
+| af1b1a70 | 2026-01-07 | Bump preact from 10.28.0 to 10.28.2 | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| d58f5abe | 2026-01-27 | Add Troubleshooting link to Advanced topics | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| f00951d6 | 2026-02-03 | Update config.js | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 3343ef26 | 2026-02-18 | Update config.js | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 60c532a3 | 2026-02-27 | Bump rollup from 4.53.4 to 4.59.0 | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| ae157a15 | 2026-03-02 | Update .releaseindex.json | N/A | Libation repo infra only (.releaseindex.json): docs site/deps/Docker/release index/build |
+| c248bc0a | 2026-03-03 | Break out CLI into its own page | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| ee929881 | 2026-03-05 | #1652: add a homepage widget: download version suggester | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| f9e2af69 | 2026-03-05 | Fix vitepress publish | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 4edc77aa | 2026-03-05 | #1652 - edit widget styling | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 5ff3dc75 | 2026-03-05 | #1652 - widget eidts | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| c983513f | 2026-03-11 | attempt to fix build failures | N/A | Libation repo infra only (global.json): docs site/deps/Docker/release index/build |
+| 4eec61a6 | 2026-03-11 | another build fix attempt | N/A | Libation repo infra only (global.json): docs site/deps/Docker/release index/build |
+| e8d2ac5c | 2026-04-11 | #1729 added resilience when creating the link to the database file | N/A | Libation Docker DB symlink resilience; not our image |
+| 4c212e75 | 2026-04-11 | some refinements | N/A | Libation repo infra only (Docker): docs site/deps/Docker/release index/build |
+| 197d645e | 2026-04-13 | #1729 minor docker tweak | N/A | Libation repo infra only (Docker): docs site/deps/Docker/release index/build |
+| db1566a3 | 2026-04-22 | This font is too clever with rendering things like `<-` as arrows. Let's just make this page monospace | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 01487690 | 2026-04-23 | Improve mac troubleshooting docs per discoveries in #1694 | N/A | Libation repo infra only (.editorconfig): docs site/deps/Docker/release index/build |
+| f6b0765d | 2026-04-27 | Bump postcss from 8.5.6 to 8.5.12 | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| 1e3daa40 | 2026-05-19 | Pin vite 6.4.2 for docs site to resolve Dependabot alert. | N/A | Libation repo infra only (package-lock.json package.json): docs site/deps/Docker/release index/build |
+| 721f09a6 | 2026-06-02 | new page for spacial audio info | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 9ef5e958 | 2026-06-03 | Clean up docs | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 60965902 | 2026-06-08 | update backwards compat releaseindex in prep for future changes | N/A | Libation repo infra only (.releaseindex.json): docs site/deps/Docker/release index/build |
+| 34805669 | 2026-06-14 | Fix esbuild GHSA-gv7w-rqvm-qjhr by pinning 0.28.1 : Override transitive esbuild to the patched release and add a VitePress esbuild compatibility setting so docs builds keep working with 0.28.x. | N/A | Libation repo infra only (.vitepress package-lock.json package.json): docs site/deps/Docker/release index/build |
+| 46dc400b | 2026-06-16 | fix vite vulnerability | N/A | Libation repo infra only (package-lock.json package.json): docs site/deps/Docker/release index/build |
+| 15838fb2 | 2026-07-25 | Create CNAME | N/A | Libation repo infra only (CNAME): docs site/deps/Docker/release index/build |
+| 123da3c6 | 2026-07-25 | new donate page | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| fd03c1bd | 2026-07-25 | point to new donate page | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 27098534 | 2026-07-25 | add icon to external links on main `/docs/` | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 14937773 | 2026-07-26 | Bump postcss from 8.5.12 to 8.5.23 | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| 43216b29 | 2026-07-28 | Update docs for new Audiobookshelf feature | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| cb1074e7 | 2026-08-02 | Create a symlink to LibationCli to not require the full path for commands | N/A | Libation repo infra only (Dockerfile): docs site/deps/Docker/release index/build |
+| c5a88de8 | 2026-08-02 | Use entrypoint instead of cmd to allow the user to supply their own cmd | N/A | Libation repo infra only (Dockerfile): docs site/deps/Docker/release index/build |
+| 40b75185 | 2026-08-02 | Support user specified cmd by not entering the loop and running the cmd while still setting up the environment. Also expand documentation and example for the interactive shell. | N/A | Libation repo infra only (Docker): docs site/deps/Docker/release index/build |
+| ccc814ce | 2026-08-02 | Ensure .sh files are unix style | N/A | Libation repo infra only (.gitattributes): docs site/deps/Docker/release index/build |
+| 2e4c0a10 | 2026-08-02 | Setup libation-master.key when not set via variable | N/A | Libation repo infra only (Docker): docs site/deps/Docker/release index/build |
+| 739f1a27 | 2026-08-13 | Document how to test changes in the developer docs | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 69c4f9f0 | 2026-08-16 | docs: document waiting before retrying a refused download | N/A | Docs only for refused-download wait/retry; feature in other batch. Ours: 1 h per-account cooldown, DownloadOrchestrator.kt:48,434 |
+| cc50f183 | 2026-08-18 | docs: document the trash bin | N/A | Libation repo infra only (.vitepress): docs site/deps/Docker/release index/build |
+| 0cecaad6 | 2026-08-19 | Generate real source links for the built assemblies | N/A | Libation repo infra only (Directory.Build.props): docs site/deps/Docker/release index/build |
+| 36207bba | 2026-09-04 | Document experimental device registration and the License Denied workaround. | N/A | Docs only: device-registration profiles + audible-cli import as License Denied workaround. Features triaged in their code batches; we already register as iPhone (CLAUDE.md "Known Audible inconsistency") |
+| 53d70d6c | 2026-09-12 | build mac | N/A | Libation repo infra only (Mac release.txt): docs site/deps/Docker/release index/build |
+| 24fc8200 | 2026-09-12 | typo | N/A | Libation repo infra only (Mac release.txt): docs site/deps/Docker/release index/build |
+| 33ac7b3a | 2026-10-26 | Bump source-map-js from 1.2.1 to 1.2.2 (#2107) | N/A | Libation repo infra only (package-lock.json): docs site/deps/Docker/release index/build |
+| 9ab93437 | 2026-10-26 | Update packages | N/A | Libation repo infra only (package-lock.json package.json): docs site/deps/Docker/release index/build |
+| 4e1037a8 | 2026-11-12 | Docker: exit promptly on SIGTERM instead of waiting to be killed | N/A | Libation Docker/liberate.sh SIGTERM handling; our server image lives in librisync-server repo |
+
+### Desktop UI / tests / docs paths only (Libation)
+
+| sha | date | subject | status | evidence / what to port |
+|---|---|---|---|---|
+| 39e9f675 | 2025-08-26 | Fix possible race error on startup with autoscan | N/A | desktop UI |
+| fd95ac7a | 2025-10-20 | changes per Mbucari | N/A | desktop UI |
+| e8fa3f14 | 2025-10-27 | Bump actions/download-artifact from 5 to 6 | N/A | CI |
+| bfbad988 | 2025-10-27 | Bump actions/upload-artifact from 4 to 5 | N/A | CI |
+| 8492a7ea | 2025-10-31 | Properly disposed of LibationContext (#1403) | N/A | desktop UI |
+| d85e5a0f | 2025-11-03 | Update Advanced.md | N/A | docs |
+| a34efb5e | 2025-11-03 | Add multiple image sizes in windows folder icons | N/A | desktop OS packaging |
+| dcc5c1c6 | 2025-11-03 | Fix quotes in Libation.desktop Exec command | N/A | desktop OS packaging |
+| 017902ab | 2025-11-04 | Click to open libation log file | N/A | desktop UI |
+| 683c9842 | 2025-11-04 | Modify script which populates username in webview | N/A | desktop UI |
+| ec32ff77 | 2025-11-04 | Fix theme not being applied when changed by the system (#1368) | N/A | desktop UI |
+| 01b5c18b | 2025-11-05 | Improve Column Context Menu CheckBox display | N/A | desktop UI |
+| f815c5fd | 2025-11-05 | Define context menu in XAML, remove need for reflection | N/A | desktop UI |
+| 5f093b06 | 2025-11-05 | Improve Chardonnay setup reliability. | N/A | desktop UI |
+| bb0dea3f | 2025-11-06 | Improve EditReplacementChars dialog usability | N/A | desktop UI |
+| e2fd88d0 | 2025-11-06 | Improve ScanAccountsDialog usability | N/A | desktop UI |
+| 46be5327 | 2025-11-06 | Improve SearchSyntaxDialog | N/A | desktop UI |
+| 23d39148 | 2025-11-07 | Update AboutDialog and add recent contributors | N/A | contributor list |
+| 8e073800 | 2025-11-10 | Fix BookDetailsDialog crash when changing error status | N/A | desktop UI |
+| c2093157 | 2025-11-10 | Add dolby atmos logo for spatial audiobooks | N/A | desktop UI (Atmos logo) |
+| 0a171222 | 2025-11-10 | Update Dependency | N/A | dependency bump |
+| c61bfb41 | 2025-11-10 | Fix EditQuickFilters not displaying with no filters | N/A | desktop UI |
+| e5043dcf | 2025-11-10 | Move button styling to App.xaml | N/A | Avalonia styling |
+| 5d2513ec | 2025-11-10 | Improve button display size uniformity. | N/A | desktop UI |
+| d16eeea5 | 2025-11-10 | Improve detection of NativeWebDialog crash | N/A | desktop UI |
+| a3d181b2 | 2025-11-11 | Fix Primary Screen NRE (#1420) | N/A | desktop UI |
+| 9f6d08fc | 2025-11-12 | Update Workflows | N/A | desktop OS packaging |
+| d1ce9d5a | 2025-11-14 | Update Mac Workflow | N/A | build/dev scripts |
+| c0898a28 | 2025-11-20 | Additional LibationCli documentation | N/A | docs |
+| 913019cd | 2025-11-20 | Revert hack workaround for DataGridView error | N/A | desktop UI |
+| 75aa17df | 2025-11-20 | Fix winforms STAThread on main | N/A | desktop UI |
+| 0f1fc0f1 | 2025-11-21 | Bump apple-actions/import-codesign-certs from 3 to 5 | N/A | CI |
+| 85ee0bcd | 2025-11-21 | Bump actions/checkout from 5 to 6 | N/A | CI |
+| 022a6e97 | 2025-11-24 | Add error handling for cookies | N/A | desktop UI |
+| 2a6cf386 | 2025-11-25 | Fix book details dialog not saving | N/A | desktop UI |
+| 530aca4f | 2025-11-29 | Fix MessageBox launch error on macOS | N/A | desktop UI |
+| 4bd491f5 | 2025-12-01 | Make winforms book details and search syntax dialogs nonmodal | N/A | desktop UI |
+| d48ce397 | 2025-12-02 | Move LibraryCommands.GetCounts() to background thread. | N/A | desktop UI |
+| c893bbe5 | 2025-12-03 | Bump apple-actions/import-codesign-certs from 5 to 6 | N/A | CI |
+| ea3716f4 | 2025-12-03 | Fix books dialog not saving or updating properly (#1477) | N/A | desktop UI |
+| d339dbc9 | 2025-12-05 | Update macOS install instructions. | N/A | docs |
+| 9545b3a8 | 2025-12-06 | Invoke MessageBox on UI thread | N/A | desktop UI |
+| 01fc7f3f | 2025-12-15 | rename documentation files for simple routing paths and reorganise for better navigation | N/A | docs |
+| 7944154e | 2025-12-15 | add icons | N/A | docs |
+| b567c38a | 2025-12-15 | update syntax, adjust heading levels, reformat tables, and apply minor text and capitalization fixes across documentation. | N/A | docs |
+| c1bd1d98 | 2025-12-15 | make documentation development section in readme concise | N/A | docs |
+| e1d45338 | 2025-12-15 | use github syntax for admonitions in homepage | N/A | docs |
+| 5e1458cf | 2025-12-15 | Bump actions/download-artifact from 6 to 7 | N/A | CI |
+| d5021e4f | 2025-12-15 | Bump actions/upload-artifact from 5 to 6 | N/A | CI |
+| 1c55c853 | 2025-12-16 | improve docs | N/A | docs |
+| 68846a90 | 2025-12-16 | fix dead links | N/A | docs |
+| cbbc45c3 | 2025-12-17 | Add Windows arm64 build | N/A | CI |
+| 770adf33 | 2025-12-19 | add gitHub actions workflow for vitePress deployment to gitHub pages. | N/A | CI |
+| 442a688b | 2025-12-22 | Update README.md | N/A | docs |
+| 1299d91d | 2025-12-22 | Restrict workflow runs to specific paths | N/A | CI |
+| b3ce0e0a | 2025-12-22 | Update docker.md | N/A | docs |
+| 4dd4a149 | 2025-12-22 | Update docker.md | N/A | docs |
+| 200a334f | 2025-12-23 | Bump actions/upload-pages-artifact from 3 to 4 | N/A | CI |
+| 6e78145a | 2025-12-23 | Bump actions/configure-pages from 4 to 5 | N/A | CI |
+| 315d76e0 | 2025-12-23 | Bump actions/checkout from 5 to 6 | N/A | CI |
+| e58e5165 | 2025-12-24 | update readme | N/A | docs |
+| a5787773 | 2025-12-24 | fix broken links | N/A | docs |
+| c243b9c9 | 2025-12-26 | Add CFBundleShortVersionString to Info.plist | N/A | desktop OS packaging |
+| 802ccf25 | 2025-12-26 | Add recent contributors | N/A | contributor list |
+| 678c3e6b | 2025-12-27 | add Documentation folder with old pages but with only link to new docs | N/A | docs |
+| 29a5c943 | 2025-12-29 | Auto-scroll process queue | N/A | queue auto-scroll UI |
+| 7d30a303 | 2025-12-30 | Move viewmodel into UiBase | N/A | better-quality tool refactor |
+| e50d8c74 | 2025-12-31 | Add UseWindowsForms to csproj | N/A | dependency bump |
+| f6b96fc2 | 2025-12-31 | Add feature to scan for better quality audiobooks | N/A | Widevine/xHE-AAC upgrade tool; Widevine is a stub here |
+| 396d2c8a | 2026-01-02 | Address rmcrackan comments and refactor | N/A | better-quality tool refactor |
+| cfda0652 | 2026-01-04 | Doc re-directs to include pointers to github sources | N/A | docs |
+| 4bd641ee | 2026-01-05 | Improve LocateAudiobooksDialog | N/A | desktop UI |
+| af2e89dd | 2026-01-05 | Remove UpgradeNotificationDialog form positioning | N/A | desktop UI |
+| 319d547a | 2026-01-06 | Document Pacstall for program installation on Linux | N/A | docs |
+| 90e8d035 | 2026-01-06 | add github doc contributor | N/A | contributor list |
+| 1514de54 | 2026-01-08 | Add menu option to remove Plus books from Audible | MISSING | Optional feature: 'Remove Plus books from Audible library' via `RemoveItemFromLibraryAsync` (AudibleApi). No equivalent in rust-core/TS (grep remove_from_library/RemoveItem: none). Low priority. |
+| c95dccd2 | 2026-01-11 | Add confirmation dialog when removing books from Audible | MISSING | Confirmation dialog for 1514de54 (remove Plus books from Audible); port together if at all. |
+| 413da72b | 2026-01-19 | logging typo | N/A | log template typo |
+| e9016ace | 2026-01-21 | Make IncludedUntil and LastDownload nulls always sort to bottom | N/A | desktop UI |
+| bf0d380d | 2026-01-23 | Add AppImage installation instructions | N/A | docs |
+| c6c3b39e | 2026-01-27 | Bug #1578 Adding null checks to the line that's logged with NRE. This bit of code has been untouched for years and is run hundreds of tim... | N/A | desktop UI |
+| 807bb56c | 2026-01-27 | Refactor Chardonnay startup to prevent loading library twice. | N/A | desktop UI |
+| cb159336 | 2026-01-27 | Enable NTRs on main form and fix resulting warnings. | N/A | desktop nullability cleanup |
+| d957d6d5 | 2026-01-27 | Update troubleshooting guide with Hangover app details | N/A | docs |
+| e620d0be | 2026-01-28 | remove unneeded coalesce | N/A | desktop UI |
+| 5c56e1d3 | 2026-01-30 | Correct small spelling mistake | N/A | desktop UI |
+| c43e88d2 | 2026-01-31 | verbose null checking to debug #1578 | N/A | desktop UI |
+| 28327efd | 2026-02-18 | Create lucene.md | N/A | docs |
+| e6b12914 | 2026-02-18 | Update searching-and-filtering.md | N/A | docs |
+| c34342ec | 2026-02-18 | Update index.md | N/A | docs |
+| 002bdde4 | 2026-02-18 | Update searching-and-filtering.md | N/A | docs |
+| 44fe5b95 | 2026-02-22 | Update lucene.md | N/A | docs |
+| a77fe731 | 2026-02-27 | Bump actions/download-artifact from 7 to 8 | N/A | CI |
+| a6a9b33d | 2026-02-27 | Bump actions/upload-artifact from 6 to 7 | N/A | CI |
+| da3d0573 | 2026-03-02 | Lucene search engine retries to use exponential backoff | N/A | Lucene search engine |
+| 5bf1438e | 2026-03-02 | exp bak comments | N/A | Lucene search engine |
+| 8dad1041 | 2026-03-02 | fix file encoding | N/A | Lucene search engine |
+| 1b12dd04 | 2026-03-03 | document CLI progress bar option | N/A | docs |
+| 4e830647 | 2026-03-04 | Bump docker/login-action from 3 to 4 | N/A | CI |
+| 72edd1c8 | 2026-03-04 | Bump docker/setup-qemu-action from 3 to 4 | N/A | CI |
+| 89ae5709 | 2026-03-05 | Bump docker/setup-buildx-action from 3 to 4 | N/A | CI |
+| 70ef1c52 | 2026-03-05 | Bug fix #1657 - error in saving templates | N/A | desktop UI |
+| c30a79d9 | 2026-03-05 | Fix release workflow YAML: quote body to avoid < parse error | N/A | CI |
+| 07d9fff2 | 2026-03-06 | Bump docker/metadata-action from 5 to 6 | N/A | CI |
+| 76d4a440 | 2026-03-06 | Bump docker/build-push-action from 6 to 7 | N/A | CI |
+| 28680397 | 2026-03-07 | Add documentation on how to customize replacement characters on CLI | N/A | docs |
+| 64c5807d | 2026-03-07 | Update command-line-interface.md | N/A | docs |
+| fd35b6dd | 2026-03-07 | Update command-line-interface.md | N/A | docs |
+| 6c602286 | 2026-03-10 | First first 2 items in #1668 -- accessibility bugs | N/A | desktop UI |
+| 0172c7b8 | 2026-03-11 | add 'linux' to wording | N/A | desktop UI |
+| a79da66b | 2026-03-12 | Bug fix #1625 -- fix mac key bindings | N/A | desktop UI |
+| 80823bf1 | 2026-03-17 | don't set cookies without values. Attempting to solve #1682 | N/A | desktop UI |
+| b5ecff7e | 2026-03-17 | attempt to fix Bundle_MacOS | N/A | build/dev scripts |
+| 3f716cd1 | 2026-03-18 | - **Fix:** When `xcrun notarytool submit` failed (e.g. Apple TOS / "sign agreement" required), the job failed immediately and the real er... | N/A | CI |
+| 508ea103 | 2026-03-13 | Tests are using empty values for various fields | N/A | test-only, no core change |
+| 0960edea | 2026-03-24 | Add contributor: Jo-Be-Co | N/A | contributor list |
+| 9e739e48 | 2026-03-25 | #1532 -- issue cleanup. Close stale tickets. Thanks @HenraL ! | N/A | CI |
+| 38138d82 | 2026-03-26 | Bump actions/checkout from 4 to 6 | N/A | CI |
+| 477d0088 | 2026-03-26 | Bump actions/deploy-pages from 4 to 5 | N/A | CI |
+| 1d193673 | 2026-03-27 | Test hardening. Ensure tests check error and warning output to confirm assertions are correctly formulated. | N/A | test-only, no core change |
+| dd2bc7c4 | 2026-03-27 | Documentation for TimeSpan. | N/A | docs |
+| 2daf2da3 | 2026-03-27 | Test fixes | N/A | test-only, no core change |
+| 1def16a1 | 2026-03-27 | Update naming-templates.md | N/A | docs |
+| b3a781de | 2026-03-27 | fix tags in templates doc | N/A | docs |
+| 1f217b39 | 2026-03-30 | fix escaped html tags | N/A | docs |
+| d64fd564 | 2026-03-30 | Bump actions/configure-pages from 5 to 6 | N/A | CI |
+| 5c1153e1 | 2026-03-30 | better error messages when webview is the problem. shouldn't appear like a scan error | N/A | desktop UI |
+| e4282f01 | 2026-03-31 | remove close issues search link | N/A | licence-denied dialog copy |
+| 82135214 | 2026-04-09 | copilot fix to vulnerable nuget pkg | N/A | dependency bump |
+| 54765fc1 | 2026-04-10 | Fixed cross-platform problems on region tests | N/A | test-only, no core change |
+| f4e61d04 | 2026-04-10 | hardend an commented unit tests for region output | N/A | test-only, no core change |
+| 5a0d6268 | 2026-04-10 | Bump actions/github-script from 8 to 9 | N/A | CI |
+| 6c552623 | 2026-04-11 | Adding documentation for region and language tags | N/A | docs |
+| 550a99ac | 2026-04-13 | Bump softprops/action-gh-release from 2 to 3 | N/A | CI |
+| 8bad7d90 | 2026-04-14 | List os and ui tag in documentation | N/A | docs |
+| be1eac56 | 2026-04-14 | Bump actions/upload-pages-artifact from 4 to 5 | N/A | CI |
+| 65623e8e | 2026-04-15 | Catch WebKit load failures on account login. Wrap the code path that opens NativeWebDialog / WebView for Audible login in a try/catch for... | N/A | desktop UI |
+| 63e7f0f4 | 2026-04-15 | Automatic fallback when WebKit is missing. If embedded WebView cannot load, route the same “add account” flow to non-WebView login, so Ar... | N/A | desktop UI |
+| af1029f4 | 2026-04-15 | Honor "don't use WebView" for this path | N/A | desktop UI |
+| 9ef8dca4 | 2026-04-15 | Document Linux runtime dependency | N/A | docs |
+| 475f20b3 | 2026-04-17 | unit tests added for new list operations | N/A | test-only, no core change |
+| 650b9c7f | 2026-04-17 | added docs for cmp tag | N/A | docs |
+| 4a30acf0 | 2026-04-20 | #1751 - text should always be readable. Allow for user-resizing when it's not the case. | N/A | desktop UI |
+| ea33d893 | 2026-04-20 | test added with colons in tag comparison | N/A | test-only, no core change |
+| 2b25ced6 | 2026-04-21 | documentation for format-templates | N/A | docs |
+| dd8bba95 | 2026-04-21 | fix vitepress/vue syntax | N/A | docs |
+| aed2aec3 | 2026-04-21 | Bump apple-actions/import-codesign-certs from 6 to 7 | N/A | CI |
+| ca48767c | 2026-04-22 | syntax fixes | N/A | docs |
+| 7fb6ea47 | 2026-04-22 | fix `{{` literal | N/A | docs |
+| f0c61ec7 | 2026-04-23 | typo | N/A | docs |
+| 0c838a48 | 2026-05-04 | Add to linux troubleshooting, per solution in #1199 | N/A | docs |
+| ecee08aa | 2026-05-04 | troubleshooting: if UI too small then AVALONIA_GLOBAL_SCALE_FACTOR | N/A | docs |
+| 0891fcf2 | 2026-05-04 | Bug fix #1783 : X to clear filter in Chardonnay | N/A | desktop UI |
+| 220c9162 | 2026-05-04 | #1786 : win 10+ only | N/A | docs |
+| e4daa5b8 | 2026-05-04 | Fix macos bundle build failure | N/A | build/dev scripts |
+| 591a6d15 | 2026-05-12 | Account 'export' should be disabled when the account has no keys/tokens | N/A | desktop UI |
+| ebce0c07 | 2026-05-15 | Fix Tag_culture_test platform dependency on de-CH NumberGroupSeparator | N/A | test-only, no core change |
+| eb4ab597 | 2026-05-15 | Add @CryptoJones to contributor list | N/A | contributor list |
+| 1b8840c3 | 2026-05-15 | Avoid default git context refs/pull/*/merge (breaks after PR merge or on some re-runs) | N/A | CI |
+| 55b45ae4 | 2026-05-15 | #1811 - fix UI threading | N/A | desktop UI |
+| c85c11b2 | 2026-05-18 | #1819 - Better NTFS invalid character note | N/A | docs |
+| 0b0d1afc | 2026-05-18 | Fix build failures on non-windows | N/A | desktop build fix, reverted |
+| 49e9b0c9 | 2026-05-18 | oops, wrong branch. revert | N/A | revert |
+| d1114b41 | 2026-05-18 | sync/async bug fixes | N/A | desktop async/UI-thread fixes |
+| d63fabd7 | 2026-05-21 | Download works but queue goes red with Download PDF | N/A | PDF step skip; we don't download PDFs (only store `pdf_url`) |
+| a3f272a4 | 2026-05-22 | #1835 - add log file guidance to FAQ | N/A | build/dev scripts |
+| 9ed98cbf | 2026-05-25 | unit test fix: this is always going be a weird test. it's trying to balance machine speed vs long running process -- and test 'unreasonab... | N/A | test-only, no core change |
+| b31e7cb8 | 2026-06-02 | better atmos docs | N/A | docs |
+| 869917e0 | 2026-06-04 | #1851 - threading bug | N/A | desktop UI-thread marshalling |
+| f1a7a837 | 2026-06-04 | CI bug. try upgrading | N/A | dependency bump |
+| da000694 | 2026-06-04 | upgrade dependency | N/A | dependency bump |
+| c285522a | 2026-06-07 | Add contributor from PR #1854 | N/A | contributor list |
+| 9058c736 | 2026-06-08 | yaml bug fix | N/A | CI |
+| 74e9cf24 | 2026-06-08 | Fix arm64 Windows zip artifact name in CI matrix | N/A | CI |
+| f39cfacc | 2026-06-08 | Fix release artifact pattern for Libation-Classic assets | N/A | CI |
+| 20a99c6e | 2026-06-08 | Exclude Docker cache blobs from release artifact download | N/A | CI |
+| a25fd35f | 2026-06-08 | Fix release upload path for merge-multiple artifact download | N/A | CI |
+| 51fbe73e | 2026-06-08 | make vitepress happy | N/A | docs |
+| e3cfe3a8 | 2026-06-08 | Only elevate upgrader when necessary | N/A | desktop OS packaging |
+| 81175e54 | 2026-06-08 | The edit targets two problems in the macOS bundle script. | N/A | build/dev scripts |
+| 88981745 | 2026-06-17 | updtae troubleshooting doc | N/A | docs |
+| fb419550 | 2026-06-19 | Bump actions/checkout from 6 to 7 | N/A | CI |
+| 6e4acd80 | 2026-07-14 | Bump actions/setup-node from 6 to 7 | N/A | CI |
+| f180430a | 2026-07-16 | Bump actions/setup-dotnet from 5 to 6 | N/A | CI |
+| 353a5b88 | 2026-07-17 | Mark macOS app bundle as APPL so Gatekeeper and Homebrew cask audits accept it. Thanks, @m-j-r ! | N/A | contributor list |
+| 1117eb37 | 2026-07-25 | edit homepage | N/A | docs |
+| 89155e0b | 2026-07-25 | don't live-link localhost | N/A | docs |
+| 5c67351a | 2026-07-25 | Document pre-Amazon Audible username login in docs and guided walk-through | N/A | desktop UI |
+| e1bede5a | 2026-07-25 | Centralize walkthrough copy/text | N/A | desktop UI |
+| b4f7cf42 | 2026-07-25 | Shared walkthrough helpers and constants | N/A | desktop UI |
+| 936b307d | 2026-07-25 | Add characterization tests for legacy plaintext AccountsSettings tokens | N/A | test-only, desktop token storage |
+| 3e03fad4 | 2026-07-25 | 'welcome to libation' box should appear in windows taskbar | N/A | desktop UI |
+| 6268fb03 | 2026-07-28 | Bump actions/stale from 10 to 11 | N/A | CI |
+| 6bc82f7c | 2026-07-28 | missing entries in index.md | N/A | docs |
+| 31258c79 | 2026-07-31 | Bump docker/login-action from 4 to 4.5.2 | N/A | CI |
+| f35530d1 | 2026-08-01 | warn that Windows-encrypted tokens fail in Docker | N/A | docs |
+| 961ee337 | 2026-08-01 | Harden docker CI against GHA cache write failures | N/A | CI |
+| 636b85f8 | 2026-08-01 | UI: add Settings export for the portable encryption master key | N/A | desktop token master-key export |
+| 12875993 | 2026-08-02 | Add missing LOG_LEVEL variable to the env variables table. | N/A | docs |
+| a438dfd8 | 2026-08-02 | Offer occational support for docker problems ;:) | N/A | docs |
+| 28ce71c1 | 2026-08-02 | Document on how to access or redirect log files from within docker. | N/A | docs |
+| 98f657a4 | 2026-08-02 | Correct log file name and remove superfluous spaces. | N/A | docs |
+| 00fdd903 | 2026-08-02 | Add @oxivanisher to contributors | N/A | contributor list |
+| 5334827c | 2026-08-03 | Bump docker/login-action from 4.5.2 to 4.6.0 | N/A | CI |
+| f64824e2 | 2026-08-03 | Document last-resort portable master key as a Docker fallback | N/A | docs |
+| c144c20c | 2026-08-06 | bugfix #1914 : fix race when linking podcast episodes under series parents | N/A | desktop grid race |
+| e859af02 | 2026-08-09 | docs: add AGENTS.md with Cursor Cloud dev environment instructions | N/A | docs |
+| befd1a4c | 2026-08-09 | docs: correct AGENTS.md — AudibleUtilities hang was GNOME Keyring, not network | N/A | docs |
+| 5664551b | 2026-08-10 | test: verify orphaned episodes enter the grid | N/A | test-only, grid |
+| 3a61cae1 | 2026-08-10 | test: provide grid synchronization context | N/A | test-only, grid |
+| 91c00d09 | 2026-08-10 | style: prefer var for local declarations | N/A | test-only, no core change |
+| fdb259eb | 2026-08-10 | test: stop unit tests from blocking on the OS secret store | N/A | test-only, no core change |
+| 2fb48bfd | 2026-08-10 | docs: correct AGENTS.md guidance on the blocking OS secret store | N/A | docs |
+| dc556d61 | 2026-08-11 | Add a color picker which reports its flyout state | N/A | desktop UI |
+| cba29d94 | 2026-08-11 | Defer fluent theme reloads while a color picker is open | N/A | desktop UI |
+| 44db619c | 2026-08-11 | Add single-book download to context menu and clarify stoplight tooltip | N/A | desktop context menu; app has per-book download |
+| f36e302c | 2026-08-12 | docs: fix missing -> in <has series#-> example | N/A | desktop UI |
+| 31eb9b5e | 2026-08-12 | test: use platform-safe separator in new template tests | N/A | test-only, no core change |
+| 813b5eeb | 2026-08-12 | Guard BackgroundWorker e.Result behind e.Error/e.Cancelled to prevent startup crashes | N/A | desktop UI |
+| ac30cb04 | 2026-08-12 | Degrade to an empty, recoverable grid on library load/bind failure | N/A | desktop UI |
+| 958a31a3 | 2026-08-12 | test: cover case-insensitive account lookup and single-instance guard | MISSING | Test pins case-insensitive account-id lookup (#1931; core fix 6ca78b04 is in core batch). Ours is exact match: `storage/accounts.rs:95` `WHERE account_id = ?` (TEXT PK, no NOCASE). Risk is real for email-keyed stores (Libro.fm bare email): re-signing in with different case makes a second account. Low priority. |
+| a5a20dc2 | 2026-08-12 | test: cover repeatable CLI IDs | N/A | test-only, no core change |
+| 26e603d9 | 2026-08-13 | docs: document nested Audiobookshelf CLI command | N/A | docs |
+| 877912e6 | 2026-08-13 | test: normalize Windows Audiobookshelf scan paths | N/A | test-only, no core change |
+| c04b24f7 | 2026-08-13 | Add shared Liberate icon generator to LibationUiBase | N/A | desktop UI |
+| 7b0bd603 | 2026-08-13 | Draw WinForms Liberate icons from the shared generator | N/A | desktop UI |
+| dcaa42d2 | 2026-08-13 | Draw Avalonia Liberate icons from the shared generator | N/A | desktop UI |
+| f278b331 | 2026-08-13 | Test the shared Liberate icon renderings | N/A | test-only, no core change |
+| ac4186ac | 2026-08-13 | Show a plus on collapsed series rows, not on expanded ones | N/A | desktop UI |
+| 6e4f4bb6 | 2026-08-13 | Add a script that seeds a demo library for manual icon testing | N/A | build/dev scripts |
+| 7c21fc6d | 2026-08-13 | Remove the demo library seeding script | N/A | build/dev scripts |
+| 99b52103 | 2026-08-13 | Badge Audible Plus titles on the Liberate stoplight icon | N/A | desktop UI |
+| c09a08b7 | 2026-08-13 | Test the Audible Plus badge and widen the WinForms Liberate column | N/A | desktop UI |
+| 69ab7f1c | 2026-08-13 | Mention Plus in the icon descriptor's cache-key remarks | N/A | desktop UI |
+| ee94c6f3 | 2026-08-13 | Separate the Plus badge from the stoplight with a knocked-out rim | N/A | Plus badge icon |
+| c5b7f836 | 2026-08-13 | Remove demo library files committed by mistake | N/A | removed stray demo files |
+| 71e2cbb2 | 2026-08-13 | Add a script that seeds a demo library for manual icon testing | N/A | build/dev scripts |
+| 2eb12a26 | 2026-08-13 | Let the Plus badge overlap the PDF instead of displacing it | N/A | Plus badge icon |
+| 3c35e63b | 2026-08-13 | Remove demo library files committed by mistake | N/A | removed stray demo files |
+| 325be98b | 2026-08-13 | Fix the solution filename in the dev getting-started guide | N/A | docs |
+| b6e0f4b6 | 2026-08-13 | Correct the claim that solution-level dotnet test fails on Linux | N/A | docs |
+| 12d499a9 | 2026-08-13 | Seed books absent from the last scan for unavailable-row testing | N/A | build/dev scripts |
+| 1652f637 | 2026-08-13 | test(cli): replace obsolete DataTestMethod with TestMethod | N/A | test-only, no core change |
+| 59066b71 | 2026-08-14 | feat(limit): add settings UI in both dialogs, throttling suggestion and tests | MISSING | Daily download limit settings UI + 'throttling suggestion' on licence denial quoting the 24 h download count. We have no daily limit (verified); our throttle handling is the 1 h per-account cooldown (`DownloadOrchestrator.kt` l.414/464, `throttleMessage` l.711) + 10-book auto cap. Port only if the daily limit is ported. |
+| b35276c7 | 2026-08-14 | fix(limit): let newly queued books withdraw a pending Cancel All | SUPERSEDED | Queue-wide cancelAllRequested flag tweak; flag removed entirely by 492d2e9a. |
+| f806af96 | 2026-08-14 | fix(queue): explain a multi-book download that queues nothing | N/A | desktop skip-reason messaging |
+| d52037c3 | 2026-08-14 | test(queue): cover backup requests that queue nothing | N/A | test-only, queue messaging |
+| 28e5ed3b | 2026-08-14 | test(cli): cover the per-run download limit | N/A | test-only, CLI run limit |
+| fe927370 | 2026-08-14 | docs: document the per-run download limit | N/A | docs |
+| 219abe01 | 2026-08-14 | fix(queue): let Liberate All Episodes report why it queued nothing | N/A | desktop skip-reason messaging |
+| 41de40e6 | 2026-08-14 | fix(queue): put the count before the guidance in the skip breakdown | N/A | desktop skip-reason messaging |
+| 2cceabb1 | 2026-08-14 | refactor(queue): trim the skip-reason breakdown | N/A | skip-reason refactor |
+| 5d2aad04 | 2026-08-16 | docs(faq): add entry about Audible Standard | N/A | docs |
+| bc69d6fc | 2026-08-16 | docs(faq): clarify Audible Standard after subscription ends | N/A | docs |
+| 4a200c68 | 2026-08-16 | chore: add tippfehlr to the contributors list | N/A | contributor list |
+| cacff3c7 | 2026-08-16 | Cover a garbled segments.gen in the search index recovery tests | N/A | Lucene index tests |
+| 87e2ea0a | 2026-08-16 | docs: cover both PDF fixes and the cost of dropping <id> from a template | N/A | docs |
+| b212c47c | 2026-08-16 | docs: correct how the wait applies to a title's PDF | N/A | docs |
+| 4409fb68 | 2026-08-16 | Make the lock conflict test deterministic on Windows | N/A | Lucene index tests |
+| 77bbc1b0 | 2026-08-16 | Treat a Windows sharing violation on write.lock as a lock conflict | N/A | Lucene index lock |
+| d7a6ef03 | 2026-08-16 | test(pdf): compare paths the way Libation produces them | N/A | test-only, no core change |
+| bb55fb40 | 2026-08-16 | Stop the filter box looping on dialogs when the search index is at fault | N/A | Lucene index recovery |
+| 6daaf33d | 2026-08-16 | docs: the PDF and log fixes ship in 13.7.10, not 13.7.9 | N/A | docs/test, reverted |
+| a297715b | 2026-08-16 | Revert "docs: the PDF and log fixes ship in 13.7.10, not 13.7.9" | N/A | revert of docs/test |
+| e90850f1 | 2026-06-21 | Fix thread-safety crash in setLiberatedVisibleMenuItem during parallel downloads | N/A | WinForms thread safety |
+| e11186da | 2026-08-12 | Review #1885: keep the machine-specific installer change out of the PR | N/A | build/dev scripts |
+| ad590326 | 2026-08-14 | Review #1885: cancel in-flight downloads on abort and disk full | DIVERGED | Cancel in-flight books on abort/disk-full (parallel queue). Android downloads sequentially and checks space per book before join/decrypt (`requireFreeSpace`, `DownloadOrchestrator.kt:155`; `explainFailure` ENOSPC l.179); a failed part ends that book. |
+| 5ca43895 | 2026-08-14 | Fix overlapping controls in the WinForms process queue panel | N/A | desktop UI |
+| 9383a045 | 2026-08-14 | Fill available slots when books are queued after the loop starts | N/A | parallel queue dispatch; sequential here |
+| e49f4105 | 2026-08-16 | Fix TrackedQueue notification and enumeration under concurrency | N/A | TrackedQueue concurrency; sequential here |
+| ac19e9e8 | 2026-08-16 | Make the daily download limit work with a concurrent queue | MISSING | Daily-limit gate semantics: checked as each book is about to start (queue keeps contents, limit changeable mid-run), deferred book is the one removed. Concurrency parts N/A (Android is sequential). Bundle with daily-limit port. |
+| 2b7214e3 | 2026-08-16 | Take a copy of the active books before applying the speed limit | N/A | parallel queue speed limit |
+| 524e1ced | 2026-08-16 | Credit SirBiggin and dmatlock171 as contributors | N/A | contributor list |
+| d7a794e5 | 2026-08-16 | Pin down TrackedQueue ordering and notifications under concurrency | N/A | test-only, TrackedQueue |
+| 381cf307 | 2026-08-16 | Stop the spinner's bound from overwriting the stored concurrency | N/A | concurrency spinner UI |
+| 14ec4804 | 2026-08-16 | feat(grid): set a title's PDF status without touching its audiobook | N/A | PDF status menu; no PDFs |
+| 383d768f | 2026-08-16 | Lay the queue settings out so they stop colliding | N/A | desktop UI |
+| 63778135 | 2026-08-16 | Stack Chardonnay's queue settings so Clear Finished fits | N/A | desktop UI |
+| e8d215e5 | 2026-08-17 | Point at Dinah.Core.WindowsDesktop 10.2.3.1 | N/A | dependency bump |
+| c11268c6 | 2026-08-17 | fix(test): clear CA1416 platform warnings on the unix file mode calls | N/A | test-only, no core change |
+| 1e2c9450 | 2026-08-17 | docs: name the PDF-only control that already existed | N/A | PDF menu doc comment |
+| 5beaad04 | 2026-08-17 | Run FileLiberator's tests serially | N/A | test-only, no core change |
+| b9aa51cd | 2026-08-17 | Widen the guard so it can see every exception it should | N/A | test-only, log-safety guard |
+| 2e49f0dd | 2026-08-17 | docs(faq): use ## for audible standard question | N/A | docs |
+| c827b9bb | 2026-08-18 | docs: correct the Smart App Control guidance | N/A | docs |
+| cc90740d | 2026-08-18 | docs: fix a garbled sentence in the cloud-sync section | N/A | docs |
+| 0efe50b5 | 2026-08-18 | Give Classic a one-line reason that fits its dialog | N/A | desktop upgrader copy |
+| bf9b8533 | 2026-08-18 | Seed books in the trash for manual testing | N/A | build/dev scripts |
+| b959d878 | 2026-08-18 | Offer a way forward when the library is empty | N/A | desktop empty-library UI |
+| bc297330 | 2026-08-18 | Add a script that seeds fake Audible accounts | N/A | build/dev scripts |
+| 2aa6d8c0 | 2026-08-18 | Record why demo accounts are identified by id, not a flag | N/A | build/dev scripts |
+| cb01b9b3 | 2026-08-18 | Keep pointing at the trash when the library itself is empty | N/A | desktop UI |
+| 955c5ca9 | 2026-08-19 | bugfix: show the trash line the first time the library goes empty | N/A | desktop UI |
+| d23b87d2 | 2026-08-19 | docs: AGENTS.md was wrong that WinForms cannot build on Linux | N/A | docs |
+| 0ca01c33 | 2026-08-19 | theme the new empty-state links and the status bar trash count | N/A | desktop UI |
+| 88243825 | 2026-08-19 | seed script: drop the search index so filters find the seeded books | N/A | build/dev scripts |
+| afd970c6 | 2026-08-19 | Update MSTest to 4.3.3 | N/A | test-only, no core change |
+| a60299ef | 2026-08-19 | fix(queue): wait on a title that needs only its PDF, like any other | N/A | PDF-only refusal wait; no PDFs, no per-title deferral |
+| cb8c1b3a | 2026-08-19 | docs: a PDF is the same license request as the audiobook | N/A | docs |
+| e9e56182 | 2026-08-20 | Stop abort and disk full from killing the queue loop | N/A | desktop queue loop/bad-book dialog |
+| b38e298d | 2026-08-20 | Deliver TrackedQueue notifications in mutation order | N/A | TrackedQueue notification order |
+| 0c66a2ed | 2026-08-20 | Drive TrackedQueue ordering through the posted path in tests | N/A | test-only, TrackedQueue |
+| 059b817b | 2026-08-20 | Give Chardonnay's queue spinners a row of their own | N/A | desktop UI |
+| 5d0ed3af | 2026-08-20 | Make auto-scroll mean the same thing in both UIs | N/A | queue auto-scroll UI |
+| d36369b3 | 2026-08-20 | Make Abort mean the run, and stop it taking the queue loop with it | N/A | desktop Abort semantics, parallel |
+| 84c6f6fe | 2026-08-20 | Scope cancelAllRequested to the run rather than to the drain | SUPERSEDED | Scope of cancelAllRequested; flag removed entirely by 492d2e9a. |
+| 1eddccbe | 2026-08-20 | Bound concurrency by the hard limit and say what the machine will do | DIVERGED | Parallel-download concurrency bound/hint. Android is sequential by design (verified); nothing to port. |
+| f816ccf3 | 2026-08-20 | Clear the review nits | N/A | queue review nits |
+| 8b166312 | 2026-08-20 | Pin down the dispatch loop with tests | N/A | test-only, dispatch loop |
+| 1f38ba8a | 2026-08-20 | Document parallel downloads | N/A | docs |
+| b6875591 | 2026-08-21 | Stop the dispatch tests measuring the CI runner instead of the loop | N/A | test-only, dispatch loop |
+| 492d2e9a | 2026-08-21 | Cancel the book, not the queue, at the daily download limit | MISSING | Daily-limit wait is per book: Cancel/Cancel All reaches a book parked at the limit like any active book; no queue-wide flag. Relevant only with the daily limit; bundle with that port. |
+| 03dab182 | 2026-08-24 | test fix: give the anchored evil-regex row an input that cannot beat the timeout | N/A | test-only, no core change |
+| 75f1d753 | 2026-08-24 | fix: counting the visible books can no longer close Libation | N/A | desktop UI |
+| 1839eebb | 2026-08-24 | feat: say so when the Books folder is there but cannot be read | PARTIAL | Libation refuses to queue when Books dir exists but can't be enumerated (pulled drive). Ours: scan side has it (`reconcile/DownloadFolder.kt` `open()` -> NOT_ACCESSIBLE/NO_PERMISSION aborts without changes), but downloads only check `canWrite()` at finalize (`DownloadOrchestrator.kt` `resolveBookTarget` ~l.736, copy ~l.1442), i.e. after the whole download+decrypt. Port: check the output dir (persisted permission + root answers) before enqueueing. |
+| edf0d325 | 2026-08-24 | docs: troubleshooting entry for a Books folder that returns I/O errors | N/A | docs |
+| df970299 | 2026-08-24 | test: stop asserting on path spelling, which differs on Windows | N/A | test-only, no core change |
+| c376af9a | 2026-08-24 | Stop two queue tests racing the notification they assert on | N/A | test-only, dispatch loop |
+| 326e48c6 | 2026-08-24 | Deliver queue notifications outside the lock a handler can block behind | N/A | TrackedQueue locking |
+| 5e1ac3f9 | 2026-08-24 | Keep the concurrency hint inside the width it has | N/A | concurrency hint UI |
+| 76e036fb | 2026-08-24 | Report the abort on the book the user answered for | N/A | desktop bad-book dialog, parallel |
+| bb593fe8 | 2026-08-24 | docs(queue): say what auto-scroll actually waits for | N/A | docs |
+| aecffc45 | 2026-08-24 | refactor(queue): name the pending helpers, and log a stray completion outside the lock | N/A | TrackedQueue refactor |
+| d4248200 | 2026-08-24 | fix(queue): report the books an enqueue added, and where they start | N/A | TrackedQueue Add event |
+| 7aecda42 | 2026-08-24 | revert: drop the searching-and-filtering note added with the index repair | N/A | docs |
+| 0489be03 | 2026-08-24 | fix: searching a field for a word that names another field | N/A | Lucene query sanitizer |
+| 0e6523e0 | 2026-08-24 | fix: a number is only zero-padded when the field it is compared against is | N/A | Lucene query sanitizer |
+| cad813e2 | 2026-08-24 | test: cover a book found through Hours, not just LengthInMinutes | N/A | Lucene tests |
+| 5c61ebd7 | 2026-08-24 | docs: how to tell a search keyword from the word, and a number from a title | N/A | Lucene docs |
+| 59ab3163 | 2026-08-24 | docs: rewrite the Lucene syntax guide around Libation's own fields | N/A | Lucene docs/tests |
+| bf017ac2 | 2026-08-24 | fix: restore the LibationWinForms build | N/A | desktop UI |
+| b1452dab | 2026-08-24 | ci: fail the Windows build when a publish fails | N/A | CI |
+| 1431fd73 | 2026-08-24 | test: cover a title made of digits and punctuation | N/A | Lucene tests |
+| 612ec05b | 2026-08-25 | Stop a download-only upgrade notice from starting an install | N/A | desktop upgrader |
+| 1ab18f5f | 2026-08-26 | Cover the startup paths that issue #2001 showed were untested | N/A | test-only, no core change |
+| c22efa2c | 2026-08-26 | Retrigger CI: Dinah.Core and Dinah.EntityFrameworkCore 10.2.6.1 are now on nuget.org | N/A | empty CI retrigger |
+| ebb1d9ff | 2026-08-26 | Retrigger CI: transient corrupted ref assembly on the macOS x64 runner | N/A | empty CI retrigger |
+| e1449c9b | 2026-08-26 | Document marketplaces in the docs and the tour | N/A | desktop UI |
+| 5f814a55 | 2026-08-26 | Update README.md | N/A | docs |
+| 129486ce | 2026-08-31 | Warn if accounts dialog is dirty when user attempts to close it. This includes editing items from the Marketplaces child-dialog | N/A | desktop UI |
+| a5a28c9d | 2026-09-05 | Replace ImageSharp dependency with SkiaSharp | N/A | desktop OS packaging |
+| bdf55009 | 2026-09-06 | Fix tests and warnings from new deps | N/A | test/dependency fixes |
+| cbbd8b79 | 2026-09-06 | Update docs per @MBurari 's fixes | N/A | docs |
+| e84a0a12 | 2026-09-06 | "Import library" | N/A | docs |
+| 331c07a0 | 2026-09-12 | incl CreativeMetrics contrib from #2039 | N/A | contributor list |
+| f5463bb0 | 2026-09-14 | fix unit tests | N/A | test-only, no core change |
+| 49082756 | 2026-09-14 | comment | N/A | test-only, no core change |
+| cc819b4b | 2026-09-14 | Fix Audiobookshelf PDF upload test setup | N/A | test-only, no core change |
+| 2b5d439d | 2026-09-16 | Address trash recovery and regression coverage review follow-ups | N/A | desktop trash UI |
+| 13014119 | 2026-09-29 | Update frequently-asked-questions.md (#2085) | N/A | docs |
+| e1c52d91 | 2026-10-26 | Bump docker/login-action from 4.6.0 to 4.7.0 (#2113) | N/A | CI |
+| f61bbe5b | 2026-10-26 | Fix Linux WebView login hang and User-Agent failure (#2106) (#2108) | N/A | Linux desktop WebView |
+| 4ff37cde | 2026-10-26 | Update tests | N/A | test-only, no core change |
+| ed9c2cc4 | 2026-10-26 | Fix macOS launch crash from SkiaSharp mismatch and harden crash handler (#2115) (#2116) | N/A | desktop UI |
+| f2bdd081 | 2026-10-27 | Add test to pin SkiaSharp version to 3.x | N/A | test-only, no core change |
+| 7f37f3a6 | 2026-10-27 | Lock SkiaSharp version range to [3.119.4, 4.0.0) and document CI compatibility test (#2115) (#2122) | N/A | desktop UI |
+| 2bf94052 | 2026-11-12 | Bump docker/login-action from 4.7.0 to 4.8.0 (#2142) | N/A | CI |
+| 61e6db59 | 2026-11-12 | CI: use pull_request_target in exempt-creators workflow so fork PRs can be labeled | N/A | CI |
+| 8cc9da4f | 2026-11-13 | Test unencrypted downloads against a truncating local server | PARTIAL | Test documents fix #2105: a download that ends early must fail and keep the partial. Server pipeline HAS it (`pipeline/download.rs` ~l.470 'connection closed early (x of y bytes)'). Android `download/persistent_manager.rs` `download_worker` returns Ok at stream end and the task is marked completed (~l.455) with no `bytes_downloaded == total_bytes` check; relies on hyper's IncompleteBody error only. Port the explicit length check. |
+| d66e4475 | 2026-11-13 | Docs: document pre-release downgrade LastDownloadedVersion fix in troubleshoot.md | N/A | docs |
+| cc75b348 | 2026-11-14 | Docker: don't move latest to pre-release images | N/A | CI |
+| e36ed857 | 2026-11-17 | fix(avalonia): pass bool x:True instead of string for NTFS preset CommandParameter (#2095) | N/A | desktop UI |
+| deb83d13 | 2026-11-18 | Explain audible:// sign-in links instead of ignoring them | DIVERGED | audible:// 'sign in with Audible username' link in Android sign-in page. We register as iPhone and have no pre-amazon (username) locales (grep pre-amazon/pre_amazon in rust-core: none); `LoginScreen.tsx` has no prefill script. Nothing to port unless username accounts are supported. |
+| 8ce9833c | 2026-11-18 | fix(ci): prevent Windows installer from bundling the release zip | N/A | build/dev scripts |
+| 4f7b7099 | 2026-12-02 | Keep '-' in Linux prerelease .deb/.rpm filenames (#2199) | N/A | build/dev scripts |
+| ff5cb375 | 2026-12-03 | CI: switch exempt-creators back to pull_request and skip fork PRs | N/A | CI |

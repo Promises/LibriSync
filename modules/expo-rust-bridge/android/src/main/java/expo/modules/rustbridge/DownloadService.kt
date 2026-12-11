@@ -57,6 +57,8 @@ class DownloadService : Service() {
         private const val EXTRA_WIFI_ONLY = "wifi_only"
         private const val EXTRA_PROVIDER = "provider"
         private const val EXTRA_OPTIONS_JSON = "options_json"
+        /** Set by background requesters (auto-download, server wants); absent = the user's. */
+        private const val EXTRA_AUTOMATIC = "automatic"
 
         /** How long a user-initiated enqueue waits to learn whether the download started. */
         private const val ENQUEUE_TIMEOUT_MS = 30_000L
@@ -105,7 +107,10 @@ class DownloadService : Service() {
         }
 
         /**
-         * Enqueue a book download from a direct user action.
+         * Enqueue a book download. [automatic]: auto-download asked, not the user; the
+         * orchestrator then keeps the title's refusal backoff and counts the licence request
+         * against the daily cap. It rides on the intent, so it reaches the licence request
+         * however long sequential mode holds the book.
          */
         fun enqueueBook(
             context: Context,
@@ -114,7 +119,8 @@ class DownloadService : Service() {
             asin: String,
             title: String,
             outputDirectory: String,
-            quality: String = "High"
+            quality: String = "High",
+            automatic: Boolean = false,
         ) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE_DOWNLOAD
@@ -124,6 +130,7 @@ class DownloadService : Service() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_OUTPUT_DIR, outputDirectory)
                 putExtra(EXTRA_QUALITY, quality)
+                putExtra(EXTRA_AUTOMATIC, automatic)
             }
 
             startUserInitiatedService(context, intent)
@@ -236,7 +243,8 @@ class DownloadService : Service() {
             title: String,
             author: String,
             outputDirectory: String,
-            optionsJson: String
+            optionsJson: String,
+            automatic: Boolean = false,
         ) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE_PROVIDER
@@ -247,6 +255,7 @@ class DownloadService : Service() {
                 putExtra(EXTRA_AUTHOR, author)
                 putExtra(EXTRA_OUTPUT_DIR, outputDirectory)
                 putExtra(EXTRA_OPTIONS_JSON, optionsJson)
+                putExtra(EXTRA_AUTOMATIC, automatic)
             }
 
             startUserInitiatedService(context, intent)
@@ -408,7 +417,7 @@ class DownloadService : Service() {
         if (downloadMode() == "sequential" && activeDownloads.isNotEmpty()) {
             pendingDownloads.add(Pending(asin, title, start))
             // Surface the queued book to the UI so it can't be re-selected.
-            StageProgressStore.update(asin, "queued", 0, 0, title)
+            StageProgressStore.update(asin, StageProgressStore.STAGE_QUEUED, 0, 0, title)
             Log.d(TAG, "Sequential mode: holding $asin (${pendingDownloads.size} pending)")
             refreshSummary()
             reportEnqueue(asin, EnqueueOutcome.Queued)
@@ -488,15 +497,12 @@ class DownloadService : Service() {
         val title = intent.getStringExtra(EXTRA_TITLE) ?: return
         val outputDir = intent.getStringExtra(EXTRA_OUTPUT_DIR) ?: return
         val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "High"
+        val automatic = intent.getBooleanExtra(EXTRA_AUTOMATIC, false)
 
         // Idempotent per book: manual and auto-download both route here, and an auto-download
         // check can re-run while a book is still in flight — a second enqueue would create two
         // Rust rows racing over the same cache file.
-        if (activeDownloads.containsKey(asin) || pendingDownloads.any { it.asin == asin }) {
-            Log.d(TAG, "Download already active or pending for $asin; ignoring duplicate enqueue")
-            reportEnqueue(asin, EnqueueOutcome.AlreadyActive)
-            return
-        }
+        if (handledAsDuplicate(asin, automatic)) return
 
         Log.d(TAG, "Enqueueing download via orchestrator: $asin - $title")
 
@@ -508,7 +514,7 @@ class DownloadService : Service() {
         // Use service scope to call suspend function
         serviceScope.launch {
             try {
-                orchestrator.enqueueBook(accountJson, asin, title, outputDir, quality)
+                orchestrator.enqueueBook(accountJson, asin, title, outputDir, quality, automatic)
                 Log.d(TAG, "Book enqueued successfully: $asin")
                 reportEnqueue(asin, EnqueueOutcome.Started)
             } catch (e: Exception) {
@@ -520,6 +526,32 @@ class DownloadService : Service() {
             }
         }
         }
+    }
+
+    /**
+     * A request for a book the service already has. Held in the sequential queue, or asked
+     * for automatically: nothing to do. Started and asked for by the user: if it is paused,
+     * resume it, so tapping Download on a paused book does what it says. True when handled.
+     */
+    private fun handledAsDuplicate(asin: String, automatic: Boolean): Boolean {
+        val held = pendingDownloads.any { it.asin == asin }
+        if (!held && !activeDownloads.containsKey(asin)) return false
+        if (held || automatic) {
+            Log.d(TAG, "Download already active or pending for $asin; ignoring duplicate enqueue")
+            reportEnqueue(asin, EnqueueOutcome.AlreadyActive)
+            return true
+        }
+        serviceScope.launch {
+            val resumed = try {
+                orchestrator.resumeIfPaused(asin)
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't resume $asin: ${e.message}")
+                false
+            }
+            Log.d(TAG, if (resumed) "Resumed the paused download of $asin" else "Download already active for $asin; ignoring duplicate enqueue")
+            reportEnqueue(asin, if (resumed) EnqueueOutcome.Started else EnqueueOutcome.AlreadyActive)
+        }
+        return true
     }
 
     private fun handlePauseTask(intent: Intent) {
@@ -621,14 +653,11 @@ class DownloadService : Service() {
         val author = intent.getStringExtra(EXTRA_AUTHOR) ?: ""
         val outputDir = intent.getStringExtra(EXTRA_OUTPUT_DIR) ?: return
         val optionsJson = intent.getStringExtra(EXTRA_OPTIONS_JSON) ?: "{}"
+        val automatic = intent.getBooleanExtra(EXTRA_AUTOMATIC, false)
 
         // Same idempotence guard as the Audible path: a duplicate enqueue would create
         // two Rust rows racing over the same cache file.
-        if (activeDownloads.containsKey(itemRef) || pendingDownloads.any { it.asin == itemRef }) {
-            Log.d(TAG, "Download already active or pending for $itemRef; ignoring duplicate enqueue")
-            reportEnqueue(itemRef, EnqueueOutcome.AlreadyActive)
-            return
-        }
+        if (handledAsDuplicate(itemRef, automatic)) return
 
         Log.d(TAG, "Enqueueing $provider download: $itemRef - $title")
 
@@ -638,7 +667,7 @@ class DownloadService : Service() {
 
             serviceScope.launch {
                 try {
-                    orchestrator.enqueueProviderBook(provider, accountJson, itemRef, title, outputDir, optionsJson)
+                    orchestrator.enqueueProviderBook(provider, accountJson, itemRef, title, outputDir, optionsJson, automatic)
                     Log.d(TAG, "$provider book enqueued successfully: $itemRef")
                     reportEnqueue(itemRef, EnqueueOutcome.Started)
                 } catch (e: Exception) {

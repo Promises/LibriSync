@@ -55,6 +55,114 @@ class DownloadOrchestrator(
         // Smaller than any real audiobook file or archive: a download this small is empty,
         // cut off almost at once, or an error page saved in the book's place.
         private const val MIN_DOWNLOAD_BYTES = 64 * 1024L
+
+        // Per-title licence refusals (see LicenceBackoff), keyed by account and ASIN, and the
+        // epoch-ms stamps of auto-download's licence requests (DailyDownloadCap).
+        private const val BACKOFF_PREFS_NAME = "licence_backoff_prefs"
+        private const val REFUSAL_KEY_PREFIX = "refusal|"
+        private const val PREF_AUTO_LICENCE_REQUESTS = "auto_licence_requests"
+        // The cap's check and its stamp are one step, or two parallel downloads could both
+        // take the last request of the day.
+        private val dailyCapLock = Any()
+
+        private fun backoffPrefs(context: Context): SharedPreferences =
+            context.getSharedPreferences(BACKOFF_PREFS_NAME, Context.MODE_PRIVATE)
+
+        private fun refusalKey(accountId: String, asin: String) = "$REFUSAL_KEY_PREFIX$accountId|$asin"
+
+        /** The account id inside an account JSON, or null when it has none. */
+        fun accountIdOf(accountJson: String?): String? = accountJson?.let {
+            runCatching { JSONObject(it).optString("account_id").takeIf(String::isNotBlank) }.getOrNull()
+        }
+
+        /**
+         * Remaining licence cooldown for [accountId] in ms after Audible throttled it, or 0.
+         * Read by AutoDownloadWorker so a throttled account doesn't start a run at all.
+         */
+        fun licenseCooldownRemainingMs(context: Context, accountId: String?): Long {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val until = prefs.getLong(throttleKeyFor(accountId), 0L)
+            return (until - System.currentTimeMillis()).coerceAtLeast(0L)
+        }
+
+        /**
+         * Forget [accountId]'s throttle cooldown and its titles' licence denials. Called when
+         * the account signs in again (upstream fb8b53cf; LibationScaffolding clears
+         * LicenseDenied records on re-registration too): the refusals belonged to the old
+         * registration. Returns whether a cooldown was in effect.
+         */
+        fun clearLicenseThrottle(context: Context, accountId: String): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            // A blank id is the shared key a cooldown falls back to without an account id.
+            val key = throttleKeyFor(accountId.takeIf { it.isNotBlank() })
+            val hadCooldown = prefs.getLong(key, 0L) > System.currentTimeMillis()
+            prefs.edit().remove(key).apply()
+            if (accountId.isBlank()) return hadCooldown
+
+            val backoff = backoffPrefs(context)
+            val prefix = "$REFUSAL_KEY_PREFIX$accountId|"
+            val denied = backoff.all.filter { (k, v) ->
+                k.startsWith(prefix) &&
+                    LicenceBackoff.decode(v as? String)?.kind == RefusalKind.LICENSE_DENIED
+            }.keys
+            if (denied.isNotEmpty()) {
+                val editor = backoff.edit()
+                denied.forEach { editor.remove(it) }
+                editor.apply()
+                Log.d(TAG, "Cleared ${denied.size} licence denial(s) for a re-signed-in account")
+            }
+            return hadCooldown
+        }
+
+        /**
+         * When [asin] may next be auto-downloaded for [accountId] (epoch ms), or null when it
+         * is not held back. Unreadable records count as none: bookkeeping must never be why a
+         * book doesn't download.
+         */
+        fun refusalRetryAfter(context: Context, accountId: String, asin: String, nowMs: Long): Long? {
+            val prefs = backoffPrefs(context)
+            val key = refusalKey(accountId, asin)
+            val stored = LicenceBackoff.decode(prefs.getString(key, null)) ?: return null
+            // A record from a clock that ran ahead is cut back to the cap, and stored so, or
+            // the cap would move along with the clock.
+            val entry = LicenceBackoff.clamped(stored, nowMs)
+            if (entry != stored) prefs.edit().putString(key, entry.encode()).apply()
+            return entry.takeIf { LicenceBackoff.isDeferred(it, nowMs) }?.retryAfterMs
+        }
+
+        /** `app_settings/daily_download_limit`: auto-download licence requests per 24 h, 0 = off. */
+        fun dailyDownloadLimit(context: Context): Int =
+            AppSettingValues.dailyDownloadLimit(
+                context.getSharedPreferences(AppSettingValues.PREFS, Context.MODE_PRIVATE)
+                    .all[AppSettingValues.DAILY_DOWNLOAD_LIMIT]
+            )
+
+        /** The daily cap as it stands at [nowMs]. */
+        fun dailyCapAllowance(context: Context, nowMs: Long): DailyDownloadCap.Allowance =
+            DailyDownloadCap.evaluate(dailyDownloadLimit(context), autoLicenceRequests(context), nowMs)
+
+        private fun autoLicenceRequests(context: Context): List<Long> =
+            DailyDownloadCap.decode(backoffPrefs(context).getString(PREF_AUTO_LICENCE_REQUESTS, null))
+
+        /**
+         * Take one of the day's auto-download licence requests, just before asking Audible:
+         * null when taken (and stamped), or the allowance that refused it. Counted here rather
+         * than when the book is queued, because a queued book may never ask (a duplicate, a
+         * cancel, a book held for hours in sequential mode) and only a request costs anything.
+         */
+        fun claimAutoLicenceRequest(context: Context, nowMs: Long): DailyDownloadCap.Allowance? =
+            synchronized(dailyCapLock) {
+                val requests = autoLicenceRequests(context)
+                val allowance = DailyDownloadCap.evaluate(dailyDownloadLimit(context), requests, nowMs)
+                if (!allowance.allowsAnother) return@synchronized allowance
+                backoffPrefs(context).edit()
+                    .putString(PREF_AUTO_LICENCE_REQUESTS, DailyDownloadCap.encode(DailyDownloadCap.record(requests, nowMs)))
+                    .apply()
+                null
+            }
+
+        private fun throttleKeyFor(accountId: String?): String =
+            if (accountId != null) "${PREF_LICENSE_THROTTLED_UNTIL}_$accountId" else PREF_LICENSE_THROTTLED_UNTIL
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -123,6 +231,9 @@ class DownloadOrchestrator(
      *
      * [folderChecked]: the caller has just run [requireUsableDownloadFolder] itself (before
      * its own network work), so the SAF queries aren't repeated.
+     *
+     * [automatic]: a background request (auto-download, server wants); it never resumes or
+     * replaces a paused task of the same book ([DuplicateRequest]).
      */
     suspend fun enqueuePlan(
         asin: String,
@@ -130,6 +241,7 @@ class DownloadOrchestrator(
         plan: DownloadPlan,
         outputDirectory: String,
         folderChecked: Boolean = false,
+        automatic: Boolean = false,
     ): String {
         if (plan.parts.isEmpty()) throw Exception("Empty download plan for $asin")
         if (plan.joinParts && plan.parts.any { it !is DownloadPart.PlainPart }) {
@@ -141,7 +253,7 @@ class DownloadOrchestrator(
         // Downloading it again: no longer a book the user marked not downloaded.
         UserClearedBooks.remove(context, asin)
         if (plan.chapters.isNotEmpty()) planChapters[asin] = plan.chapters
-        return enqueuePlanPart(asin, title, plan, 0, outputDirectory)
+        return enqueuePlanPart(asin, title, plan, 0, outputDirectory, automatic)
     }
 
     /**
@@ -227,7 +339,7 @@ class DownloadOrchestrator(
         if (e is InsufficientStorageException || e is IncompleteDownloadException) return raw
         val free = context.cacheDir.usableSpace
         return when {
-            raw.contains("ENOSPC") || raw.contains("No space left", ignoreCase = true) ->
+            indicatesDiskFull(raw) ->
                 "Ran out of storage while saving the book (${formatMb(free)} free). " +
                     "Free up some space and download again."
             raw.contains("ENOENT") && raw.contains(context.cacheDir.absolutePath) ->
@@ -238,6 +350,44 @@ class DownloadOrchestrator(
                 "$raw. Storage is nearly full (${formatMb(free)} free), which is the likely cause."
             else -> raw
         }
+    }
+
+    /**
+     * Disk-full text, ENOSPC's and a quota's (EDQUOT, "Disk quota exceeded": an adopted or
+     * work-profile volume can hit a quota with space left). Upstream b9490966.
+     */
+    private fun indicatesDiskFull(message: String): Boolean =
+        message.contains("ENOSPC") || message.contains("EDQUOT") ||
+            message.contains("No space left", ignoreCase = true) ||
+            message.contains("disk quota", ignoreCase = true) ||
+            message.contains("quota exceeded", ignoreCase = true) ||
+            message.contains("storage quota", ignoreCase = true)
+
+    /**
+     * The message for a failed licence request. An entitlement refusal of an Audible Plus
+     * catalogue title (`is_ayce`) says so (upstream b694e319): the membership may have lapsed,
+     * and heavy Plus use can make Audible refuse Plus titles for a day or two.
+     */
+    private fun explainLicenceFailure(asin: String, notEntitled: Boolean, error: String): String {
+        val raw = "License request failed: $error"
+        // [notEntitled] is the envelope's `not_entitled` flag (LicenseDenied { not_entitled }
+        // in Rust), so this doesn't depend on the refusal's wording.
+        if (!notEntitled || !isAudiblePlusTitle(asin)) return raw
+        return "Audible refused the licence for this Audible Plus title. Check that your " +
+            "membership is active and that the title plays in the Audible app. Heavy Plus " +
+            "use can also make Audible refuse Plus titles for a day or two; try again later."
+    }
+
+    /** Whether [asin] is an Audible Plus catalogue title (`Books.is_ayce`); false when unknown. */
+    private fun isAudiblePlusTitle(asin: String): Boolean = try {
+        val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("asin", asin)
+        }
+        val envelope = JSONObject(ExpoRustBridgeModule.nativeGetBookByAsin(params.toString()))
+        envelope.optBoolean("success") && envelope.optJSONObject("data")?.optBoolean("is_ayce") == true
+    } catch (e: Exception) {
+        false
     }
 
     /** The FFmpeg side files a join reads: the concat list and the chapter markers. */
@@ -299,6 +449,7 @@ class DownloadOrchestrator(
         plan: DownloadPlan,
         index: Int,
         outputDirectory: String,
+        automatic: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val part = plan.parts[index]
         val isLastPart = index == plan.parts.lastIndex
@@ -354,33 +505,77 @@ class DownloadOrchestrator(
             }
         }
 
-        // Enqueue the download in the Rust manager.
-        val enqueueParams = JSONObject().apply {
-            put("db_path", dbPath)
-            put("asin", asin)
-            put("title", title)
-            put("download_url", part.url)
-            put("total_bytes", 0)
-            put("download_path", encryptedPath)
-            // A completed task with an output path is what marks a book downloaded, and the
-            // raw download isn't the book: it still has to be joined/decrypted, validated
-            // and copied. Rust marks the task completed as soon as the bytes are in, so a
-            // cache path here showed the book as downloaded before any of that ran (and
-            // left it linked to a cache file if the app died). The finalize step writes
-            // the real path when the book is actually done.
-            put("output_path", "")
-            put("request_headers", JSONObject(part.headers))
+        // One writer per file. A second task for a file an active task is still fetching
+        // would, once it ran, truncate the finished book from under the first; the Rust
+        // manager only keeps the two from writing at the same time. Reuse the existing one.
+        var existing = findActiveTaskForFile(encryptedPath)
+        var existingId = existing?.optString("task_id")?.takeIf { it.isNotEmpty() }
+        if (existing != null && existingId != null) {
+            val status = existing.optString("status")
+            val action = DuplicateRequest.withFreshSource(status, monitoringJobs[asin]?.isActive == true, automatic)
+            Log.w(TAG, "$asin already has an active download of ${File(encryptedPath).name} " +
+                "(task $existingId, $status): $action")
+            when (action) {
+                // Watched already: the request that started it set up monitoring and any
+                // following parts, so there is nothing to add.
+                DuplicateRequest.Action.ALREADY_ACTIVE -> return@withContext existingId
+                DuplicateRequest.Action.RESUME -> {
+                    manuallyResumeDownload(asin, existingId)
+                    return@withContext existingId
+                }
+                DuplicateRequest.Action.REPLACE -> {
+                    // A paused task from before a restart: its URL may have expired since,
+                    // and resuming it would fail where this request's fresh one works. The
+                    // Rust manager can't re-point a task at a new URL, so the stale task (and
+                    // its partial file) goes, and the part starts again from this request.
+                    replaceStaleTask(asin, existingId)
+                    existing = null
+                    existingId = null
+                }
+                DuplicateRequest.Action.ADOPT, DuplicateRequest.Action.PROCEED -> Unit
+            }
         }
-        val parsedEnqueue = parseJsonResponse(ExpoRustBridgeModule.nativeEnqueueDownload(enqueueParams.toString()))
-        if (parsedEnqueue["success"] != true) {
-            throw Exception("Failed to enqueue: ${parsedEnqueue["error"]}")
+
+        // Decrypt with the keys stored for the bytes the task holds. For an adopted task
+        // those came with its own licence, not this request's.
+        val storedKey = existing?.optString("aaxc_key")?.takeIf { it.isNotEmpty() && it != "null" }
+        val adoptKeys = existingId != null && storedKey != null
+        val keyForTask = if (adoptKeys) storedKey.orEmpty() else aaxcKey
+        val ivForTask = if (adoptKeys) {
+            existing?.optString("aaxc_iv")?.takeIf { it != "null" }.orEmpty()
+        } else aaxcIv
+
+        val taskId = existingId ?: run {
+            // Enqueue the download in the Rust manager.
+            val enqueueParams = JSONObject().apply {
+                put("db_path", dbPath)
+                put("asin", asin)
+                put("title", title)
+                put("download_url", part.url)
+                put("total_bytes", 0)
+                put("download_path", encryptedPath)
+                // A completed task with an output path is what marks a book downloaded, and
+                // the raw download isn't the book: it still has to be joined/decrypted,
+                // validated and copied. Rust marks the task completed as soon as the bytes
+                // are in, so a cache path here showed the book as downloaded before any of
+                // that ran (and left it linked to a cache file if the app died). The
+                // finalize step writes the real path when the book is actually done.
+                put("output_path", "")
+                put("request_headers", JSONObject(part.headers))
+            }
+            val parsedEnqueue = parseJsonResponse(ExpoRustBridgeModule.nativeEnqueueDownload(enqueueParams.toString()))
+            if (parsedEnqueue["success"] != true) {
+                throw Exception("Failed to enqueue: ${parsedEnqueue["error"]}")
+            }
+            val newId = (parsedEnqueue["data"] as? Map<*, *>)?.get("task_id") as? String
+                ?: throw Exception("No task ID")
+
+            // Persist keys (AAXC) + output dir for the finalize/retry steps.
+            storeConversionKeysInDb(newId, aaxcKey, aaxcIv, outputDirectory)
+            newId
         }
-        val taskId = (parsedEnqueue["data"] as? Map<*, *>)?.get("task_id") as? String
-            ?: throw Exception("No task ID")
 
-        // Persist keys (AAXC) + output dir for the finalize/retry steps.
-        storeConversionKeysInDb(taskId, aaxcKey, aaxcIv, outputDirectory)
-
+        // A new task, or an active one nothing is watching (left from before a restart).
         startMonitoringDownload(
             taskId = taskId,
             asin = asin,
@@ -388,9 +583,9 @@ class DownloadOrchestrator(
             encryptedPath = encryptedPath,
             decryptedCachePath = decryptedCachePath,
             outputDirectory = outputDirectory,
-            aaxcKey = aaxcKey,
-            aaxcIv = aaxcIv,
-            totalBytes = 0,
+            aaxcKey = keyForTask,
+            aaxcIv = ivForTask,
+            totalBytes = existing?.optLong("total_bytes", 0L) ?: 0L,
             plainAudio = plainAudio,
             isFinalPart = isLastPart,
             joinedParts = joinedParts,
@@ -419,7 +614,7 @@ class DownloadOrchestrator(
                     return@launch
                 }
                 try {
-                    enqueuePlanPart(asin, title, plan, index + 1, outputDirectory)
+                    enqueuePlanPart(asin, title, plan, index + 1, outputDirectory, automatic)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -431,6 +626,65 @@ class DownloadOrchestrator(
             }
         }
         taskId
+    }
+
+    /**
+     * The queued, downloading or paused task writing [downloadPath], newest first, or null.
+     * A failed read is null: the Rust manager still refuses two concurrent writers.
+     */
+    private fun findActiveTaskForFile(downloadPath: String): JSONObject? =
+        newestDownloadingTask("download of $downloadPath") { it.optString("download_path") == downloadPath }
+
+    /** The queued, downloading or paused task of [asin] (any part), newest first, or null. */
+    private fun findActiveTaskForBook(asin: String): JSONObject? =
+        newestDownloadingTask("download of $asin") { it.optString("asin") == asin }
+
+    private fun newestDownloadingTask(what: String, matches: (JSONObject) -> Boolean): JSONObject? = try {
+        val params = JSONObject().apply { put("db_path", dbPath) }
+        val envelope = JSONObject(ExpoRustBridgeModule.nativeListDownloadTasks(params.toString()))
+        val tasks = envelope.optJSONObject("data")?.optJSONArray("tasks")
+        if (!envelope.optBoolean("success") || tasks == null) null
+        else (0 until tasks.length())
+            .mapNotNull { tasks.optJSONObject(it) }
+            .filter { matches(it) && it.optString("status") in setOf("queued", "downloading", "paused") }
+            .maxByOrNull { it.optString("created_at") }
+    } catch (e: Exception) {
+        Log.w(TAG, "Couldn't check for an active $what: ${e.message}")
+        null
+    }
+
+    /**
+     * Remove a stale task (and its partial file) so a fresh one can take its file. Throws
+     * when it can't be removed: two tasks for one file is what [findActiveTaskForFile]
+     * exists to prevent.
+     *
+     * With a Rust call that re-points a task at a new URL and headers, this would keep the
+     * bytes instead (resume revalidates them against the `.meta` sidecar anyway).
+     */
+    private fun replaceStaleTask(asin: String, taskId: String) {
+        val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("task_id", taskId)
+        }
+        val parsed = parseJsonResponse(ExpoRustBridgeModule.nativeCancelDownload(params.toString()))
+        if (parsed["success"] != true) {
+            throw Exception("Couldn't replace the paused download of $asin: ${parsed["error"]}")
+        }
+        clearManuallyPaused(asin)
+        Log.d(TAG, "Replaced paused task $taskId of $asin with one for a fresh download URL")
+    }
+
+    /**
+     * Resume [asin]'s paused download, as the notification's Resume does. Used when the user
+     * asks to download a book that is paused: true when a paused task was resumed. Only a
+     * watched task: one nothing monitors would download and never be decrypted or saved.
+     */
+    suspend fun resumeIfPaused(asin: String): Boolean {
+        if (monitoringJobs[asin]?.isActive != true) return false
+        val task = findActiveTaskForBook(asin) ?: return false
+        if (task.optString("status") != "paused") return false
+        val taskId = task.optString("task_id").takeIf { it.isNotEmpty() } ?: return false
+        return manuallyResumeDownload(asin, taskId)
     }
 
     /** The Rust task's current status, or null if it can't be read. */
@@ -459,8 +713,20 @@ class DownloadOrchestrator(
         title: String,
         outputDirectory: String,
         optionsJson: String = "{}",
+        automatic: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         Log.d(TAG, "Enqueueing $provider book: $itemRef - $title")
+
+        // Settled without a plan request when the book is already on its way, as for Audible.
+        findActiveTaskForBook(itemRef)?.let { existing ->
+            val existingId = existing.optString("task_id").takeIf { it.isNotEmpty() } ?: return@let
+            when (DuplicateRequest.beforeLicence(existing.optString("status"), monitoringJobs[itemRef]?.isActive == true, automatic)) {
+                DuplicateRequest.Action.ALREADY_ACTIVE -> return@withContext existingId
+                DuplicateRequest.Action.RESUME ->
+                    if (manuallyResumeDownload(itemRef, existingId)) return@withContext existingId
+                else -> Unit
+            }
+        }
 
         val cooldown = licenseCooldownRemainingMs(accountJson)
         if (cooldown > 0) {
@@ -492,7 +758,10 @@ class DownloadOrchestrator(
             clearLicenseThrottled(accountJson)
             val planJson = envelope.optJSONObject("data")
                 ?: throw Exception("No download plan returned for $itemRef")
-            enqueuePlan(itemRef, title, DownloadPlan.fromJson(planJson), outputDirectory, folderChecked = true)
+            enqueuePlan(
+                itemRef, title, DownloadPlan.fromJson(planJson), outputDirectory,
+                folderChecked = true, automatic = automatic,
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue $provider book", e)
             errorCallback?.invoke(itemRef, title, e.message ?: "Unknown error")
@@ -501,16 +770,48 @@ class DownloadOrchestrator(
     }
 
     /**
-     * Enqueue a book for download and conversion
+     * Enqueue a book for download and conversion.
+     *
+     * [automatic]: auto-download asked, not the user. Carried from the request itself (the
+     * download service's intent), so it can't go stale or be mistaken for another request.
+     * An automatic request keeps the title's refusal backoff, counts against the daily cap,
+     * and never resumes a paused download; one the user made clears the backoff first, as
+     * upstream does for an explicit request.
      */
     suspend fun enqueueBook(
         accountJson: String,
         asin: String,
         title: String,
         outputDirectory: String,
-        quality: String = "High"
+        quality: String = "High",
+        automatic: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
-        Log.d(TAG, "Enqueueing book: $asin - $title")
+        Log.d(TAG, "Enqueueing book: $asin - $title${if (automatic) " (auto-download)" else ""}")
+
+        // A book already on its way needs no licence: every licence request counts towards
+        // Audible's throttle, so settle what can be settled before asking for one.
+        val existing = findActiveTaskForBook(asin)
+        val existingId = existing?.optString("task_id")?.takeIf { it.isNotEmpty() }
+        if (existingId != null) {
+            val action = DuplicateRequest.beforeLicence(
+                existing.optString("status"), monitoringJobs[asin]?.isActive == true, automatic
+            )
+            when (action) {
+                DuplicateRequest.Action.ALREADY_ACTIVE -> {
+                    Log.d(TAG, "$asin is already downloading (task $existingId); not requesting a licence")
+                    return@withContext existingId
+                }
+                DuplicateRequest.Action.RESUME -> {
+                    Log.d(TAG, "$asin is paused (task $existingId); resuming it instead of requesting a licence")
+                    if (manuallyResumeDownload(asin, existingId)) return@withContext existingId
+                    // Couldn't resume: fall through to a fresh licence, which replaces it.
+                }
+                else -> Unit
+            }
+        }
+
+        val accountId = accountIdOf(accountJson)
+        if (accountId != null && DuplicateRequest.clearsRefusalBackoff(automatic)) clearRefusal(accountId, asin)
 
         // Don't ask for a licence Audible is currently refusing: auto-download would
         // otherwise retry every book in the library into the same refusal.
@@ -532,18 +833,36 @@ class DownloadOrchestrator(
                 put("accountJson", accountJson)
                 put("asin", asin)
                 put("quality", quality)
+                // With it, Rust refreshes the access token before the licence request (and
+                // saves the refresh) instead of sending an expired one.
+                put("dbPath", dbPath)
+            }
+
+            // The daily cap counts licence requests, so it is checked and stamped here, as
+            // the last thing before the request, and only for auto-download's.
+            if (DuplicateRequest.countsAgainstDailyCap(automatic)) {
+                val now = System.currentTimeMillis()
+                claimAutoLicenceRequest(context, now)?.let { refused ->
+                    throw Exception(DailyDownloadCap.limitMessage(refused, dailyDownloadLimit(context), now))
+                }
             }
 
             val licenseResult = ExpoRustBridgeModule.nativeGetDownloadLicense(licenseParams.toString())
             val parsedLicense = parseJsonResponse(licenseResult)
 
             if (parsedLicense["success"] != true) {
-                if (parsedLicense["error_code"] == "license_throttled") {
+                val errorCode = parsedLicense["error_code"] as? String
+                val error = parsedLicense["error"]?.toString().orEmpty()
+                if (errorCode == "license_throttled") {
                     recordLicenseThrottled(accountJson)
                 }
-                throw Exception("License request failed: ${parsedLicense["error"]}")
+                if (accountId != null) {
+                    LicenceBackoff.classify(errorCode, error)?.let { recordRefusal(accountId, asin, it, error) }
+                }
+                throw Exception(explainLicenceFailure(asin, parsedLicense["not_entitled"] == true, error))
             }
             clearLicenseThrottled(accountJson)
+            if (accountId != null) clearRefusal(accountId, asin)
 
             val licenseData = parsedLicense["data"] as? Map<*, *> ?: throw Exception("No license data")
             val downloadUrl = licenseData["download_url"] as? String ?: throw Exception("No download URL")
@@ -582,7 +901,7 @@ class DownloadOrchestrator(
             }
             enqueuePlan(
                 asin, title, DownloadPlan(listOf(part), embedMetadata = true), outputDirectory,
-                folderChecked = true,
+                folderChecked = true, automatic = automatic,
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue book", e)
@@ -760,11 +1079,33 @@ class DownloadOrchestrator(
      * Throttling is per Audible customer, so key the cooldown by account when the id is
      * available and fall back to a shared key when it isn't.
      */
-    private fun throttleKey(accountJson: String?): String {
-        val accountId = accountJson?.let {
-            runCatching { JSONObject(it).optString("account_id").takeIf(String::isNotBlank) }.getOrNull()
+    private fun throttleKey(accountJson: String?): String = throttleKeyFor(accountIdOf(accountJson))
+
+    /** Hold [asin] back from auto-download after a refusal of [kind], doubling the wait. */
+    private fun recordRefusal(accountId: String, asin: String, kind: RefusalKind, reason: String) {
+        try {
+            val prefs = backoffPrefs(context)
+            val key = refusalKey(accountId, asin)
+            val entry = LicenceBackoff.next(
+                LicenceBackoff.decode(prefs.getString(key, null)), kind, System.currentTimeMillis()
+            )
+            prefs.edit().putString(key, entry.encode()).apply()
+            val hours = (entry.retryAfterMs - entry.failedAtMs) / (60 * 60 * 1000L)
+            Log.w(TAG, "Not auto-downloading $asin again for $hours h ($kind, refusal ${entry.consecutiveFailures} in a row): $reason")
+        } catch (e: Exception) {
+            // Bookkeeping only: it must never be the reason a download fails.
+            Log.e(TAG, "Failed to record the licence refusal for $asin", e)
         }
-        return if (accountId != null) "${PREF_LICENSE_THROTTLED_UNTIL}_$accountId" else PREF_LICENSE_THROTTLED_UNTIL
+    }
+
+    /** Forget [asin]'s refusal record: its licence was granted, or the user asked for it. */
+    private fun clearRefusal(accountId: String, asin: String) {
+        val prefs = backoffPrefs(context)
+        val key = refusalKey(accountId, asin)
+        if (prefs.contains(key)) {
+            prefs.edit().remove(key).apply()
+            Log.d(TAG, "Cleared the licence refusal record for $asin")
+        }
     }
 
     /** The message shown while a cooldown is in effect. */
@@ -1711,7 +2052,12 @@ class DownloadOrchestrator(
     }
 
     /** What a probe of the decrypted file tells us: its own chapters, and its bitrate. */
-    private data class SourceInfo(val chapters: List<PlanChapter>, val bitrateK: Int)
+    private data class SourceInfo(
+        val chapters: List<PlanChapter>,
+        val bitrateK: Int,
+        /** The audio's length in ms, or null when the probe couldn't tell. */
+        val durationMs: Long? = null,
+    )
 
     /**
      * Probe the decrypted file for embedded chapters and audio bitrate. Both are
@@ -1732,11 +2078,12 @@ class DownloadOrchestrator(
             val chapters = ArrayList<PlanChapter>(chapterArray.length())
             for (i in 0 until chapterArray.length()) {
                 val c = chapterArray.optJSONObject(i) ?: continue
-                val start = (c.optString("start_time").toDoubleOrNull() ?: continue) * 1000.0
-                val end = (c.optString("end_time").toDoubleOrNull() ?: continue) * 1000.0
+                // Rounded as the server rounds them, so both split a book identically.
+                val start = ChapterSplit.secondsToMs(c.optString("start_time").toDoubleOrNull() ?: continue)
+                val end = ChapterSplit.secondsToMs(c.optString("end_time").toDoubleOrNull() ?: continue)
                 if (end <= start) continue
                 val chapterTitle = c.optJSONObject("tags")?.optString("title").orEmpty()
-                chapters.add(PlanChapter(chapterTitle, start.toLong(), end.toLong()))
+                chapters.add(PlanChapter(chapterTitle, start, end))
             }
 
             // Prefer the audio stream's bitrate; some containers only report it per-file.
@@ -1755,8 +2102,10 @@ class DownloadOrchestrator(
             // Audiobooks are typically 64 kbps mono; keep the source rate but never encode
             // absurdly high (pointless re-encode bloat) or low (audible damage).
             val bitrateK = ((bitrate ?: 0L) / 1000L).toInt().coerceIn(48, 128)
+            val durationMs = json.optJSONObject("format")?.optString("duration")?.toDoubleOrNull()
+                ?.takeIf { it > 0 }?.let(ChapterSplit::secondsToMs)
 
-            SourceInfo(chapters, bitrateK)
+            SourceInfo(chapters, bitrateK, durationMs)
         } catch (e: Exception) {
             Log.w(TAG, "Probe failed for $path: ${e.message}")
             SourceInfo(emptyList(), 64)
@@ -1901,8 +2250,10 @@ class DownloadOrchestrator(
         val source = File(decryptedCachePath)
         val probe = probeSource(decryptedCachePath)
         val fromPlan = planChapters[asin]?.takeIf { it.isNotEmpty() }
-        val chapters = fromPlan ?: probe.chapters
         val chapterSource = if (fromPlan != null) "provider plan" else "embedded markers"
+        // Chapters under 3 s merged into the next, the last one running to the end of the
+        // audio: the same list the server splits by (pipeline/chapters.rs).
+        val chapters = ChapterSplit.forSplit(fromPlan ?: probe.chapters, probe.durationMs)
 
         if (chapters.isEmpty()) {
             Log.w(TAG, "No chapter markers for $asin — saving as a single file instead")
@@ -2535,6 +2886,24 @@ class DownloadOrchestrator(
             }
             val encryptedPath = encryptedFile.absolutePath
 
+            // Only a whole download may be decrypted. A task that failed mid-download keeps
+            // its partial for a resume, and decrypting that would save a cut-off book.
+            // Unknown size (0) counts as incomplete: nothing shows the file is whole.
+            val totalBytes = taskObj.optLong("total_bytes", 0L)
+            val bytesDownloaded = taskObj.optLong("bytes_downloaded", 0L)
+            if (totalBytes <= 0L || bytesDownloaded != totalBytes || encryptedFile.length() < totalBytes) {
+                // A conversion retry can't fix this, so reset the task as for a missing file
+                // above: the library offers a fresh download instead of a retry that loops.
+                Log.e(
+                    TAG,
+                    "Not converting $asin: download incomplete " +
+                        "($bytesDownloaded of $totalBytes bytes recorded, ${encryptedFile.length()} on disk) " +
+                        "- resetting for re-download"
+                )
+                updateTaskStatusInDb(taskId, "cancelled")
+                return@withContext false
+            }
+
             // Delete any corrupt decrypted file from previous attempt
             File(decryptedCachePath).delete()
 
@@ -2649,10 +3018,14 @@ class DownloadOrchestrator(
 
                 mapOf("success" to true, "data" to dataMap)
             } else {
+                // The classification Rust attaches: `error_code`, and on a licence refusal its
+                // `not_entitled` / `throttled` flags (jni_bridge `error_response_coded`).
                 mapOf(
                     "success" to false,
                     "error" to json.getString("error"),
-                    "error_code" to json.opt("error_code").takeIf { it != JSONObject.NULL }
+                    "error_code" to json.opt("error_code").takeIf { it != JSONObject.NULL },
+                    "not_entitled" to json.optBoolean("not_entitled", false),
+                    "throttled" to json.optBoolean("throttled", false),
                 )
             }
         } catch (e: Exception) {

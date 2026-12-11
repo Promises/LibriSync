@@ -66,6 +66,8 @@ class DownloadWorker(
                 put("accountJson", accountJson)
                 put("asin", asin)
                 put("quality", quality)
+                // Refresh the token before the licence request (and save it) when needed.
+                put("dbPath", manager.getDbPath())
             }
 
             val licenseResult = ExpoRustBridgeModule.nativeGetDownloadLicense(licenseParams.toString())

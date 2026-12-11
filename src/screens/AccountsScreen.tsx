@@ -463,7 +463,13 @@ export default function AccountsScreen({ navigation }: any) {
               {!!selected && (
                 <>
                   {!!Details && (
-                    <Details account={selected} onAccountUpdated={handleAccountUpdated} />
+                    // Keyed so one account's in-flight work (a marketplace check) can't
+                    // land on the next one selected.
+                    <Details
+                      key={selected.account_id}
+                      account={selected}
+                      onAccountUpdated={handleAccountUpdated}
+                    />
                   )}
 
                   <View style={styles.card}>

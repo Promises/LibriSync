@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, Alert } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import Button from './Button';
+import MarketplacesCard from './MarketplacesCard';
 import { useStyles } from '../hooks/useStyles';
 import { useTheme } from '../styles/theme';
 import type { Theme } from '../hooks/useStyles';
@@ -29,8 +30,9 @@ function formatTimeRemaining(seconds: number): string {
 }
 
 /**
- * The cards only Audible has: customer name, live connection check, region, and
- * the expiring access token with a manual refresh.
+ * The cards only Audible has: customer name, live connection check, region, the
+ * other marketplaces its library sync reads, and the expiring access token with a
+ * manual refresh.
  *
  * Owns its own state keyed off `account` so the unified Accounts screen can just
  * render it for whichever account is selected without knowing any of this.
@@ -182,6 +184,11 @@ export default function AudibleAccountDetails({ account, onAccountUpdated }: Pro
         <Text style={styles.label}>Region</Text>
         <Text style={styles.value}>{formatAudibleAccountRegion(account)}</Text>
       </View>
+
+      {/* The demo account has no Audible sign-in to check other marketplaces with. */}
+      {!isDemoAccount(account) && (
+        <MarketplacesCard account={account} onAccountUpdated={onAccountUpdated} />
+      )}
 
       {!!tokenExpiry && (
         <View style={styles.card}>

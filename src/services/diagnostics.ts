@@ -13,7 +13,7 @@
 import { File, Paths } from 'expo-file-system';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
-import type { SyncStats } from '../../modules/expo-rust-bridge';
+import type { SyncPageReport, SyncStats } from '../../modules/expo-rust-bridge';
 
 const REPORT_FILE_NAME = 'last-sync-report.txt';
 /** Keep the clipboard payload sane: the head of a long error or note list is enough. */
@@ -58,10 +58,33 @@ export function formatSyncReport(label: string, stats: SyncStats): string {
   if (pages.length > 0) {
     const skipped = pages.filter((p) => p.error);
     lines.push(`Pages fetched:      ${pages.length}${skipped.length ? ` (${skipped.length} skipped)` : ''}`);
+
+    // An Audible account that scans several marketplaces reads each one's pages from 1,
+    // and so does every account in a Sync All, so the trail is split per account and
+    // store: one summary line each, and a store column.
+    const stores = storesOf(pages);
+    const multiStore = stores.length > 1 || stores.some((store) => !!store.code);
+    const storeWidth = Math.max('Store'.length, ...stores.map((store) => storeLabel(store).length)) + 2;
+    if (multiStore) {
+      lines.push('');
+      lines.push(`${'Store'.padEnd(storeWidth)}Pages  Items  Added  Updated  Skipped`);
+      for (const store of stores) {
+        lines.push(
+          storeLabel(store).padEnd(storeWidth) +
+          String(store.pages.length).padEnd(7) +
+          String(sum(store.pages, (p) => p.items)).padEnd(7) +
+          String(sum(store.pages, (p) => p.added)).padEnd(7) +
+          String(sum(store.pages, (p) => p.updated)).padEnd(9) +
+          String(store.pages.filter((p) => p.error).length)
+        );
+      }
+    }
+
     lines.push('');
-    lines.push('Page  Items  Added  Updated  Failed  Tries  Time');
+    lines.push(`${multiStore ? 'Store'.padEnd(storeWidth) : ''}Page  Items  Added  Updated  Failed  Tries  Time`);
     for (const page of pages) {
       const row =
+        (multiStore ? storeLabel({ account: page.account, code: page.marketplace }).padEnd(storeWidth) : '') +
         String(page.page).padEnd(6) +
         String(page.items).padEnd(7) +
         String(page.added).padEnd(7) +
@@ -73,16 +96,16 @@ export function formatSyncReport(label: string, stats: SyncStats): string {
     }
 
     // The shape of the page trail is the diagnosis: a short page followed by the end of
-    // pagination is what a truncated library looks like from the inside.
-    const last = pages[pages.length - 1];
-    const full = pages.filter((p) => !p.error && p.items > 0);
-    const pageSize = full.length > 0 ? Math.max(...full.map((p) => p.items)) : 0;
-    if (last && !last.error && last.items > 0 && pageSize > 0 && last.items === pageSize) {
-      lines.push('');
-      lines.push(
-        'NOTE: the last page was full, so pagination may have stopped early rather than ' +
-        'at the end of the library.'
-      );
+    // pagination is what a truncated library looks like from the inside. Each store
+    // paginates on its own, so each is judged on its own pages.
+    for (const store of stores) {
+      if (lastPageWasFull(store.pages)) {
+        lines.push('');
+        lines.push(
+          `NOTE: the last page${multiStore ? ` of ${storeLabel(store)}` : ''} was full, so ` +
+          'pagination may have stopped early rather than at the end of the library.'
+        );
+      }
     }
   }
 
@@ -91,6 +114,52 @@ export function formatSyncReport(label: string, stats: SyncStats): string {
   appendNumberedList(lines, 'Notes', stats.notes ?? []);
 
   return lines.join('\n');
+}
+
+interface StoreKey {
+  /** The account, when the report spans several (Sync All). */
+  account?: string;
+  /** The marketplace, for an Audible account that scans more than one. */
+  code?: string;
+}
+
+interface StorePages extends StoreKey {
+  pages: SyncPageReport[];
+}
+
+/**
+ * The page trail grouped by account and store, in the order they were read. Keyed on
+ * both, so two accounts' "US" in one Sync All stay apart.
+ */
+function storesOf(pages: SyncPageReport[]): StorePages[] {
+  const stores: StorePages[] = [];
+  for (const page of pages) {
+    let store = stores.find(
+      (candidate) => candidate.account === page.account && candidate.code === page.marketplace,
+    );
+    if (!store) {
+      store = { account: page.account, code: page.marketplace, pages: [] };
+      stores.push(store);
+    }
+    store.pages.push(page);
+  }
+  return stores;
+}
+
+function storeLabel({ account, code }: StoreKey): string {
+  const parts = [account, code?.toUpperCase()].filter((part): part is string => !!part);
+  return parts.length > 0 ? parts.join(' ') : '-';
+}
+
+function sum(pages: SyncPageReport[], value: (page: SyncPageReport) => number): number {
+  return pages.reduce((total, page) => total + value(page), 0);
+}
+
+function lastPageWasFull(pages: SyncPageReport[]): boolean {
+  const last = pages[pages.length - 1];
+  const full = pages.filter((p) => !p.error && p.items > 0);
+  const pageSize = full.length > 0 ? Math.max(...full.map((p) => p.items)) : 0;
+  return !!last && !last.error && last.items > 0 && pageSize > 0 && last.items === pageSize;
 }
 
 function appendNumberedList(lines: string[], heading: string, items: string[]): void {

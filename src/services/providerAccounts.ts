@@ -176,7 +176,9 @@ export async function syncAllProviderAccounts(
       // Tag each line with its account: a mixed report is unreadable otherwise.
       totals.errors.push(...stats.errors.map((error) => `${name}: ${error}`));
       totals.notes!.push(...(stats.notes ?? []).map((note) => `${name}: ${note}`));
-      totals.pages!.push(...(stats.pages ?? []));
+      // Each account's pages restart at 1 (per marketplace, for Audible): tag them so
+      // the report keeps two accounts' trails apart.
+      totals.pages!.push(...(stats.pages ?? []).map((page) => ({ ...page, account: name })));
       if (stats.absent_skipped) skippedChecks.push(`${name}: ${stats.absent_skipped}`);
     } catch (error) {
       console.error(`[providerAccounts] Sync failed for ${account.account_id}:`, error);

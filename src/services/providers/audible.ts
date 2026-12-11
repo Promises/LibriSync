@@ -88,9 +88,28 @@ export function getLocaleCode(account: Account | null): string {
   return getAccountLocale(account)?.country_code || '';
 }
 
+/**
+ * The other marketplaces an Audible account's library sync also reads (lowercase
+ * country codes), without its own.
+ */
+export function getAdditionalMarketplaces(account: Account | null): string[] {
+  const home = getLocaleCode(account).toLowerCase();
+  return (account?.additional_marketplaces ?? [])
+    .map((code) => code.toLowerCase())
+    .filter((code, index, all) => !!code && code !== home && all.indexOf(code) === index);
+}
+
+/**
+ * The account's region: "United States (US)", or every marketplace its sync reads as
+ * codes, home first ("US + UK"), when it scans more than its own.
+ */
 export function formatAudibleAccountRegion(account: Account): string {
   const locale = getAccountLocale(account);
   const countryCode = locale?.country_code || '';
+  const extras = getAdditionalMarketplaces(account);
+  if (extras.length > 0) {
+    return [countryCode || '?', ...extras].map((code) => code.toUpperCase()).join(' + ');
+  }
   const countrySuffix = countryCode ? ` (${countryCode.toUpperCase()})` : '';
 
   return `${locale?.name || countryCode.toUpperCase() || 'Unknown Region'}${countrySuffix}`;

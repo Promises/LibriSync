@@ -138,6 +138,7 @@ async fn chirp_book_through_the_pipeline() {
         dest_dir: root.join("library").join(&product_id),
         file_stem: book.title.clone(),
         write_sidecars: true,
+        supplement: Default::default(),
     };
 
     let started = Instant::now();

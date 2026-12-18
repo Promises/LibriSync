@@ -354,7 +354,7 @@ impl Provider for LibrofmProvider {
                 embed_metadata: false,
                 chapters: Self::chapters_from(&manifest.tracks),
                 join_parts: false,
-                licence_throttled: false, acr: None, locale: None,
+                licence_throttled: false, acr: None, locale: None, supplement: None,
                 chapters_from: ChaptersFrom::Unspecified,
             });
         }
@@ -382,7 +382,7 @@ impl Provider for LibrofmProvider {
             embed_metadata: false,
             chapters: Vec::new(),
             join_parts: false,
-            licence_throttled: false, acr: None, locale: None,
+            licence_throttled: false, acr: None, locale: None, supplement: None,
             chapters_from: ChaptersFrom::Unspecified,
         })
     }

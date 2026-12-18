@@ -24,15 +24,16 @@ same from `33be801` in AudibleApi) is the new range. Triage only that.
 
 - **N/A** — doesn't apply to our architecture: desktop UI, .NET/EF/Serilog plumbing,
   installers, upgrader, docs site, CI, CLI-only, Lucene search, token-at-rest encryption of
-  desktop files, parallel process queue, PDFs (PDF download not implemented — owner
-  decision pending), Widevine (deferred).
+  desktop files, parallel process queue, the desktop's PDF menus and CLI PDF verbs,
+  Widevine (deferred).
 - **HAVE** — we do the equivalent (evidence cited).
 - **MISSING** / **PARTIAL** — applies to us; open port work.
 - **DIVERGED** — deliberately different. The big ones: iPhone 4.60 registration instead of
   upstream's Android default; fixed naming presets (app) and a `{token}` template (server)
   instead of Libation's naming-template language; our own `LIBRISYNC_*` identity tags;
   server-side Audiobookshelf hand-off instead of ABS upload; sequential Android downloads;
-  the bundled SQLite 3.44 (no sqlx bump).
+  the bundled SQLite 3.44 (no sqlx bump); PDF supplements in rust-core's pipeline and the
+  server only, not the Android app (owner decision 2026-12-18).
 - **SUPERSEDED** — replaced later in the range; judged by what's in the target commit.
 
 ## Totals
@@ -41,12 +42,12 @@ same from `33be801` in AudibleApi) is the new range. Triage only that.
 |---|---|---|---|---|---|---|---|
 | AudibleUtilities | 82 | 55 | 23 | 0 | 1 | 3 | 0 |
 | AudibleApi | 81 | 64 | 10 | 0 | 0 | 6 | 1 |
-| AaxDecrypter / FileLiberator | 71 | 41 | 18 | 0 | 1 | 11 | 0 |
-| DtoImporter / DataLayer / ApplicationServices | 64 | 52 | 10 | 0 | 1 | 1 | 0 |
+| AaxDecrypter / FileLiberator | 71 | 35 | 18 | 0 | 1 | 17 | 0 |
+| DtoImporter / DataLayer / ApplicationServices | 64 | 51 | 10 | 0 | 1 | 2 | 0 |
 | FileManager / LibationFileManager | 125 | 98 | 9 | 0 | 0 | 17 | 1 |
-| AppScaffolding / LibationCli / repo infra | 171 | 169 | 2 | 0 | 0 | 0 | 0 |
-| Desktop UI / tests / docs paths only | 366 | 352 | 9 | 0 | 0 | 3 | 2 |
-| **Total** | **960** | **831** | **81** | **0** | **3** | **41** | **4** |
+| AppScaffolding / LibationCli / repo infra | 171 | 168 | 2 | 0 | 0 | 1 | 0 |
+| Desktop UI / tests / docs paths only | 366 | 351 | 9 | 0 | 0 | 4 | 2 |
+| **Total** | **960** | **822** | **81** | **0** | **3** | **50** | **4** |
 
 At `92f7543` the totals were 840 / 20 / 24 / 30 / 42 / 4; at `931f95d` 835 / 75 / 1 / 2 /
 43 / 4. Counted mechanically from the per-commit tables against the batch lists; every sha
@@ -64,6 +65,11 @@ reason, current lines).
 Batches were assigned by the first matching directory in the order above, so each commit
 appears exactly once. The "UI only" batch was still read for behaviour (process-queue logic,
 tests that document core fixes).
+
+Nine N/A rows became DIVERGED on 2026-12-18 when PDF supplements were ported to rust-core's
+pipeline and the server only (owner decision; the Android app stays without): 54485c08,
+537f53d8, e97c6825, a922cfdf, 8fd3b918, cd8f3df9, 870b596d (FileLiberator / CLI),
+fa30c104 (DataLayer), a60299ef (UI). Each row says what the core and server do.
 
 Five N/A rows changed on re-check, all because of later owner decisions, not triage errors:
 6ca78b04 (case-insensitive ids), 336a01db, d926b8b9, 9c51b695 (multi-marketplace) are now
@@ -96,7 +102,7 @@ for server users) and disputed 20-odd ledger rows. `b2af6a2` (rust-core), `ff7c5
 | 8 | Background workers serve only the first Audible account (Medium) | Fixed `ff7c527` |
 | 9 | Sable / `acr:null`: primary error lost, no deferral, no explanation (Medium-Low) | Fixed `b2af6a2` + `ff7c527`. Server: the branch's `classify` (`src/executor.rs:63-70`) maps `license_asset_unavailable` to `Other`, so no title backoff there: **open** |
 | 10 | Strict catalogue parsing drops episodes and blames Audible (Low–Medium) | Fixed `b2af6a2` |
-| 11 | PDF supplements never downloaded (Low–Medium) | **Open**: PDF download not implemented — owner decision pending |
+| 11 | PDF supplements never downloaded (Low–Medium) | Ported 2026-12-18 to rust-core's pipeline + the server branch (opt-in; licence `pdf_url` carried on `DownloadPlan.supplement`, `%PDF` check, PDF back-fill). Android app: not wired by owner decision. **Unverified live** |
 | 12 | Re-registering loses extra marketplaces; UI contradicts itself (Low–Medium) | Fixed `c88f112` (in-place Sign In Again; banner and licence text agree) |
 | 13 | No re-registration state for a 401 that survives a refresh (Low–Medium) | Fixed `ff7c527` (three runs in a row, by `http_status`) + `b2af6a2` (`http_status` in JNI envelopes) |
 | 14 | Short 206 costs a backoff; missing total accepted (Low) | Fixed `b2af6a2` (missing total still accepted when no size is known anywhere, i.e. non-Audible stores) |
@@ -173,11 +179,10 @@ but the ledger's evidence described the code *before* them; they are counted her
   so it never fetches the licensed version's content metadata (keeps the file's embedded
   chapters) and writes no `AUDIBLE_ACR` / `AUDIBLE_LOCALE`. Both close when Audible moves
   onto `enqueueProviderBook` and the core plan.
-- **PDF supplements** (audit #11; 54485c08, e97c6825 and the other PDF rows): PDF download
-  not implemented — owner decision pending. If wanted: carry `pdf_url` from the
-  audiobook's own licence (no second licence request), save beside the book after a `%PDF`
-  check, record "no supplement" instead of retrying. `pdf_url`/`pdf_status` are already
-  synced correctly (f0d34409).
+- **PDF supplements, live check** (audit #11): ported to the pipeline and the server
+  (rows above, DIVERGED: no Android). Not yet seen against a real Audible title: that the
+  granted licence's `pdf_url` is fetchable without headers and starts with `%PDF`, how long
+  it stays valid after a long decrypt, and that Audiobookshelf shows it with the book.
 - **The running server has none of this round** (audit #1): see *Known follow-ups* for the
   pin-bump steps. Rows marked "server: pending pin bump" stay open for server users until
   that release.
@@ -491,11 +496,11 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 824ff10d | 2026-08-16 | fix(download): stop asking Audible for a license it just refused | HAVE | Server: `pacing.rs`, `executor.rs`. Android (4b310a3): per-title `LicenceBackoff` (`AutoDownloadPolicy.kt:26-35`): denied 1 d→30 d, asset unavailable 6 h→7 d (now actually classified, ff7c527, `:67`), service interruption 1 h→12 h; a manual request clears it |
 | 854cb280 | 2026-08-16 | test: cover the retry backoff, the store and the failure classifier | HAVE | Android backoff doubles a step at a time up to its cap, overflow-safe (`AutoDownloadPolicy.kt:40-45`), tested in `AutoDownloadPolicyTest.kt`; server pacing.rs:376-381 |
 | 17871549 | 2026-08-16 | refactor: keep the deferral gating and its messaging in one place each | N/A | Refactor of 824ff10d, no behaviour change |
-| 54485c08 | 2026-08-16 | fix(pdf): save a PDF with its book instead of loose in the Books directory | N/A | PDF download not implemented — owner decision pending (save a PDF with its book) |
-| 8fd3b918 | 2026-08-16 | fix(cli): do not fetch the PDF of a title Audible just refused | N/A | PDF download not implemented — owner decision pending (plus CLI) |
+| 54485c08 | 2026-08-16 | fix(pdf): save a PDF with its book instead of loose in the Books directory | DIVERGED | Pipeline: `<file stem>.pdf` in the book's own folder (`pipeline/supplement.rs:67`); server back-fill saves into the folder `downloads` records, named after the audio file on disk (`librisync-server/src/queue/worker.rs` `stem_on_disk`). Android app: not wired (owner decision 2026-12-18: server only) |
+| 8fd3b918 | 2026-08-16 | fix(cli): do not fetch the PDF of a title Audible just refused | DIVERGED | Server: PDF back-fill skips titles in backoff (`librisync-server/src/backfill.rs:101`, `queue::enqueue_supplement`), a PDF-only refusal backs the title off like a book's; a folder that is gone fails before any licence. The empty-folder cleanup is moot: the folder is never created for a PDF (`pipeline/supplement.rs:159`). Android app: not wired (owner decision 2026-12-18: server only) |
 | 6a6e1ce3 | 2026-08-16 | fix(metadata): keep a title's metadata when Audible's catalog has none | DIVERGED | We don't fetch the catalog product at download time; sidecars are built from the DB (pipeline/sidecars.rs, exec.rs:887-897) |
-| 537f53d8 | 2026-08-16 | fix(pdf): do not save a non-PDF response as a title's PDF | N/A | PDF download not implemented — owner decision pending (the audio equivalent exists: error-page sniffing in `pipeline/sniff.rs`) |
-| e97c6825 | 2026-08-19 | fix(pdf): fetch a supplement from the license the audiobook download already has | N/A | PDF download not implemented — owner decision pending (a PDF would reuse the audiobook's licence `pdf_url` (dropped today by `DownloadLicense`)) |
+| 537f53d8 | 2026-08-16 | fix(pdf): do not save a non-PDF response as a title's PDF | DIVERGED | Pipeline: only a body starting `%PDF` (after a BOM) is kept, checked before anything is written; an HTML/JSON body fails the PDF only as `FailureKind::NotPdf`, which the server doesn't retry (`pipeline/supplement.rs:225`). Stricter than upstream: a non-PDF supplement (ZIP) is not saved either, and the fetch is capped (256 MB, 10 min). Android app: not wired (owner decision 2026-12-18: server only) |
+| e97c6825 | 2026-08-19 | fix(pdf): fetch a supplement from the license the audiobook download already has | DIVERGED | `DownloadLicense.pdf_url` (`api/license.rs:319`, from `ContentLicense.pdf_url` `:288`) → `DownloadPlan.supplement` (`providers/audible.rs:111`): no second licence. A PDF-only plan (`{"supplement_only":true}`, `providers/audible.rs:370`, `AudibleClient::supplement_url` `api/license.rs:1401`) is one plain licence request (retried as Mpeg for an MPEG-only title, as the book licence is), no AAX fallback. No licence (AAX fallback) → `SupplementOutcome::NoLicence`, nothing recorded (server). Diverged: no retry with a fresh licence when the carried link fails (recorded `failed`; server back-fill fetches it later). Android app: not wired (owner decision 2026-12-18: server only) |
 | f870612f | 2026-08-24 | Rename the 'Not Downloaded' status label to 'Download Pending' | N/A | UI label |
 | 272241be | 2026-08-26 | fix(metadata): flatten Audible's HTML description before writing it to a tag | HAVE | Descriptions are plain text from import (bc72aad3 row), so both engines' `description`/`comment` tags, `desc.txt` and the OPF get text |
 | 5ff1a4f8 | 2026-08-26 | fix(metadata): replace Audible's placeholder 01-Jan-2000 release date | HAVE | Both engines write the catalogue year when known: `pipeline/args.rs:150`, `:191`; `DownloadOrchestrator.kt:1849-1853` (year only, not rldt) |
@@ -503,9 +508,9 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 4cd78478 | 2026-08-30 | avoid infinite retry loops | HAVE | Shared `RetryPolicy` (`pipeline/download.rs:64`): gives up after `max_attempts` with no bytes gained, backoff capped; both engines since 20cd5a6. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) (the running server's pin 1b27c56 still has the infinite retry) |
 | 336a01db | 2026-09-02 | Request download licenses from the marketplace the book was scanned from, not only the account's home store. | HAVE | 1dee710: `BookAccounts.marketplace` (migration 15) and `AudibleClient::for_book` (`api/client.rs:530`; `providers/audible.rs:353`) request the licence from the book's store. App/core HAVE; server: pending pin bump (branch feat/core-parity-14x) |
 | 82fb235d | 2026-09-02 | Drop the ApiExtendedFunc test hook. Pass the book's marketplace straight to CreateAsync. | N/A | Refactor of 336a01db |
-| a922cfdf | 2026-09-05 | Add option to overwrite existing files in DownloadPdf | N/A | PDF download not implemented — owner decision pending (overwrite option) |
+| a922cfdf | 2026-09-05 | Add option to overwrite existing files in DownloadPdf | DIVERGED | `SupplementOptions.overwrite` (`pipeline/mod.rs:158`). Off keeps a valid PDF already there and fetches nothing, where upstream writes a numbered copy (one book per folder here; a copy would show twice in Audiobookshelf). The server never overwrites. Android app: not wired (owner decision 2026-12-18: server only) |
 | 44cae690 | 2026-09-14 | Experiment: RequestNextByteRangeAsync expects `PartialContent`. One user ( #2047 ) is getting `OK`. Attempting to support it | HAVE | 20cd5a6: a `200` to a ranged resume restarts from zero in both engines. b2af6a2 (audit #14): a response with no total is accepted only when the licence's `content_size_in_bytes` matches (`pipeline/download.rs:354`, `:633`, test `:821`); with no size anywhere (non-Audible stores) it is still accepted |
-| cd8f3df9 | 2026-09-14 | #2044: Add optional PDF inclusion in ABS uploads | N/A | PDF download not implemented — owner decision pending (plus ABS upload) |
+| cd8f3df9 | 2026-09-14 | #2044: Add optional PDF inclusion in ABS uploads | DIVERGED | No upload (server-side ABS hand-off): the PDF lands in the scanned book folder, and a newly back-filled PDF triggers the ABS scan (`librisync-server/src/notify.rs:616`). Included whenever PDFs are on, not a separate switch. App N/A (no ABS) |
 | 83b87e64 | 2026-09-17 | bug fix #2071 -- better metadata serialization | DIVERGED | No .metadata.json catalog dump; our sidecars are staged and committed by rename (`pipeline/exec.rs:936-937`), so a failed write can't clobber the old file |
 | b3933e0b | 2026-10-08 | Surface download failure cause so disk-full detection fires | HAVE | Pipeline: ENOSPC/EDQUOT → `FailureKind::DiskFull` (`pipeline/fsutil.rs:77-91`). Android: `explainFailure` / `indicatesDiskFull` (`DownloadOrchestrator.kt:357`, `:380-385`) and `requireFreeSpace` (`:298`) |
 | 452b0ebf | 2026-11-12 | refactor(recovery): remove defensive AAX fallback workaround (#2083) (#2147) | HAVE | Underlying AudibleApi fix (keep the primary refusal when the AAX fallback fails) is `api/license.rs:886` `with_fallback_failure`, now also on the Mpeg retry (`:1229-1260`, b2af6a2); Widevine-hint part N/A |
@@ -536,7 +541,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | b9a17092 | 2025-11-22 | Use release version of EntityFrameworkCore.PostgreSQL | N/A | Package version. |
 | ffbb3c35 | 2025-11-25 | Make namespace name match assembly name | N/A | Namespace rename. |
 | b577ef71 | 2025-11-25 | Improve SetBeckupCounts | N/A | Desktop backup-count UI. |
-| fa30c104 | 2025-12-01 | Fix PDF validation error (#1470 ) | N/A | PDF download not implemented — owner decision pending (`PdfExists` predicate) |
+| fa30c104 | 2025-12-01 | Fix PDF validation error (#1470 ) | DIVERGED | Server: only `downloads.pdf_status = 'saved'` counts as having the PDF; `none`/`failed` don't (`librisync-server/migrations/0007_supplements.sql`). Android app: not wired (owner decision 2026-12-18: server only) |
 | 31087c08 | 2025-12-28 | Add feature to scan library for higher quality books | N/A | Desktop dialog comparing licence codec/bitrate (xHE-AAC/EC-3/AC-4) to last download; we have no Widevine/quality-upgrade path. |
 | 32979b59 | 2026-01-02 | Bug fix #1524 - Fix export columns | N/A | Library export. |
 | 7b68415b | 2026-01-08 | Add more properties to search engine and library export | N/A | Lucene + export fields. |
@@ -802,7 +807,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 031627d4 | 2026-08-14 | refactor(cli): pin the stop message and rename the run loop's helper | N/A | Rename of run-loop helper + test string pin, no behaviour change (per-run limit itself is 562b5634, other batch) |
 | cf5903e5 | 2026-08-14 | Bump version to 13.7.8 | N/A | Version bump (AppScaffolding.csproj only) |
 | 0aa9cb00 | 2026-08-16 | Heal a search index Lucene cannot open, instead of retrying it as a lock conflict | N/A | Heals corrupt Lucene search index; we have no Lucene index (search is SQL over SQLite) |
-| 870b596d | 2026-08-16 | fix(cli): download the PDFs of titles whose audio is already downloaded | N/A | PDF download not implemented — owner decision pending (CLI back-fill of PDFs; `pdf_url` is synced and stored only) |
+| 870b596d | 2026-08-16 | fix(cli): download the PDFs of titles whose audio is already downloaded | DIVERGED | Server: opt-in `backfill.supplements`; an Audible account with no books left to back-fill uses its back-fill slot for one missing PDF at a time (`librisync-server/src/backfill.rs:277`), queue items of kind `supplement` under that account and the normal licence pacing; a PDF already in the folder costs no request. Failed ones retried ≤3 times a day apart; `none` never. Android app: not wired (owner decision 2026-12-18: server only) |
 | 209fd3aa | 2026-08-16 | Bump version to 13.7.9 | N/A | Version bump (AppScaffolding.csproj only) |
 | 294608d9 | 2026-08-17 | Bump version to 13.7.10 | N/A | Version bump (AppScaffolding.csproj only) |
 | 7e89a96f | 2026-08-19 | fix(cli): count only the absent titles a run would have attempted | N/A | CLI reporting: count of absent-from-scan titles skipped; reporting only (the skip rule is d4b5a48b/e97c6825, other batch) |
@@ -817,7 +822,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | d926b8b9 | 2026-09-16 | Preserve additional marketplaces in registration recovery guidance | HAVE | c88f112: Sign In Again re-registers in place and keeps the account's extra marketplaces (`src/screens/AccountsScreen.tsx:231-232`); recovery text says so (`LicenceFailureText.kt:8-18`, `src/components/LegacyAccountBanner.tsx:27-38`) and warns that signing out would lose them |
 | 9c51b695 | 2026-09-16 | Show additional marketplace recovery advice only when applicable | HAVE | ec89d17 (was N/A): that note only when the account has extra marketplaces (`hasAdditionalMarketplaces`, `LicenceFailureText.kt:33-43`) |
 | 2f5b91e5 | 2026-09-16 | incr ver to 14.2.2 | N/A | Version bump (AppScaffolding.csproj only) |
-| c99edae0 | 2026-10-26 | Fix liberater pdf command marking book as unliberated (#2088) | N/A | PDF download not implemented — owner decision pending (CLI `liberate --pdf`) |
+| c99edae0 | 2026-10-26 | Fix liberater pdf command marking book as unliberated (#2088) | N/A | CLI (`liberate --pdf`). Server PDFs: see e97c6825 |
 | b2ef92f2 | 2026-10-26 | Update project version to 14.2.4 | N/A | Version bump (AppScaffolding.csproj only) |
 | 8003ae6f | 2026-10-27 | Increment Version | N/A | Version bump (AppScaffolding.csproj only) |
 | 4d354deb | 2026-11-12 | inc ver alpha1 | N/A | Version bump (AppScaffolding.csproj only) |
@@ -1058,7 +1063,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 0b0d1afc | 2026-05-18 | Fix build failures on non-windows | N/A | desktop build fix, reverted |
 | 49e9b0c9 | 2026-05-18 | oops, wrong branch. revert | N/A | revert |
 | d1114b41 | 2026-05-18 | sync/async bug fixes | N/A | desktop async/UI-thread fixes |
-| d63fabd7 | 2026-05-21 | Download works but queue goes red with Download PDF | N/A | PDF download not implemented — owner decision pending (PDF step skip) |
+| d63fabd7 | 2026-05-21 | Download works but queue goes red with Download PDF | N/A | Desktop queue. Our PDF never fails the book (`SupplementOutcome::Failed`, server records it per book) |
 | a3f272a4 | 2026-05-22 | #1835 - add log file guidance to FAQ | N/A | build/dev scripts |
 | 9ed98cbf | 2026-05-25 | unit test fix: this is always going be a weird test. it's trying to balance machine speed vs long running process -- and test 'unreasonab... | N/A | test-only, no core change |
 | b31e7cb8 | 2026-06-02 | better atmos docs | N/A | docs |
@@ -1169,7 +1174,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 524e1ced | 2026-08-16 | Credit SirBiggin and dmatlock171 as contributors | N/A | contributor list |
 | d7a794e5 | 2026-08-16 | Pin down TrackedQueue ordering and notifications under concurrency | N/A | test-only, TrackedQueue |
 | 381cf307 | 2026-08-16 | Stop the spinner's bound from overwriting the stored concurrency | N/A | concurrency spinner UI |
-| 14ec4804 | 2026-08-16 | feat(grid): set a title's PDF status without touching its audiobook | N/A | PDF download not implemented — owner decision pending (PDF status menu) |
+| 14ec4804 | 2026-08-16 | feat(grid): set a title's PDF status without touching its audiobook | N/A | Desktop grid menu. Server shows the PDF state on the book page (`BookView.pdfStatus`) |
 | 383d768f | 2026-08-16 | Lay the queue settings out so they stop colliding | N/A | desktop UI |
 | 63778135 | 2026-08-16 | Stack Chardonnay's queue settings so Clear Finished fits | N/A | desktop UI |
 | e8d215e5 | 2026-08-17 | Point at Dinah.Core.WindowsDesktop 10.2.3.1 | N/A | dependency bump |
@@ -1191,7 +1196,7 @@ or `modules/`; inside a "server" / "branch" clause, `src/…` is the librisync-s
 | 0ca01c33 | 2026-08-19 | theme the new empty-state links and the status bar trash count | N/A | desktop UI |
 | 88243825 | 2026-08-19 | seed script: drop the search index so filters find the seeded books | N/A | build/dev scripts |
 | afd970c6 | 2026-08-19 | Update MSTest to 4.3.3 | N/A | test-only, no core change |
-| a60299ef | 2026-08-19 | fix(queue): wait on a title that needs only its PDF, like any other | N/A | PDF download not implemented — owner decision pending (PDF-only refusal wait) |
+| a60299ef | 2026-08-19 | fix(queue): wait on a title that needs only its PDF, like any other | DIVERGED | Server: a PDF-only item goes through the same dispatcher gates (cap, spacing, cooldown, hold, window) and title backoff as a book. Android app: not wired (owner decision 2026-12-18: server only) |
 | cb8c1b3a | 2026-08-19 | docs: a PDF is the same license request as the audiobook | N/A | docs |
 | e9e56182 | 2026-08-20 | Stop abort and disk full from killing the queue loop | HAVE | Was N/A (audit #4): its disk-full half applies. A full disk halts the Android queue once and the engine stays usable for the next manual download (`DownloadOrchestrator.kt:465`, `:1725`); the bad-book dialog part is desktop UI |
 | b38e298d | 2026-08-20 | Deliver TrackedQueue notifications in mutation order | N/A | TrackedQueue notification order |

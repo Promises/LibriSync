@@ -55,11 +55,22 @@ use super::fsutil::{
 use super::progress::Reporter;
 use super::sidecars::{self, CoverImage};
 use super::sniff;
+use super::supplement;
 use super::tools::{self, cancelled, ffmpeg_failure, probe, run_ffmpeg, FfmpegJob, ProbeInfo};
 use super::{
     extract, FailureKind, MediaTools, OutputFormat, PipelineError, PipelineJob, PipelineOutput,
-    ProgressFn, Stage, WORK_PREFIX,
+    ProgressFn, Stage, SupplementOutcome, WORK_PREFIX,
 };
+
+/// What a plan without a supplement says about one: nothing, when it came from the AAX
+/// fallback (no licence to carry the link); otherwise that there is none.
+fn no_supplement(plan: &DownloadPlan) -> SupplementOutcome {
+    if plan.is_aax_fallback() {
+        SupplementOutcome::NoLicence
+    } else {
+        SupplementOutcome::NotOffered
+    }
+}
 
 /// A downloaded part in the work dir.
 #[derive(Debug, Clone)]
@@ -219,7 +230,25 @@ pub(crate) async fn execute(
     );
 
     match exec.run().await {
-        Ok(output) => {
+        Ok(mut output) => {
+            // After the book is in place, and never at its expense.
+            if job.supplement.fetch {
+                output.supplement = Some(match &job.plan.supplement {
+                    None => no_supplement(&job.plan),
+                    Some(s) => {
+                        supplement::save(
+                            http,
+                            s,
+                            &job.dest_dir,
+                            &exec.file_stem,
+                            job.supplement.overwrite,
+                            &temp_token,
+                            &cancel,
+                        )
+                        .await
+                    }
+                });
+            }
             if let Err(e) = tokio::fs::remove_dir_all(&job.work_dir).await {
                 log::warn!("pipeline: could not remove {}: {e}", job.work_dir.display());
             }
@@ -980,6 +1009,7 @@ impl Executor<'_> {
             duration_ms: produced.duration_ms,
             chapter_count: produced.chapter_count,
             format: self.job.format,
+            supplement: None,
         })
     }
 }
@@ -1022,7 +1052,26 @@ mod tests {
     }
 
     fn plan(parts: Vec<DownloadPart>, join: bool) -> DownloadPlan {
-        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, acr: None, locale: None, chapters_from: Default::default() }
+        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, acr: None, locale: None, supplement: None, chapters_from: Default::default() }
+    }
+
+    /// The AAX fallback rescued the audio without a licence: that is no answer about a
+    /// PDF, so it must not read as "this title has none".
+    #[test]
+    fn a_plan_from_the_aax_fallback_says_nothing_about_a_supplement() {
+        let aax = plan(
+            vec![DownloadPart::Aax {
+                url: "https://x/book.aax".into(),
+                headers: Default::default(),
+                activation_bytes: "1a2b3c4d".into(),
+                filename: "book.aax".into(),
+            }],
+            false,
+        );
+        assert_eq!(no_supplement(&aax), SupplementOutcome::NoLicence);
+        assert_eq!(no_supplement(&plan(Vec::new(), false)), SupplementOutcome::NotOffered);
+        let json = serde_json::to_value(SupplementOutcome::NoLicence).unwrap();
+        assert_eq!(json["status"], "no_licence");
     }
 
     #[test]

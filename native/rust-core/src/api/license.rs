@@ -279,6 +279,13 @@ pub struct ContentLicense {
     /// Reference: DownloadOptions.Factory.cs:90 - contentLic.LicenseResponse
     #[serde(rename = "license_response", skip_serializing_if = "Option::is_none")]
     pub license_response: Option<String>,
+
+    /// Where the title's PDF supplement can be fetched, or `None` when Audible says it
+    /// has none. Requested by the `pdf_url` response group. A signed link that needs no
+    /// auth headers and expires.
+    /// Reference: AudibleApi.Common/ContentLicenseDtoV10.generated.cs (`PdfUrl`)
+    #[serde(rename = "pdf_url", default, skip_serializing_if = "Option::is_none")]
+    pub pdf_url: Option<String>,
 }
 
 /// Download license with all necessary information
@@ -304,6 +311,12 @@ pub struct DownloadLicense {
     /// throttled: anything that paces licence requests must back off as if the request
     /// had been refused.
     pub throttled_fallback: bool,
+
+    /// The licence's `pdf_url`: the title's PDF supplement, from the very licence the
+    /// audiobook download uses, so the supplement never costs a second licence request
+    /// (Libation e97c6825, `LicenseInfo.PdfUrl`). `None` when the licence names none, and
+    /// always for the AAX fallback, which is not a licence.
+    pub pdf_url: Option<String>,
 }
 
 /// Key data for decryption
@@ -560,6 +573,38 @@ impl AudibleClient {
         message.contains("Sable(AssetInfos)")
             || message.contains("Unable to retrieve asset details")
             || message.contains("non_audio asset")
+    }
+
+    /// The Mpeg retry of an ADRM licence request that failed with an asset error
+    /// ([`Self::should_retry_license_as_mpeg`]): podcast episodes are plain MP3 assets,
+    /// and Audible rejects ADRM for them with a Sable asset-details error, then accepts a
+    /// Download+Mpeg request. One more licence request, never the AAX service.
+    ///
+    /// Which error leads when the retry fails too: the same kind of asset error (a 4xx
+    /// that says nothing more than the ADRM one did, usually a misleading "not an MP3")
+    /// keeps the ADRM error as the root cause; anything else the retry ran into (a
+    /// refusal of any kind, a rejected token, a network or 5xx failure, an unreadable
+    /// response) is the real answer and leads with its own classification, so a
+    /// transient failure stays retryable. The other reason is kept after it.
+    async fn retry_license_as_mpeg(
+        &self,
+        asin: &str,
+        quality: DownloadQuality,
+        adrm_error: LibationError,
+    ) -> Result<ContentLicense> {
+        let mpeg_request = Self::download_license_request(quality, DrmType::Mpeg);
+        match self.get_download_license(asin, &mpeg_request).await {
+            Ok(license) => Ok(license),
+            Err(retry) if Self::should_fall_back_to_aax(&retry) => {
+                let primary = if Self::is_asset_unavailable(&adrm_error) {
+                    Self::asset_unavailable(adrm_error)
+                } else {
+                    adrm_error
+                };
+                Err(Self::with_fallback_failure(primary, "Retrying as an MP3 (Mpeg) licence", &retry))
+            }
+            Err(retry) => Err(Self::with_fallback_failure(retry, "The ADRM licence request", &adrm_error)),
+        }
     }
 
     /// Request download license for an audiobook
@@ -1050,6 +1095,7 @@ impl AudibleClient {
             decryption_keys: Some(vec![KeyData { key_part_1: key, key_part_2: None }]),
             download_url,
             throttled_fallback: false,
+            pdf_url: None,
         })
     }
 
@@ -1227,38 +1273,7 @@ impl AudibleClient {
                     && drm_type == DrmType::Adrm
                     && Self::should_retry_license_as_mpeg(&error) =>
             {
-                let mpeg_request = Self::download_license_request(quality, DrmType::Mpeg);
-                match self.get_download_license(asin, &mpeg_request).await {
-                    Ok(license) => license,
-                    // The retry hit the same kind of asset error (a 4xx that says nothing
-                    // more than the ADRM one did, usually a misleading "not an MP3"): the
-                    // ADRM error is the root cause, so it leads.
-                    Err(retry) if Self::should_fall_back_to_aax(&retry) => {
-                        let primary = if Self::is_asset_unavailable(&error) {
-                            Self::asset_unavailable(error)
-                        } else {
-                            error
-                        };
-                        return Err(Self::with_fallback_failure(
-                            primary,
-                            "Retrying as an MP3 (Mpeg) licence",
-                            &retry,
-                        ));
-                    }
-                    // Anything else the retry ran into (a refusal of any kind, throttle or
-                    // entitlement; a rejected token; a network or 5xx failure; a response
-                    // we couldn't read) is the real answer: for a podcast the ADRM
-                    // refusal is expected. It leads with its own classification, so a
-                    // transient failure stays retryable rather than becoming an
-                    // undeliverable asset; the ADRM reason is kept after it.
-                    Err(retry) => {
-                        return Err(Self::with_fallback_failure(
-                            retry,
-                            "The ADRM licence request",
-                            &error,
-                        ));
-                    }
-                }
+                self.retry_license_as_mpeg(asin, quality, error).await?
             }
             // Audible refused to licence the download. Since 2026-09-02 it refuses every
             // third-party client with `CustomerThrottled` while serving the official app,
@@ -1363,7 +1378,39 @@ impl AudibleClient {
             decryption_keys,
             download_url,
             throttled_fallback: false,
+            pdf_url: non_blank(license.pdf_url),
         })
+    }
+
+    /// The title's PDF supplement link from a plain download licence, for a book whose
+    /// audio is already downloaded (Libation `DownloadOptions.GetSupplementLicenseAsync`,
+    /// e97c6825; `DownloadPdf`'s own licence request). One licence request when it is
+    /// granted. An MPEG-only title (a podcast) is retried as Mpeg exactly as
+    /// [`Self::build_download_license`] does, with the same error precedence; nothing is
+    /// ever sent on to the AAX service: that path carries no supplement, and on a refusal
+    /// it would be a request for nothing. `Ok(None)` is a granted licence without
+    /// `pdf_url`, which is Audible saying the title has no PDF.
+    ///
+    /// The audiobook download already holds a licence with the link
+    /// ([`DownloadLicense::pdf_url`]); use this only when there is no such licence.
+    ///
+    /// # Errors
+    /// As [`Self::build_download_license`] without its AAX fallback: a refusal is
+    /// `LicenseDenied` (an HTTP 429 a throttled one), so callers pace it exactly like an
+    /// audiobook licence; `acr:null` is `LicenseAssetUnavailable`.
+    pub async fn supplement_url(&self, asin: &str) -> Result<Option<String>> {
+        let quality = DownloadQuality::High;
+        let request = Self::download_license_request(quality, DrmType::Adrm);
+        let license = match self.request_license(asin, &request).await {
+            Ok(license) => license,
+            Err(error) if Self::is_rate_limited(&error) => return Err(Self::rate_limit_as_throttle(error)),
+            Err(error) if Self::should_retry_license_as_mpeg(&error) => {
+                self.retry_license_as_mpeg(asin, quality, error).await?
+            }
+            Err(error) if Self::is_asset_unavailable(&error) => return Err(Self::asset_unavailable(error)),
+            Err(error) => return Err(error),
+        };
+        Ok(non_blank(license.pdf_url))
     }
 
     /// Get download URL for an audiobook
@@ -1553,6 +1600,11 @@ impl AudibleClient {
 // ============================================================================
 // TESTS
 // ============================================================================
+
+/// A URL field that is present but blank reads as absent.
+fn non_blank(url: Option<String>) -> Option<String> {
+    url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+}
 
 /// The content belongs to the store it was bought from, not to whichever marketplace
 /// the identity happens to be registered with (AudibleApi 05e55be, `Api.Download.cs`:
@@ -2315,6 +2367,50 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "one request, no fallback");
     }
 
+    /// The licence's `pdf_url` survives into the [`DownloadLicense`] (Libation e97c6825:
+    /// `LicenseInfo` dropped it, so the PDF step asked for an identical licence again),
+    /// and the supplement-only request is one plain licence request with no fallback.
+    #[tokio::test]
+    async fn the_licence_pdf_url_is_kept_and_costs_no_second_request() {
+        static ROUTES: &[(&str, u16, &str)] = &[
+            (
+                "/1.0/content/B0PDFTITLE/licenserequest",
+                200,
+                r#"{"content_license":{"asin":"B0PDFTITLE","status_code":"Granted","drm_type":"Mpeg","pdf_url":"https://cds.example.invalid/companion.pdf?sig=1","content_metadata":{"content_reference":{"acr":"CR!TEST","asin":"B0PDFTITLE","content_format":"MPEG"},"content_url":{"offline_url":"https://example.invalid/book.mp3"}}}}"#,
+            ),
+            (
+                "/1.0/content/B0NOPDFTTL/licenserequest",
+                200,
+                r#"{"content_license":{"asin":"B0NOPDFTTL","status_code":"Granted","drm_type":"Mpeg","pdf_url":" ","content_metadata":{"content_reference":{"acr":"CR!TEST","asin":"B0NOPDFTTL","content_format":"MPEG"},"content_url":{"offline_url":"https://example.invalid/book.mp3"}}}}"#,
+            ),
+            (
+                "/1.0/content/B0REFUSEDD/licenserequest",
+                200,
+                r#"{"content_license":{"asin":"B0REFUSEDD","status_code":"Denied","message":"Throttled","license_denial_reasons":[{"rejectionReason":"CustomerThrottled","validationType":"Throttle"}]}}"#,
+            ),
+        ];
+        let (url, seen) = mock_api(ROUTES).await;
+        let client = signed_in_client(&url);
+
+        let license = client
+            .build_download_license("B0PDFTITLE", DownloadQuality::High, false)
+            .await
+            .unwrap_or_else(|e| panic!("granted licence failed: {e}"));
+        assert_eq!(license.pdf_url.as_deref(), Some("https://cds.example.invalid/companion.pdf?sig=1"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "one licence request carries both");
+
+        assert_eq!(
+            client.supplement_url("B0PDFTITLE").await.unwrap().as_deref(),
+            Some("https://cds.example.invalid/companion.pdf?sig=1")
+        );
+        assert_eq!(client.supplement_url("B0NOPDFTTL").await.unwrap(), None, "blank reads as none");
+        let refused = client.supplement_url("B0REFUSEDD").await.expect_err("a refusal is an error");
+        assert_eq!(refused.error_code(), "license_throttled");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4, "one request per call, no AAX fallback: {requests:?}");
+        assert!(requests.iter().all(|r| r.starts_with("POST /1.0/content/")), "{requests:?}");
+    }
+
     /// Upstream's sample (WidevineRecommendationTests): ADRM refused with Sable 000307 and
     /// `acr:null`. The Mpeg retry fails too; the ADRM error must survive, classified as
     /// an undeliverable asset, and the AAX service must not be asked.
@@ -2480,6 +2576,53 @@ mod tests {
             .await
             .err()
             .expect("the retry failed");
+        assert_eq!(error.error_code(), "network", "{error:?}");
+    }
+
+    /// A supplement-only request for an MPEG-only title (a podcast) is retried as Mpeg,
+    /// as the audiobook licence is: ADRM then Mpeg, and the Mpeg licence's `pdf_url`.
+    #[tokio::test]
+    async fn the_supplement_request_retries_a_podcast_as_mpeg() {
+        use crate::api::client::test_support::{json, serve};
+        let (url, seen) = serve(|request| {
+            if is_mpeg_retry(request) {
+                json(
+                    200,
+                    r#"{"content_license":{"asin":"B0PODCASTE","status_code":"Granted","drm_type":"Mpeg","pdf_url":"https://cds.example.invalid/pod.pdf","content_metadata":{"content_reference":{"acr":"CR!P","asin":"B0PODCASTE"},"content_url":{"offline_url":"https://example.invalid/ep.mp3"}}}}"#,
+                )
+            } else {
+                json(404, SABLE_ASSET_ERROR)
+            }
+        })
+        .await;
+        let client = signed_in_client(&url);
+        assert_eq!(
+            client.supplement_url("B0PODCASTE").await.unwrap().as_deref(),
+            Some("https://cds.example.invalid/pod.pdf")
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "ADRM then Mpeg: {requests:?}");
+        assert!(is_mpeg_retry(&requests[1]), "{requests:?}");
+    }
+
+    /// When the supplement's Mpeg retry fails the same way, the ADRM error leads (an
+    /// undeliverable asset), and the AAX service is never asked.
+    #[tokio::test]
+    async fn the_supplement_request_keeps_the_licence_error_precedence() {
+        use crate::api::client::test_support::{json, serve, Reply};
+        // Both requests get the asset error.
+        let (url, seen) = serve(|_| json(404, SABLE_ASSET_ERROR)).await;
+        let client = signed_in_client(&url);
+        let error = client.supplement_url("B0PODCASTE").await.expect_err("refused");
+        assert_eq!(error.error_code(), "license_asset_unavailable", "{error:?}");
+        assert!(error.to_string().contains("Retrying as an MP3 (Mpeg) licence also failed"), "{error}");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "ADRM then Mpeg, no AAX: {requests:?}");
+        assert!(requests.iter().all(|r| r.starts_with("POST /1.0/content/B0PODCASTE/licenserequest")));
+
+        // A transient failure of the retry stays retryable.
+        let (url, _seen) = serve(|request| if is_mpeg_retry(request) { Reply::Drop } else { json(404, SABLE_ASSET_ERROR) }).await;
+        let error = signed_in_client(&url).supplement_url("B0PODCASTE").await.expect_err("failed");
         assert_eq!(error.error_code(), "network", "{error:?}");
     }
 

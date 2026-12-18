@@ -17,7 +17,7 @@ use crate::{LibationError, Result};
 
 use super::{
     ChaptersFrom, CredentialBlob, DownloadPart, DownloadPlan, Headers, LoginInput, PlanChapter, PlanOptions,
-    Provider, ProviderId,
+    PlanSupplement, Provider, ProviderId, SUPPLEMENT_ONLY_OPTION,
 };
 
 /// Headers for fetching an Audible download (AAXC, AAX or plain MP3) from its CDN.
@@ -108,6 +108,7 @@ impl AudibleProvider {
         (chapters, chapters_from): (Vec<PlanChapter>, ChaptersFrom),
     ) -> Result<DownloadPlan> {
         let licence_throttled = license.throttled_fallback;
+        let supplement = license.pdf_url.clone().map(supplement_from);
         // The licence's content reference describes the file it grants — except on the
         // AAX fallback, whose metadata is Audible's default version, not the AAX file.
         let reference = (!is_aax_fallback(&license))
@@ -199,6 +200,7 @@ impl AudibleProvider {
             acr,
             // Set by the caller, which knows the store the licence came from.
             locale: None,
+            supplement,
         })
     }
 }
@@ -226,6 +228,17 @@ fn chapter_info_for_licence(
         }
     }
     licensed.chapter_info.clone().map(|info| (info, ChaptersFrom::Licence))
+}
+
+/// The supplement a licence's `pdf_url` points at. Fetched with no headers, as Libation
+/// does (`DownloadPdf.downloadPdfAsync`: a bare `HttpClient`): the link is signed.
+fn supplement_from(url: String) -> PlanSupplement {
+    PlanSupplement { url, headers: Headers::new() }
+}
+
+/// `{"supplement_only": true}` in the plan options.
+fn wants_supplement_only(options: &PlanOptions) -> bool {
+    options.get(SUPPLEMENT_ONLY_OPTION).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 /// The licence came from the legacy AAX fallback (activation bytes, 4 bytes, instead of
@@ -344,13 +357,25 @@ impl Provider for AudibleProvider {
         db: &Database,
         creds: &CredentialBlob,
         item_ref: &str,
-        _options: &PlanOptions,
+        options: &PlanOptions,
     ) -> Result<DownloadPlan> {
         let account = Self::valid_account(db, creds).await?;
         // The licence comes from the store the book was scanned in: a title bought in
         // another marketplace is unknown to the home store's licence endpoint. No store
         // on the link means the identity's home.
         let client = AudibleClient::for_book(db.pool(), account, item_ref).await?;
+
+        // A book whose audio is already downloaded and only needs its PDF: one plain
+        // licence request for the link, nothing else (Libation `DownloadPdf`, e97c6825).
+        if wants_supplement_only(options) {
+            let supplement = client.supplement_url(item_ref).await?.map(supplement_from);
+            return Ok(DownloadPlan {
+                supplement,
+                locale: Some(client.store().country_code.to_ascii_lowercase()),
+                ..DownloadPlan::default()
+            });
+        }
+
         let license = client
             .build_download_license(item_ref, DownloadQuality::High, false)
             .await?;
@@ -414,6 +439,7 @@ mod tests {
             }]),
             download_url: "https://cds.example.invalid/book.aax?sig=x".to_string(),
             throttled_fallback: throttled,
+            pdf_url: None,
         }
     }
 
@@ -432,6 +458,33 @@ mod tests {
         ));
         let json = serde_json::to_value(&plan).unwrap();
         assert_eq!(json["licence_throttled"], true);
+    }
+
+    /// The PDF supplement rides on the licence the audiobook already has (Libation
+    /// e97c6825): the plan carries its `pdf_url`, with no headers (the link is signed).
+    #[test]
+    fn the_licence_pdf_link_becomes_the_plan_supplement() {
+        let with_pdf = DownloadLicense {
+            pdf_url: Some("https://cds.example.invalid/companion.pdf?sig=1".into()),
+            ..licence(vec![0; 16], Some(vec![0; 16]), false)
+        };
+        let plan = AudibleProvider::plan_from_license("B0TEST", with_pdf, (Vec::new(), ChaptersFrom::Unspecified))
+            .unwrap();
+        assert_eq!(
+            plan.supplement,
+            Some(PlanSupplement { url: "https://cds.example.invalid/companion.pdf?sig=1".into(), headers: Headers::new() })
+        );
+
+        let without = AudibleProvider::plan_from_license(
+            "B0TEST",
+            licence(vec![1, 2, 3, 4], None, true),
+            (Vec::new(), ChaptersFrom::Unspecified),
+        )
+        .unwrap();
+        assert_eq!(without.supplement, None, "the AAX fallback has no licence, so no supplement");
+        assert!(without.is_aax_fallback() && !plan.is_aax_fallback());
+        assert!(wants_supplement_only(&serde_json::json!({ "supplement_only": true })));
+        assert!(!wants_supplement_only(&serde_json::json!({ "format": "m4b" })));
     }
 
     #[test]

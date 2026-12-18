@@ -280,7 +280,7 @@ pub(crate) fn header_map<'h>(
 /// Classify a reqwest error. Everything that isn't a malformed request is transient.
 /// The URL is stripped from the message: download links are signed, and this message
 /// ends up in queue errors, history and webhooks.
-fn network_error(e: reqwest::Error) -> PipelineError {
+pub(crate) fn network_error(e: reqwest::Error) -> PipelineError {
     let e = e.without_url();
     if e.is_builder() {
         PipelineError::new(FailureKind::InvalidPlan, format!("bad download URL: {e}"))
@@ -289,7 +289,7 @@ fn network_error(e: reqwest::Error) -> PipelineError {
     }
 }
 
-fn status_error(status: StatusCode) -> PipelineError {
+pub(crate) fn status_error(status: StatusCode) -> PipelineError {
     match status.as_u16() {
         401 | 403 | 410 => PipelineError::new(
             FailureKind::Expired,

@@ -187,6 +187,19 @@ impl ChaptersFrom {
     }
 }
 
+/// A companion file a store delivers with a book: Audible's PDF supplement (the
+/// licence's `pdf_url`). Not part of the audio: the pipeline fetches it only when the
+/// job asks for it ([`crate::pipeline::SupplementOptions`]), saves it beside the book as
+/// `<file stem>.pdf`, and never fails the book over it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSupplement {
+    /// A signed link that expires (Audible's lasts at least as long as the licence's
+    /// download link). Fetched as-is: Libation sends no auth headers for it.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: Headers,
+}
+
 /// A provider-agnostic download plan for one book. The engine downloads each
 /// part, applies its per-`kind` post-processing (decrypt/unzip), then copies to
 /// the user's chosen directory.
@@ -226,7 +239,28 @@ pub struct DownloadPlan {
     /// written as `AUDIBLE_LOCALE`. `None` for other providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// The title's PDF supplement, taken from the licence this plan was made from (never
+    /// a second licence request; Libation e97c6825). `None` when the licence names none,
+    /// for the AAX fallback (no licence) and for every other provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplement: Option<PlanSupplement>,
 }
+
+impl DownloadPlan {
+    /// The plan came from Audible's legacy AAX fallback (an [`DownloadPart::Aax`] part,
+    /// which nothing else produces): the licence was refused and the audio rescued
+    /// without one, so the plan says nothing about a supplement either way.
+    pub fn is_aax_fallback(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, DownloadPart::Aax { .. }))
+    }
+}
+
+/// The plan option ([`PlanOptions`]) that asks Audible for a plan of the PDF supplement
+/// alone, for a book whose audio is already downloaded: `{"supplement_only": true}`. The
+/// plan then has no parts, only [`DownloadPlan::supplement`] (or none), and costs one
+/// plain licence request with no AAX fallback and no metadata requests. Other providers
+/// ignore it.
+pub const SUPPLEMENT_ONLY_OPTION: &str = "supplement_only";
 
 /// The behaviour every audiobook provider implements. Not object-safe (async
 /// methods) — dispatched through [`AnyProvider`], not `dyn Provider`.
@@ -383,6 +417,19 @@ mod tests {
         assert_eq!((&plan.acr, &plan.locale), (&None, &None));
         let json = serde_json::to_value(&plan).unwrap();
         assert!(json.get("acr").is_none() && json.get("locale").is_none(), "{json}");
+        assert!(plan.supplement.is_none() && json.get("supplement").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_plan_carries_its_supplement_through_json() {
+        let plan = DownloadPlan {
+            supplement: Some(PlanSupplement { url: "https://x/companion.pdf?sig=1".into(), headers: Headers::new() }),
+            ..DownloadPlan::default()
+        };
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["supplement"], serde_json::json!({ "url": "https://x/companion.pdf?sig=1" }));
+        let round: DownloadPlan = serde_json::from_value(json).unwrap();
+        assert_eq!(round.supplement, plan.supplement);
     }
 
     #[test]

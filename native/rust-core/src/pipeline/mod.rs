@@ -21,6 +21,7 @@
 //! - `extract` — ZIP extraction
 //! - `sidecars` — cover download, `desc.txt`, `reader.txt`, `metadata.opf`
 //! - `sniff` — rejects a downloaded part that is an error page rather than media
+//! - `supplement` — the book's PDF supplement (Audible's companion PDF), opt-in
 //! - `fsutil` — free space, error classification, sanitising, atomic placement
 //! - `progress` — throttled progress reporting
 //!
@@ -37,6 +38,7 @@ mod progress;
 mod retag;
 mod sidecars;
 mod sniff;
+mod supplement;
 mod tagging;
 mod tools;
 
@@ -49,7 +51,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::DownloadPlan;
+use crate::providers::{DownloadPlan, PlanSupplement};
 
 /// Prefix of the pipeline's own files in the work dir (kept apart from part files).
 pub(crate) const WORK_PREFIX: &str = "librisync.";
@@ -146,6 +148,41 @@ pub struct PipelineJob {
     pub file_stem: String,
     /// Write `cover.jpg`, `desc.txt`, `reader.txt` and `metadata.opf` into `dest_dir`.
     pub write_sidecars: bool,
+    /// Whether to save the plan's PDF supplement beside the book. Off by default.
+    pub supplement: SupplementOptions,
+}
+
+/// What a job does with the plan's PDF supplement ([`DownloadPlan::supplement`]).
+/// The default fetches nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplementOptions {
+    /// Save the supplement as `<file_stem>.pdf` in `dest_dir` after the book is in
+    /// place. A failure never fails the book ([`PipelineOutput::supplement`]).
+    pub fetch: bool,
+    /// Replace a PDF already there. Off, a valid one is kept and nothing is fetched.
+    pub overwrite: bool,
+}
+
+/// What became of a book's PDF supplement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SupplementOutcome {
+    /// The plan came from a granted licence that names no supplement: Audible saying the
+    /// title has none (Libation writes it off as `LiberatedStatus.Error`). Also every
+    /// plan of a store without supplements.
+    NotOffered,
+    /// The plan came from no licence at all (Audible's AAX fallback, which rescued the
+    /// audio after the licence was refused), so nothing is known about a supplement.
+    /// Not a "no": record nothing, and ask again with a licence later.
+    NoLicence,
+    /// The PDF is at `path`. `kept_existing`: a valid one was already there and the job
+    /// didn't ask to overwrite it, so nothing was fetched.
+    Saved { path: PathBuf, bytes: u64, kept_existing: bool },
+    /// Not saved, and nothing was left behind (a PDF already there is untouched).
+    /// `Expired` (the signed link was refused) and `Network`/`Http` (including the
+    /// download's deadline) are worth a later try with a fresh link; `NotPdf` (the store
+    /// answered with something that isn't a PDF, or one over the size cap) is not.
+    Failed { kind: FailureKind, message: String },
 }
 
 /// Pipeline stages, reported through [`Progress`].
@@ -186,6 +223,10 @@ pub struct PipelineOutput {
     pub duration_ms: Option<u64>,
     pub chapter_count: usize,
     pub format: OutputFormat,
+    /// The PDF supplement, when the job asked for it ([`SupplementOptions::fetch`]);
+    /// `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplement: Option<SupplementOutcome>,
 }
 
 /// Why a run failed. The caller decides retries from this, not from the message.
@@ -210,6 +251,10 @@ pub enum FailureKind {
     InvalidPlan,
     /// Other local I/O failure.
     Io,
+    /// A PDF supplement's body is not a PDF (an error page, a ZIP, nothing at all), or
+    /// is over the size cap. The same link would serve the same thing: don't retry. Only
+    /// [`SupplementOutcome::Failed`] carries it; it never fails a book.
+    NotPdf,
     /// The cancellation token fired.
     Cancelled,
 }
@@ -273,4 +318,29 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<PipelineOutput, PipelineError> {
     exec::execute(job, tools, http, on_progress, cancel).await
+}
+
+/// Whether a valid PDF supplement (a file starting with `%PDF`) is already at
+/// `<dest_dir>/<file_stem>.pdf`, `file_stem` sanitised exactly as [`save_supplement`]
+/// does. A cheap local check: a caller that finds one needs no licence request.
+pub async fn supplement_present(dest_dir: &std::path::Path, file_stem: &str) -> bool {
+    supplement::present(dest_dir, file_stem).await
+}
+
+/// Save a book's PDF supplement into `dest_dir` (which must exist: it holds the book)
+/// as `<file_stem>.pdf`, outside a pipeline run: for a book downloaded before its PDF
+/// was wanted (Libation 870b596d). `supplement` comes from a fresh plan, e.g. Audible's
+/// `{"supplement_only": true}` plan. Never panics or errors: every problem is a
+/// [`SupplementOutcome::Failed`]. The body must start with `%PDF`; the download is
+/// capped at 256 MB and 10 minutes (a timeout is a `Network` failure). Concurrent saves
+/// into one folder use separate temp files.
+pub async fn save_supplement(
+    http: &reqwest::Client,
+    supplement: &PlanSupplement,
+    dest_dir: &std::path::Path,
+    file_stem: &str,
+    overwrite: bool,
+    cancel: CancellationToken,
+) -> SupplementOutcome {
+    supplement::save_standalone(http, supplement, dest_dir, file_stem, overwrite, &cancel).await
 }

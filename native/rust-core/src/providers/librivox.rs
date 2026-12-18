@@ -646,7 +646,7 @@ pub fn plan_from_book(book: &LibrivoxBook) -> Result<DownloadPlan> {
         chapters.push(PlanChapter { title: section.title.clone(), start_ms: cursor, end_ms: end });
         cursor = end;
     }
-    Ok(DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, acr: None, locale: None, chapters_from: ChaptersFrom::Unspecified })
+    Ok(DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, acr: None, locale: None, supplement: None, chapters_from: ChaptersFrom::Unspecified })
 }
 
 fn audio_extension(url: &str) -> &'static str {

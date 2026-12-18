@@ -401,7 +401,7 @@ impl ChirpProvider {
             embed_metadata: true,
             chapters,
             join_parts: true,
-            licence_throttled: false, acr: None, locale: None,
+            licence_throttled: false, acr: None, locale: None, supplement: None,
             chapters_from: ChaptersFrom::Unspecified,
         })
     }

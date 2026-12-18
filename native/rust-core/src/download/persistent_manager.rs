@@ -1042,7 +1042,7 @@ fn to_libation_error(e: PipelineError) -> LibationError {
             LibationError::NetworkError { message: e.message, is_transient: false }
         }
         FailureKind::DiskFull | FailureKind::Io => LibationError::FileIoError(e.message),
-        FailureKind::InvalidPlan => LibationError::InvalidInput(e.message),
+        FailureKind::InvalidPlan | FailureKind::NotPdf => LibationError::InvalidInput(e.message),
         FailureKind::Cancelled => LibationError::Cancelled,
         FailureKind::Ffmpeg | FailureKind::Validation => LibationError::DownloadFailed(e.message),
     }

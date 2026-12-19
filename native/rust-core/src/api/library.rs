@@ -3108,9 +3108,16 @@ enum SupplementChange {
     Kept,
 }
 
-/// Upsert contributor, keyed by name. An ASIN learned later is filled in on an existing
-/// row (upstream's `ContributorImporter.updateContributor`), but a missing one never
-/// clears a known one.
+/// Upsert a contributor. `Contributors` is unique on `(name, audible_contributor_id)`, and
+/// two people can share a name, so a name alone doesn't identify a row:
+///
+/// - with an ASIN: the row with this name and ASIN; else an ASIN-less row of this name gets
+///   the ASIN filled in (upstream `ContributorImporter.updateContributor`); else a new row;
+/// - without one: an ASIN-less row of this name; else the oldest row of this name (a missing
+///   ASIN never clears a known one); else a new row.
+///
+/// Never rewrites a known ASIN: that would either collide with another row of the same
+/// name or turn one person into another.
 async fn upsert_contributor(
     conn: &mut SqliteConnection,
     name: &str,
@@ -3120,38 +3127,52 @@ async fn upsert_contributor(
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(String::from);
-    let existing: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT contributor_id, audible_contributor_id FROM Contributors WHERE name = ?",
-    )
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await?;
 
-    match existing {
-        Some((id, known)) => {
-            if asin.is_some() && asin != known {
-                sqlx::query(
-                    "UPDATE Contributors SET audible_contributor_id = ? WHERE contributor_id = ?",
-                )
-                .bind(asin.as_deref())
+    if let Some(asin) = asin.as_deref() {
+        let exact: Option<i64> = sqlx::query_scalar(
+            "SELECT contributor_id FROM Contributors WHERE name = ? AND audible_contributor_id = ?",
+        )
+        .bind(name)
+        .bind(asin)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = exact {
+            return Ok(id);
+        }
+        let unnamed: Option<i64> = sqlx::query_scalar(
+            "SELECT contributor_id FROM Contributors \
+             WHERE name = ? AND audible_contributor_id IS NULL ORDER BY contributor_id LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = unnamed {
+            sqlx::query("UPDATE Contributors SET audible_contributor_id = ? WHERE contributor_id = ?")
+                .bind(asin)
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
-            }
-            Ok(id)
+            return Ok(id);
         }
-        None => {
-            let result = sqlx::query(
-                "INSERT INTO Contributors (name, audible_contributor_id) VALUES (?, ?)",
-            )
-            .bind(name)
-            .bind(asin)
-            .execute(&mut *conn)
-            .await?;
-
-            Ok(result.last_insert_rowid())
+    } else {
+        let any: Option<i64> = sqlx::query_scalar(
+            "SELECT contributor_id FROM Contributors WHERE name = ? \
+             ORDER BY audible_contributor_id IS NOT NULL, contributor_id LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = any {
+            return Ok(id);
         }
     }
+
+    let result = sqlx::query("INSERT INTO Contributors (name, audible_contributor_id) VALUES (?, ?)")
+        .bind(name)
+        .bind(asin)
+        .execute(&mut *conn)
+        .await?;
+    Ok(result.last_insert_rowid())
 }
 
 /// Upsert series, refreshing its name when the store gives one.
@@ -3328,6 +3349,32 @@ fn parse_series_index(order: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Two rows for one name, one with the ASIN and one without (as real data has): the
+    /// import must reuse the matching row, never collide with UNIQUE(name, asin).
+    #[tokio::test]
+    async fn a_contributor_with_a_known_asin_and_an_asinless_twin_imports_cleanly() {
+        let db = Database::new_in_memory().await.unwrap();
+        let mut conn = db.pool().acquire().await.unwrap();
+        sqlx::query("INSERT INTO Contributors (contributor_id, name, audible_contributor_id) VALUES (4, 'Andy Weir', 'B00G0WYW92'), (334, 'Andy Weir', NULL)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+
+        assert_eq!(upsert_contributor(&mut conn, "Andy Weir", Some("B00G0WYW92")).await.unwrap(), 4);
+        assert_eq!(upsert_contributor(&mut conn, "Andy Weir", None).await.unwrap(), 334);
+        // A different person with the same name gets the ASIN-less row, then a new one.
+        assert_eq!(upsert_contributor(&mut conn, "Andy Weir", Some("B0OTHER")).await.unwrap(), 334);
+        let fresh = upsert_contributor(&mut conn, "Andy Weir", Some("B0THIRD")).await.unwrap();
+        assert!(fresh != 4 && fresh != 334);
+        let known: Option<String> =
+            sqlx::query_scalar("SELECT audible_contributor_id FROM Contributors WHERE contributor_id = 4")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(known.as_deref(), Some("B00G0WYW92"), "a known ASIN is never rewritten");
+    }
+
     use super::*;
 
     #[test]

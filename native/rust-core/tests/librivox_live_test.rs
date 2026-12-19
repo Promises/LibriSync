@@ -81,6 +81,7 @@ async fn librivox_book_through_the_pipeline() {
         dest_dir: root.join("library").join(&book.title),
         file_stem: book.title.clone(),
         write_sidecars: true,
+        supplement: Default::default(),
     };
     let progress: pipeline::ProgressFn = Arc::new(|_: Progress| {});
     let started = std::time::Instant::now();

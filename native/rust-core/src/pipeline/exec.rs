@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{DownloadPart, DownloadPlan};
+use crate::providers::{ChaptersFrom, DownloadPart, DownloadPlan};
 
 use super::args::{
     self, drm_input_args, AudioCodec, ChapterSource, Container, Cover, Drm, Input, MetaSource,
@@ -55,11 +55,22 @@ use super::fsutil::{
 use super::progress::Reporter;
 use super::sidecars::{self, CoverImage};
 use super::sniff;
+use super::supplement;
 use super::tools::{self, cancelled, ffmpeg_failure, probe, run_ffmpeg, FfmpegJob, ProbeInfo};
 use super::{
     extract, FailureKind, MediaTools, OutputFormat, PipelineError, PipelineJob, PipelineOutput,
-    ProgressFn, Stage, WORK_PREFIX,
+    ProgressFn, Stage, SupplementOutcome, WORK_PREFIX,
 };
+
+/// What a plan without a supplement says about one: nothing, when it came from the AAX
+/// fallback (no licence to carry the link); otherwise that there is none.
+fn no_supplement(plan: &DownloadPlan) -> SupplementOutcome {
+    if plan.is_aax_fallback() {
+        SupplementOutcome::NoLicence
+    } else {
+        SupplementOutcome::NotOffered
+    }
+}
 
 /// A downloaded part in the work dir.
 #[derive(Debug, Clone)]
@@ -150,6 +161,14 @@ fn part_url_headers(part: &DownloadPart) -> (&str, &crate::providers::Headers) {
     }
 }
 
+/// The size the plan states for a part, where it states one (an Audible AAXC licence).
+fn part_expected_len(part: &DownloadPart) -> Option<u64> {
+    match part {
+        DownloadPart::Aaxc { content_size, .. } => *content_size,
+        _ => None,
+    }
+}
+
 struct Executor<'a> {
     job: &'a PipelineJob,
     tools: &'a MediaTools,
@@ -211,7 +230,25 @@ pub(crate) async fn execute(
     );
 
     match exec.run().await {
-        Ok(output) => {
+        Ok(mut output) => {
+            // After the book is in place, and never at its expense.
+            if job.supplement.fetch {
+                output.supplement = Some(match &job.plan.supplement {
+                    None => no_supplement(&job.plan),
+                    Some(s) => {
+                        supplement::save(
+                            http,
+                            s,
+                            &job.dest_dir,
+                            &exec.file_stem,
+                            job.supplement.overwrite,
+                            &temp_token,
+                            &cancel,
+                        )
+                        .await
+                    }
+                });
+            }
             if let Err(e) = tokio::fs::remove_dir_all(&job.work_dir).await {
                 log::warn!("pipeline: could not remove {}: {e}", job.work_dir.display());
             }
@@ -311,7 +348,13 @@ impl Executor<'_> {
             log::info!("pipeline: part {}/{} → {}", i + 1, names.len(), target.display());
             let fetched = fetch_part(
                 self.http,
-                &PartRequest { url, headers, target: &target, part: i + 1 },
+                &PartRequest {
+                    url,
+                    headers,
+                    target: &target,
+                    part: i + 1,
+                    expected_len: part_expected_len(part),
+                },
                 &self.reporter,
                 self.cancel,
             )
@@ -410,10 +453,9 @@ impl Executor<'_> {
             }
         };
         let plan_chapters = chapters::from_plan(&self.plan().chapters);
-        let inject = if info.chapters.is_empty() && !plan_chapters.is_empty() {
-            Some(self.write_chapter_file(&plan_chapters).await?)
-        } else {
-            None
+        let inject = match self.chapters_to_write(&info, &plan_chapters) {
+            Some(list) => Some(self.write_chapter_file(&list).await?),
+            None => None,
         };
 
         let target = self.intermediate_or_final(Container::M4b);
@@ -427,7 +469,11 @@ impl Executor<'_> {
             chapters: inject.as_deref().map_or(ChapterSource::KeepSource, ChapterSource::File),
             cover: self.cover_arg(),
             keep_source_cover: true,
-            tags: if self.apply_tags { args::m4b_tags(&self.job.meta) } else { Vec::new() },
+            tags: if self.apply_tags {
+                args::m4b_tags(&self.job.meta, info.copyright.as_deref())
+            } else {
+                Vec::new()
+            },
             audio: AudioCodec::Copy,
             container: Container::M4b,
             segment: None,
@@ -489,7 +535,7 @@ impl Executor<'_> {
                 duration_ms: info.duration_ms(),
             }),
             OutputFormat::Mp3 => {
-                let list = if plan_chapters.is_empty() { info.chapters.clone() } else { plan_chapters.to_vec() };
+                let list = self.split_chapters(info, plan_chapters);
                 if list.is_empty() {
                     log::info!("pipeline: no chapters; keeping a single file");
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4b");
@@ -513,18 +559,22 @@ impl Executor<'_> {
         let plan_chapters = chapters::from_plan(&self.plan().chapters);
 
         if info.is_mp4() {
-            let list = if plan_chapters.is_empty() { info.chapters.clone() } else { plan_chapters.clone() };
+            let list = self.split_chapters(&info, &plan_chapters);
             if self.job.format == OutputFormat::Mp3 && !list.is_empty() {
                 return self.split_to_mp3(&source.path, &info, &list).await;
             }
-            let inject = if info.chapters.is_empty() && !plan_chapters.is_empty() {
-                Some(self.write_chapter_file(&plan_chapters).await?)
-            } else {
-                None
+            let written = self.chapters_to_write(&info, &plan_chapters);
+            let inject = match &written {
+                Some(list) => Some(self.write_chapter_file(list).await?),
+                None => None,
             };
             let staged = self.audio.stage(self.job.dest_dir.join(format!("{}.m4b", self.file_stem)));
             if self.apply_tags || inject.is_some() {
-                let tags = if self.apply_tags { args::m4b_tags(&self.job.meta) } else { Vec::new() };
+                let tags = if self.apply_tags {
+                    args::m4b_tags(&self.job.meta, info.copyright.as_deref())
+                } else {
+                    Vec::new()
+                };
                 let spec = OutputSpec {
                     metadata: MetaSource::KeepSource,
                     chapters: inject.as_deref().map_or(ChapterSource::KeepSource, ChapterSource::File),
@@ -539,7 +589,7 @@ impl Executor<'_> {
             } else {
                 self.copy_into_place(&source.path, &staged).await?;
             }
-            let chapter_count = if inject.is_some() { plan_chapters.len() } else { info.chapters.len() };
+            let chapter_count = written.as_ref().map_or(info.chapters.len(), Vec::len);
             return Ok(Produced { chapter_count, duration_ms: info.duration_ms() });
         }
 
@@ -551,7 +601,7 @@ impl Executor<'_> {
                     chapters: ChapterSource::KeepSource,
                     cover: self.cover_arg(),
                     keep_source_cover: true,
-                    tags: args::mp3_book_tags(&self.job.meta),
+                    tags: args::mp3_book_tags(&self.job.meta, args::Provenance::of(&self.job.plan)),
                     audio: AudioCodec::Copy,
                     container: Container::Mp3,
                     segment: None,
@@ -709,8 +759,9 @@ impl Executor<'_> {
         log::info!("pipeline: joining {} parts", paths.len());
 
         let tags = match container {
-            Container::M4b => args::m4b_tags(&self.job.meta),
-            Container::Mp3 => args::mp3_book_tags(&self.job.meta),
+            // The parts' metadata is dropped (`MetaSource::Reset`): the store's line.
+            Container::M4b => args::m4b_tags(&self.job.meta, None),
+            Container::Mp3 => args::mp3_book_tags(&self.job.meta, args::Provenance::of(&self.job.plan)),
         };
         let spec = OutputSpec {
             metadata: MetaSource::Reset,
@@ -744,6 +795,41 @@ impl Executor<'_> {
         self.output_from_m4b(&target, &joined, &chapter_list).await
     }
 
+    /// The plan's chapters to write into an M4B made from one file whose own markers are
+    /// `info.chapters`, or `None` to keep the file's. They go in when the file has none,
+    /// or when they are timed for this very file ([`ChaptersFrom::replaces_embedded`]:
+    /// Audible's licence, or the licensed version's metadata that corrects it), which
+    /// Libation writes over the file's own markers too. The last chapter then runs to
+    /// the end of the audio, as in Libation's `Converter_RetrievedMetadata`.
+    fn chapters_to_write(&self, info: &ProbeInfo, plan_chapters: &[Chapter]) -> Option<Vec<Chapter>> {
+        if plan_chapters.is_empty() {
+            return None;
+        }
+        let from = self.plan().chapters_from;
+        if !info.chapters.is_empty() && !from.replaces_embedded() {
+            return None;
+        }
+        log::info!(
+            "pipeline: writing {} chapters from the plan ({from:?}) over the file's {}",
+            plan_chapters.len(),
+            info.chapters.len()
+        );
+        Some(chapters::end_at_duration(plan_chapters.to_vec(), info.duration_ms()))
+    }
+
+    /// The chapters to split one file by for MP3 output: the plan's, unless they are only
+    /// Audible's default-version chapters and the file has markers of its own (the AAX
+    /// fallback's file knows its own chapters better).
+    fn split_chapters(&self, info: &ProbeInfo, plan_chapters: &[Chapter]) -> Vec<Chapter> {
+        let file_knows_better = self.plan().chapters_from == ChaptersFrom::DefaultVersionMetadata
+            && !info.chapters.is_empty();
+        if plan_chapters.is_empty() || file_knows_better {
+            info.chapters.clone()
+        } else {
+            plan_chapters.to_vec()
+        }
+    }
+
     async fn write_chapter_file(&mut self, list: &[Chapter]) -> Result<PathBuf, PipelineError> {
         let path = self.work("chapters.ffmeta");
         tokio::fs::write(&path, chapters::ffmetadata(list))
@@ -757,12 +843,19 @@ impl Executor<'_> {
 
     /// Port of `encodeChaptersToMp3`: one `NN - Title.mp3` per chapter, ID3v2.3 tags,
     /// cover as APIC. An MP3 source is cut with a stream copy (no lossy re-encode).
+    /// Chapters under [`chapters::MIN_SPLIT_CHAPTER_MS`] are merged into the next, and
+    /// the last one runs to the end of the audio, as Libation splits.
     async fn split_to_mp3(
         &mut self,
         source: &Path,
         info: &ProbeInfo,
         list: &[Chapter],
     ) -> Result<Produced, PipelineError> {
+        let list = chapters::end_at_duration(
+            chapters::combine_short(list, chapters::MIN_SPLIT_CHAPTER_MS),
+            info.duration_ms(),
+        );
+        let list = list.as_slice();
         let total = list.len();
         let audio = if info.audio.as_ref().map(|a| a.codec.as_str()) == Some("mp3") {
             AudioCodec::Copy
@@ -785,7 +878,7 @@ impl Executor<'_> {
                 chapters: ChapterSource::Drop,
                 cover: self.cover_arg(),
                 keep_source_cover: false,
-                tags: args::mp3_chapter_tags(&self.job.meta, &chapter.title, n, total),
+                tags: args::mp3_chapter_tags(&self.job.meta, args::Provenance::of(&self.job.plan), &chapter.title, n, total),
                 audio,
                 container: Container::Mp3,
                 segment: Some((
@@ -916,6 +1009,7 @@ impl Executor<'_> {
             duration_ms: produced.duration_ms,
             chapter_count: produced.chapter_count,
             format: self.job.format,
+            supplement: None,
         })
     }
 }
@@ -928,10 +1022,15 @@ impl Executor<'_> {
     /// are kept, ours are added. Files ffmpeg already tagged here are only read. A failure
     /// leaves that file as it was, untagged, and is logged: the server's tag task retries
     /// it, and a good book isn't failed over its tags.
+    ///
+    /// When the pipeline applies its own tags, an M4B also gets the book tags ffmpeg can't
+    /// write (`args::m4b_extra_tags`: Audiobookshelf's `com.pilabor.tone` atoms, `asin`)
+    /// in the same rewrite. A store's file delivered as it is gets only the identity tags.
     async fn write_identity_tags(&self) {
         let Some(identity) = self.job.meta.identity() else { return };
+        let extra = if self.apply_tags { args::m4b_extra_tags(&self.job.meta, args::Provenance::of(&self.job.plan)) } else { Vec::new() };
         for (temp, final_path) in self.audio.staged() {
-            match super::tagging::ensure_tagged(self.tools, temp, &self.job.meta, &identity).await {
+            match super::tagging::ensure_tagged_with(self.tools, temp, &self.job.meta, &identity, &extra).await {
                 Ok(_) => {}
                 Err(e) => log::warn!("pipeline: identity tags not written to {}: {e}", final_path.display()),
             }
@@ -953,7 +1052,26 @@ mod tests {
     }
 
     fn plan(parts: Vec<DownloadPart>, join: bool) -> DownloadPlan {
-        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false }
+        DownloadPlan { parts, embed_metadata: true, chapters: Vec::<PlanChapter>::new(), join_parts: join, licence_throttled: false, acr: None, locale: None, supplement: None, chapters_from: Default::default() }
+    }
+
+    /// The AAX fallback rescued the audio without a licence: that is no answer about a
+    /// PDF, so it must not read as "this title has none".
+    #[test]
+    fn a_plan_from_the_aax_fallback_says_nothing_about_a_supplement() {
+        let aax = plan(
+            vec![DownloadPart::Aax {
+                url: "https://x/book.aax".into(),
+                headers: Default::default(),
+                activation_bytes: "1a2b3c4d".into(),
+                filename: "book.aax".into(),
+            }],
+            false,
+        );
+        assert_eq!(no_supplement(&aax), SupplementOutcome::NoLicence);
+        assert_eq!(no_supplement(&plan(Vec::new(), false)), SupplementOutcome::NotOffered);
+        let json = serde_json::to_value(SupplementOutcome::NoLicence).unwrap();
+        assert_eq!(json["status"], "no_licence");
     }
 
     #[test]

@@ -9,14 +9,15 @@
 import * as SecureStore from 'expo-secure-store';
 import {
   accountProvider,
+  ensureValidToken,
   isStoreAccount,
   providerSyncLibrary,
-  refreshToken,
-  saveAccount,
+  RustBridgeError,
   syncLibrary,
 } from '../../modules/expo-rust-bridge';
 import type { Account, ProviderId, SyncStats } from '../../modules/expo-rust-bridge';
 import { isStandalonePaused } from './server/connection';
+import { maskAccountName } from './diagnostics';
 
 /**
  * Thrown by a phone-side sync while the phone is connected to a LibriSync Server: the
@@ -41,50 +42,71 @@ export interface SyncAllResult {
   succeeded: number;
   /** Display names of accounts that failed, for the summary alert. */
   failed: string[];
-  /** Full stats across every account, so the sync report covers a multi-account run. */
+  /**
+   * Full stats across every account, so the sync report covers a multi-account run.
+   * Lines are tagged with the masked account name ({@link maskAccountName}): this is
+   * what users paste into bug reports.
+   */
   totals: SyncStats;
 }
 
 /**
- * Mint a new access token for an account and persist it, unconditionally.
+ * Seconds of life an Audible access token must have left before an API call made from
+ * here (a sync, a download); below it the token is refreshed first.
+ */
+export const TOKEN_MIN_SECONDS_LEFT = 5 * 60;
+
+/**
+ * Asking for this much life always refreshes: Audible access tokens live an hour.
+ * Kept well inside what Rust's chrono `Duration` accepts.
+ */
+const FORCE_REFRESH_SECONDS = 24 * 60 * 60;
+
+/**
+ * Mint a new access token for an account, unconditionally.
  *
- * Exported so the Accounts screen's "Refresh Token" button and the automatic
- * pre-sync refresh below mint tokens exactly the same way.
+ * Exported for the Accounts screen's "Refresh Token" button. Goes through Rust's
+ * single-flight refresh, which persists only the new tokens on the stored row — so it
+ * can't race a background refresh, or save back a stale copy of the account.
  */
 export async function refreshAccountToken(dbPath: string, account: Account): Promise<Account> {
-  const newTokens = await refreshToken(account);
-  const newExpiry = new Date(Date.now() + parseInt(newTokens.expires_in.toString(), 10) * 1000);
-  const refreshed: Account = {
-    ...account,
-    identity: {
-      ...account.identity!,
-      access_token: { token: newTokens.access_token, expires_at: newExpiry.toISOString() },
-      refresh_token: newTokens.refresh_token || account.identity!.refresh_token,
-    },
-  };
-
-  await saveAccount(dbPath, refreshed);
-  return refreshed;
+  return ensureToken(dbPath, account, FORCE_REFRESH_SECONDS);
 }
 
 /**
- * Audible access tokens are short-lived, so refresh before a sync when the token
- * is nearly expired. Returns the account to sync with — refreshed and persisted,
- * or the original when no refresh was needed.
- *
- * Only Audible has refreshable tokens today; Libro.fm's bearer token doesn't expire
- * on a schedule we can see, and its provider's `refresh` is a no-op.
+ * Audible access tokens are short-lived, so make sure one has a few minutes left
+ * before an API call. Returns the account to use — the stored one, refreshed if it
+ * needed it. Other providers' accounts are returned unchanged: only Audible has
+ * refreshable tokens today (Libro.fm's bearer token doesn't expire on a schedule we can
+ * see, and its provider's `refresh` is a no-op).
  */
-async function withFreshToken(dbPath: string, account: Account): Promise<Account> {
+export async function withFreshToken(dbPath: string, account: Account): Promise<Account> {
   if (accountProvider(account) !== 'audible') return account;
+  return ensureToken(dbPath, account, TOKEN_MIN_SECONDS_LEFT);
+}
 
-  const expiresAt = account.identity?.access_token?.expires_at;
-  if (!expiresAt) return account;
+/** {@link ensureValidToken}, with Amazon's refusal turned into what the user must do. */
+async function ensureToken(dbPath: string, account: Account, minSecondsLeft: number): Promise<Account> {
+  try {
+    return await ensureValidToken(dbPath, account.account_id, minSecondsLeft);
+  } catch (error) {
+    throw explainAuthExpired(account, error);
+  }
+}
 
-  const minutesUntilExpiry = (new Date(expiresAt).getTime() - Date.now()) / 1000 / 60;
-  if (minutesUntilExpiry >= 5) return account;
-
-  return refreshAccountToken(dbPath, account);
+/**
+ * The error to show for a failed call on `account`: when the store refused its saved
+ * credential (`auth_expired`), one that says which account must sign in again; any other
+ * error unchanged. Every caller that talks to a store on an account's behalf uses it, so
+ * the user sees the same advice whichever action ran into the refusal.
+ */
+export function explainAuthExpired(account: Account, error: unknown): unknown {
+  if (error instanceof RustBridgeError && error.code === 'auth_expired') {
+    return new Error(
+      `The store no longer accepts the sign-in for ${account.account_name}. Sign in to this account again.`,
+    );
+  }
+  return error;
 }
 
 /**
@@ -105,10 +127,14 @@ export async function syncProviderAccount(
   }
   const synced = await withFreshToken(dbPath, account);
 
-  const stats =
-    provider === 'audible'
+  let stats: SyncStats;
+  try {
+    stats = provider === 'audible'
       ? await syncLibrary(dbPath, synced, onProgress)
       : await providerSyncLibrary(provider, dbPath, synced, onProgress);
+  } catch (error) {
+    throw explainAuthExpired(synced, error);
+  }
 
   return { stats, account: synced };
 }
@@ -132,15 +158,19 @@ export async function syncAllProviderAccounts(
     books_updated: 0,
     books_absent: 0,
     errors: [],
+    notes: [],
     items_failed: 0,
     has_more: false,
     pages: [],
   };
   const failed: string[] = [];
+  // Why an account's absent check didn't run, so the combined report still says so.
+  const skippedChecks: string[] = [];
 
   const stores = accounts.filter(isStoreAccount);
   for (const account of stores) {
     const name = formatName(account);
+    const reportName = maskAccountName(name, account.account_id);
     try {
       const { stats } = await syncProviderAccount(dbPath, account, onProgress);
       totals.total_items += stats.total_items;
@@ -150,15 +180,20 @@ export async function syncAllProviderAccounts(
       totals.books_absent += stats.books_absent;
       totals.items_failed += stats.items_failed ?? 0;
       // Tag each line with its account: a mixed report is unreadable otherwise.
-      totals.errors.push(...stats.errors.map((error) => `${name}: ${error}`));
-      totals.pages!.push(...(stats.pages ?? []));
+      totals.errors.push(...stats.errors.map((error) => `${reportName}: ${error}`));
+      totals.notes!.push(...(stats.notes ?? []).map((note) => `${reportName}: ${note}`));
+      // Each account's pages restart at 1 (per marketplace, for Audible): tag them so
+      // the report keeps two accounts' trails apart.
+      totals.pages!.push(...(stats.pages ?? []).map((page) => ({ ...page, account: reportName })));
+      if (stats.absent_skipped) skippedChecks.push(`${reportName}: ${stats.absent_skipped}`);
     } catch (error) {
-      console.error(`[providerAccounts] Sync failed for ${account.account_id}:`, error);
+      console.error(`[providerAccounts] Sync failed for ${reportName}:`, error);
       failed.push(name);
-      totals.errors.push(`${name}: sync failed: ${(error as any)?.message ?? String(error)}`);
+      totals.errors.push(`${reportName}: sync failed: ${(error as any)?.message ?? String(error)}`);
     }
   }
 
+  if (skippedChecks.length > 0) totals.absent_skipped = skippedChecks.join('; ');
   return { succeeded: stores.length - failed.length, failed, totals };
 }
 

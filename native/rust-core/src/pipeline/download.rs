@@ -1,15 +1,22 @@
 //! Resumable single-file HTTP download.
 //!
-//! Replaces `download::PersistentDownloadManager` for the pipeline, fixing the bugs the
-//! Android engine lives with (`persistent_manager.rs`): a cancel no longer looks like a
-//! completed download, the final length is checked against `Content-Length` /
-//! `Content-Range`, a `200` answer to a `Range` request restarts from zero instead of
-//! appending a second copy, stalled sockets time out, and transient failures are retried
-//! in-run with backoff.
+//! The core, [`fetch_resumable`], is shared by both download engines: the pipeline
+//! (here, via [`fetch_part`]) and the Android app's `download::PersistentDownloadManager`.
+//! A cancel is reported as [`FailureKind::Cancelled`], never as a finished download; the
+//! final length is checked against `Content-Length` / `Content-Range`; a `200` answer to
+//! a `Range` request restarts from zero instead of appending a second copy (Libation
+//! 44cae690); stalled sockets time out; a `206` that delivers its whole range short of
+//! the end is followed at once by a request for the next range (0debb98d); and dropped
+//! connections and early EOFs reconnect with a new `Range`, with backoff, until
+//! [`RetryPolicy::max_attempts`] consecutive attempts gain nothing (Libation e165d300,
+//! 5503a9d7, 4cd78478, a606a552, 8cc9da4f). A response that announces no length is
+//! accepted as complete only when nothing else states the size (`Fetch::expected_len`).
+//! The engines differ only in their [`FetchSink`]: where the validator of a partial is
+//! kept and where progress goes.
 //!
-//! Layout: bytes stream into `<target>.part`; only a verified-complete file is renamed
-//! to `<target>`. A later run finds either the finished file (reused) or the partial
-//! (resumed with `Range`).
+//! Pipeline layout: bytes stream into `<target>.part`; only a verified-complete file is
+//! renamed to `<target>`. A later run finds either the finished file (reused) or the
+//! partial (resumed with `Range`).
 //!
 //! A partial is only resumed against the object it came from. When a download starts,
 //! `<target>.part.meta` records the total length and the `ETag` / `Last-Modified` the
@@ -45,6 +52,76 @@ const MAX_ATTEMPTS: u32 = 5;
 const BASE_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const WRITE_BUFFER: usize = 256 * 1024;
+/// The least a whole short `206` must deliver for the next range to be requested at once.
+/// A server serving in blocks sends real blocks (megabytes); one that hands out a few
+/// bytes per response is misbehaving, and following it without a pause would be a tight
+/// request loop. Below this, it is a retry with the usual backoff.
+const MIN_BLOCK: u64 = 64 * 1024;
+
+/// Timing of [`fetch_resumable`]. Production uses [`RetryPolicy::default`]; tests
+/// shorten it so a reconnect or a stall doesn't cost real seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetryPolicy {
+    /// Give up on a response whose headers or next chunk take longer than this.
+    pub stall_timeout: Duration,
+    /// Consecutive failed attempts (no bytes gained) before giving up.
+    pub max_attempts: u32,
+    /// First retry delay; doubles per consecutive failure, capped at `max_backoff`.
+    pub base_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            stall_timeout: STALL_TIMEOUT,
+            max_attempts: MAX_ATTEMPTS,
+            base_backoff: BASE_BACKOFF,
+            max_backoff: MAX_BACKOFF,
+        }
+    }
+}
+
+/// Where [`fetch_resumable`] keeps the record of which object a partial file holds, and
+/// where it reports progress. Only `fetch_resumable` calls these.
+pub(crate) trait FetchSink {
+    /// Which object the non-empty partial at `partial` came from. `None` means unknown:
+    /// the partial is discarded and the download starts over.
+    async fn recall(&mut self, partial: &Path) -> Option<PartMeta>;
+    /// Record the object a download from zero is about to write into `partial`. Called
+    /// before its first byte lands.
+    async fn remember(&mut self, partial: &Path, meta: &PartMeta) -> Result<(), PipelineError>;
+    /// `partial` was emptied; forget what it held.
+    async fn forget(&mut self, partial: &Path);
+    /// `done` bytes are in `partial` (some may still be buffered) of `total`, if known.
+    /// `force` marks the start and end of an attempt; anything else may be throttled.
+    async fn progress(&mut self, done: u64, total: Option<u64>, rate: Option<u64>, force: bool);
+}
+
+/// The pipeline's sink: the validator lives in `<partial>.meta`, progress goes to the
+/// job's [`Reporter`].
+struct PipelineSink<'a> {
+    reporter: &'a Reporter,
+    part: usize,
+}
+
+impl FetchSink for PipelineSink<'_> {
+    async fn recall(&mut self, partial: &Path) -> Option<PartMeta> {
+        read_meta(partial).await
+    }
+
+    async fn remember(&mut self, partial: &Path, meta: &PartMeta) -> Result<(), PipelineError> {
+        write_meta(partial, meta).await
+    }
+
+    async fn forget(&mut self, partial: &Path) {
+        remove_meta(partial).await;
+    }
+
+    async fn progress(&mut self, done: u64, total: Option<u64>, rate: Option<u64>, force: bool) {
+        self.reporter.download(self.part, done, total, rate, force);
+    }
+}
 
 /// Where a part's bytes came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +140,9 @@ pub(crate) struct PartRequest<'a> {
     pub target: &'a Path,
     /// 1-based part number, for progress.
     pub part: usize,
+    /// The size the plan states for this part ([`crate::providers::DownloadPart::Aaxc`]'s
+    /// `content_size`), used only when the server announces no length.
+    pub expected_len: Option<u64>,
 }
 
 /// The partial-download path for `target`.
@@ -132,12 +212,12 @@ impl PartMeta {
     }
 }
 
-async fn read_meta(partial: &Path) -> Option<PartMeta> {
+pub(crate) async fn read_meta(partial: &Path) -> Option<PartMeta> {
     let bytes = tokio::fs::read(partial_meta_path(partial)).await.ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-async fn write_meta(partial: &Path, meta: &PartMeta) -> Result<(), PipelineError> {
+pub(crate) async fn write_meta(partial: &Path, meta: &PartMeta) -> Result<(), PipelineError> {
     let path = partial_meta_path(partial);
     let json = serde_json::to_vec(meta).map_err(|e| {
         PipelineError::new(FailureKind::Io, format!("encoding {}: {e}", path.display()))
@@ -147,14 +227,21 @@ async fn write_meta(partial: &Path, meta: &PartMeta) -> Result<(), PipelineError
         .map_err(|e| io_error(format_args!("writing {}", path.display()), e))
 }
 
-async fn remove_meta(partial: &Path) {
+pub(crate) async fn remove_meta(partial: &Path) {
     let _ = tokio::fs::remove_file(partial_meta_path(partial)).await;
 }
 
 /// Outcome of one HTTP attempt.
 enum Attempt {
-    Complete,
-    /// Worth another try. `progressed` = bytes were gained, so the failure counter resets.
+    /// The partial holds the whole object, of this length.
+    Complete(u64),
+    /// A `206` delivered its whole range cleanly, at least [`MIN_BLOCK`] bytes of it, and
+    /// stopped short of the object's end: a server that serves large files in blocks. Ask
+    /// for the next range at once — no backoff, no warning (Libation 0debb98d: only a
+    /// range that itself ended early is a failure).
+    NextRange,
+    /// Worth another try. `progressed` = the partial now holds more than it did before the
+    /// attempt, so the failure counter resets.
     Retry { error: PipelineError, progressed: bool },
 }
 
@@ -174,7 +261,9 @@ pub(crate) fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u6
     Some((start, total))
 }
 
-fn header_map(headers: &Headers) -> Result<HeaderMap, PipelineError> {
+pub(crate) fn header_map<'h>(
+    headers: impl IntoIterator<Item = (&'h String, &'h String)>,
+) -> Result<HeaderMap, PipelineError> {
     let mut map = HeaderMap::new();
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
@@ -191,7 +280,7 @@ fn header_map(headers: &Headers) -> Result<HeaderMap, PipelineError> {
 /// Classify a reqwest error. Everything that isn't a malformed request is transient.
 /// The URL is stripped from the message: download links are signed, and this message
 /// ends up in queue errors, history and webhooks.
-fn network_error(e: reqwest::Error) -> PipelineError {
+pub(crate) fn network_error(e: reqwest::Error) -> PipelineError {
     let e = e.without_url();
     if e.is_builder() {
         PipelineError::new(FailureKind::InvalidPlan, format!("bad download URL: {e}"))
@@ -200,7 +289,7 @@ fn network_error(e: reqwest::Error) -> PipelineError {
     }
 }
 
-fn status_error(status: StatusCode) -> PipelineError {
+pub(crate) fn status_error(status: StatusCode) -> PipelineError {
     match status.as_u16() {
         401 | 403 | 410 => PipelineError::new(
             FailureKind::Expired,
@@ -236,30 +325,76 @@ pub(crate) async fn fetch_part(
     }
     let headers = header_map(req.headers)?;
     let partial = partial_path(req.target);
+    let label = format!("pipeline: part {}", req.part);
+    let fetch = Fetch {
+        url: req.url,
+        headers: &headers,
+        partial: &partial,
+        label: &label,
+        expected_len: req.expected_len,
+    };
+    let mut sink = PipelineSink { reporter, part: req.part };
+    fetch_resumable(http, &fetch, &mut sink, &RetryPolicy::default(), cancel).await?;
+    tokio::fs::rename(&partial, req.target)
+        .await
+        .map_err(|e| io_error(format_args!("finishing {}", req.target.display()), e))?;
+    remove_meta(&partial).await;
+    Ok(Fetched::Downloaded)
+}
+
+/// One resumable download into `partial`.
+pub(crate) struct Fetch<'a> {
+    pub url: &'a str,
+    pub headers: &'a HeaderMap,
+    /// The file the bytes go into. A non-empty one is resumed if the sink can say which
+    /// object it holds.
+    pub partial: &'a Path,
+    /// Prefix for log lines ("pipeline: part 2").
+    pub label: &'a str,
+    /// The object's size from elsewhere (an Audible licence's `content_size_in_bytes`).
+    /// The server's own length always wins; this only stands in when the server gives
+    /// none (a `200` without `Content-Length`, a `Content-Range` total of `*`). Then the
+    /// download is complete only at exactly this size, instead of at whatever EOF.
+    pub expected_len: Option<u64>,
+}
+
+/// Download `fetch.url` into `fetch.partial`, resuming what is there, reconnecting with a
+/// new `Range` after a dropped connection, early EOF or short `206`, and verifying the
+/// final length against what the server announced. Returns the complete file's length.
+///
+/// Gives up when `policy.max_attempts` consecutive attempts gain no bytes. A cancel
+/// returns [`FailureKind::Cancelled`] with the partial flushed, so it can be resumed;
+/// any other error leaves whatever verified-in-order bytes were received in place.
+pub(crate) async fn fetch_resumable<S: FetchSink>(
+    http: &reqwest::Client,
+    fetch: &Fetch<'_>,
+    sink: &mut S,
+    policy: &RetryPolicy,
+    cancel: &CancellationToken,
+) -> Result<u64, PipelineError> {
     let mut failures = 0u32;
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        match attempt(http, req, &headers, &partial, reporter, cancel).await? {
-            Attempt::Complete => {
-                tokio::fs::rename(&partial, req.target).await.map_err(|e| {
-                    io_error(format_args!("finishing {}", req.target.display()), e)
-                })?;
-                remove_meta(&partial).await;
-                return Ok(Fetched::Downloaded);
+        match attempt(http, fetch, sink, policy, cancel).await? {
+            Attempt::Complete(len) => return Ok(len),
+            Attempt::NextRange => {
+                failures = 0;
+                log::debug!("{}: range delivered; requesting the next one", fetch.label);
             }
             Attempt::Retry { error, progressed } => {
                 failures = if progressed { 1 } else { failures + 1 };
-                if failures >= MAX_ATTEMPTS {
+                if failures >= policy.max_attempts.max(1) {
                     return Err(error);
                 }
-                let delay = BASE_BACKOFF
+                let delay = policy
+                    .base_backoff
                     .saturating_mul(1 << (failures - 1).min(8))
-                    .min(MAX_BACKOFF);
+                    .min(policy.max_backoff);
                 log::warn!(
-                    "pipeline: part {} attempt failed ({}); retrying in {delay:?}",
-                    req.part,
+                    "{}: attempt failed ({}); retrying in {delay:?}",
+                    fetch.label,
                     error.message
                 );
                 tokio::select! {
@@ -272,8 +407,8 @@ pub(crate) async fn fetch_part(
 }
 
 /// Empty a partial download and forget which object it belonged to.
-async fn truncate(path: &Path) -> Result<(), PipelineError> {
-    remove_meta(path).await;
+async fn truncate<S: FetchSink>(sink: &mut S, path: &Path) -> Result<(), PipelineError> {
+    sink.forget(path).await;
     File::create(path)
         .await
         .map(|_| ())
@@ -282,23 +417,24 @@ async fn truncate(path: &Path) -> Result<(), PipelineError> {
 
 /// One request: send, interpret the status, stream the body onto the partial file.
 /// `Err` is final (cancel, expired, disk full, bad plan); `Attempt::Retry` is not.
-async fn attempt(
+async fn attempt<S: FetchSink>(
     http: &reqwest::Client,
-    req: &PartRequest<'_>,
-    headers: &HeaderMap,
-    partial: &Path,
-    reporter: &Reporter,
+    fetch: &Fetch<'_>,
+    sink: &mut S,
+    policy: &RetryPolicy,
     cancel: &CancellationToken,
 ) -> Result<Attempt, PipelineError> {
+    let label = fetch.label;
+    let partial = fetch.partial;
     let mut offset = tokio::fs::metadata(partial).await.map(|m| m.len()).unwrap_or(0);
-    let stored = if offset > 0 { read_meta(partial).await } else { None };
+    let stored = if offset > 0 { sink.recall(partial).await } else { None };
     if offset > 0 && stored.is_none() {
         // Nothing says which object these bytes came from, so they can't be trusted.
-        log::warn!("pipeline: part {}: partial file has no record of its source; restarting", req.part);
-        truncate(partial).await?;
+        log::warn!("{label}: partial file has no record of its source; restarting");
+        truncate(sink, partial).await?;
         offset = 0;
     }
-    let mut request = http.get(req.url).headers(headers.clone());
+    let mut request = http.get(fetch.url).headers(fetch.headers.clone());
     if offset > 0 {
         request = request.header(RANGE, format!("bytes={offset}-"));
         if let Some(validator) = stored.as_ref().and_then(PartMeta::if_range) {
@@ -309,7 +445,7 @@ async fn attempt(
     }
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled()),
-        r = tokio::time::timeout(STALL_TIMEOUT, request.send()) => r,
+        r = tokio::time::timeout(policy.stall_timeout, request.send()) => r,
     };
     let response = match response {
         Err(_) => {
@@ -335,7 +471,7 @@ async fn attempt(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range);
 
-    // What this response says about the object, to compare with the stored sidecar.
+    // What this response says about the object, to compare with the stored record.
     let different_object = |total: Option<u64>| {
         let seen = PartMeta::from_headers(response.headers(), total);
         stored.as_ref().is_some_and(|stored| !stored.same_object(&seen))
@@ -346,11 +482,10 @@ async fn attempt(
         StatusCode::PARTIAL_CONTENT if offset > 0 => match content_range {
             Some((Some(start), total)) if start == offset && different_object(total) => {
                 log::warn!(
-                    "pipeline: part {}: the file on the server changed since the partial \
-                     download; restarting",
-                    req.part
+                    "{label}: the file on the server changed since the partial download; \
+                     restarting"
                 );
-                truncate(partial).await?;
+                truncate(sink, partial).await?;
                 return Ok(Attempt::Retry {
                     error: PipelineError::new(
                         FailureKind::Http,
@@ -361,11 +496,8 @@ async fn attempt(
             }
             Some((Some(start), total)) if start == offset => (offset, total),
             _ => {
-                log::warn!(
-                    "pipeline: part {}: server resumed at the wrong offset; restarting",
-                    req.part
-                );
-                truncate(partial).await?;
+                log::warn!("{label}: server resumed at the wrong offset; restarting");
+                truncate(sink, partial).await?;
                 return Ok(Attempt::Retry {
                     error: PipelineError::new(FailureKind::Http, "server sent an unexpected range"),
                     progressed: false,
@@ -377,11 +509,11 @@ async fn attempt(
                 && !different_object(Some(offset))
             {
                 // The partial already holds every byte.
-                reporter.download(req.part, offset, Some(offset), None, true);
-                return Ok(Attempt::Complete);
+                sink.progress(offset, Some(offset), None, true).await;
+                return Ok(Attempt::Complete(offset));
             }
-            log::warn!("pipeline: part {}: partial file is unusable; restarting", req.part);
-            truncate(partial).await?;
+            log::warn!("{label}: partial file is unusable; restarting");
+            truncate(sink, partial).await?;
             return Ok(Attempt::Retry {
                 error: PipelineError::new(FailureKind::Http, "server refused the resume range"),
                 progressed: false,
@@ -390,11 +522,8 @@ async fn attempt(
         s if s.is_success() => {
             if offset > 0 {
                 // A 200 to a Range request is the whole file: appending it would corrupt
-                // the partial (the Android manager's bug), so start over.
-                log::info!(
-                    "pipeline: part {}: server ignored the resume range; restarting from zero",
-                    req.part
-                );
+                // the partial (Libation 44cae690), so start over.
+                log::info!("{label}: server ignored the resume range; restarting from zero");
             }
             (0, response.content_length())
         }
@@ -406,7 +535,7 @@ async fn attempt(
 
     let file = if start_at == 0 {
         // Record which object the partial will hold before the first byte lands in it.
-        write_meta(partial, &PartMeta::from_headers(response.headers(), total)).await?;
+        sink.remember(partial, &PartMeta::from_headers(response.headers(), total)).await?;
         File::create(partial).await
     } else {
         OpenOptions::new().append(true).open(partial).await
@@ -415,12 +544,13 @@ async fn attempt(
     let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file);
 
     let mut done = start_at;
-    let initial = start_at;
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
     let mut rate: Option<u64> = None;
-    reporter.download(req.part, done, total, None, true);
+    sink.progress(done, total, None, true).await;
 
+    // A 206's own Content-Length is the size of the range it serves.
+    let body_len = response.content_length();
     let mut stream = response.bytes_stream();
     let stream_error: Option<PipelineError> = loop {
         let next = tokio::select! {
@@ -429,13 +559,13 @@ async fn attempt(
                 let _ = writer.flush().await;
                 return Err(cancelled());
             }
-            next = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => next,
+            next = tokio::time::timeout(policy.stall_timeout, stream.next()) => next,
         };
         match next {
             Err(_) => {
                 break Some(PipelineError::new(
                     FailureKind::Network,
-                    format!("download stalled for {}s", STALL_TIMEOUT.as_secs()),
+                    format!("download stalled for {}s", policy.stall_timeout.as_secs()),
                 ))
             }
             Ok(None) => break None,
@@ -453,7 +583,7 @@ async fn attempt(
                     window_start = Instant::now();
                     window_bytes = 0;
                 }
-                reporter.download(req.part, done, total, rate, false);
+                sink.progress(done, total, rate, false).await;
             }
         }
     };
@@ -462,33 +592,87 @@ async fn attempt(
         .await
         .map_err(|e| io_error(format_args!("writing {}", partial.display()), e))?;
     drop(writer);
-    let progressed = done > initial;
+    // Progress is measured against what was on disk before this attempt, not where this
+    // response started writing: after a `200` restart that is zero, and a server that
+    // ignores `Range` and keeps dropping the connection (archive.org's on-the-fly zips)
+    // would otherwise "progress" on every attempt and be retried forever.
+    let progressed = done > offset;
 
     if let Some(error) = stream_error {
         return Ok(Attempt::Retry { error, progressed });
     }
     let on_disk = tokio::fs::metadata(partial).await.map(|m| m.len()).unwrap_or(0);
+    // A whole range, as its own Content-Length announced it, received in order: the
+    // server serves in blocks. One without a length, or cut short, is not that.
+    let whole_range = is_whole_block(
+        status == StatusCode::PARTIAL_CONTENT && progressed,
+        body_len,
+        done - start_at,
+    );
+    judge_length(
+        on_disk,
+        total,
+        fetch.expected_len,
+        whole_range,
+        progressed,
+        sink,
+        partial,
+        rate,
+    )
+    .await
+}
+
+/// Whether a cleanly ended `206` that gained bytes (`partial_and_progressed`) was a whole
+/// block: it delivered exactly the length it announced (`body_len`), and at least
+/// [`MIN_BLOCK`] of it.
+fn is_whole_block(partial_and_progressed: bool, body_len: Option<u64>, received: u64) -> bool {
+    partial_and_progressed && body_len == Some(received) && received >= MIN_BLOCK
+}
+
+/// Decide what a cleanly ended response left on disk. The server's length (`announced`)
+/// decides; without one, `expected` (the licence's size) stands in, and only with
+/// neither is whatever arrived accepted (Libation 44cae690 refuses that case outright;
+/// non-Audible stores have no other size to check against). `whole_range`: the response
+/// was a `206` that delivered its entire range, so stopping short of the end is a server
+/// serving in blocks, not a failure.
+#[allow(clippy::too_many_arguments)]
+async fn judge_length<S: FetchSink>(
+    on_disk: u64,
+    announced: Option<u64>,
+    expected: Option<u64>,
+    whole_range: bool,
+    progressed: bool,
+    sink: &mut S,
+    partial: &Path,
+    rate: Option<u64>,
+) -> Result<Attempt, PipelineError> {
+    let (total, whose) = match (announced, expected) {
+        (Some(total), _) => (Some(total), "the server announced"),
+        (None, Some(expected)) => (Some(expected), "the licence states"),
+        (None, None) => (None, ""),
+    };
     match total {
+        Some(total) if on_disk < total && whole_range => Ok(Attempt::NextRange),
         Some(total) if on_disk < total => Ok(Attempt::Retry {
             error: PipelineError::new(
                 FailureKind::Network,
-                format!("connection closed early ({on_disk} of {total} bytes)"),
+                format!("connection closed early ({on_disk} of {total} bytes {whose})"),
             ),
             progressed,
         }),
         Some(total) if on_disk > total => {
-            truncate(partial).await?;
+            truncate(sink, partial).await?;
             Ok(Attempt::Retry {
                 error: PipelineError::new(
                     FailureKind::Http,
-                    format!("received {on_disk} bytes but the server announced {total}"),
+                    format!("received {on_disk} bytes but {whose} {total}"),
                 ),
                 progressed: false,
             })
         }
         _ => {
-            reporter.download(req.part, on_disk, Some(on_disk), rate, true);
-            Ok(Attempt::Complete)
+            sink.progress(on_disk, Some(on_disk), rate, true).await;
+            Ok(Attempt::Complete(on_disk))
         }
     }
 }
@@ -504,6 +688,19 @@ mod tests {
         assert_eq!(parse_content_range("bytes */1000"), Some((None, Some(1000))));
         assert_eq!(parse_content_range("items 1-2/3"), None);
         assert_eq!(parse_content_range("bytes x-y/z"), None);
+    }
+
+    #[test]
+    fn only_a_whole_block_of_real_size_skips_the_backoff() {
+        assert!(is_whole_block(true, Some(MIN_BLOCK), MIN_BLOCK));
+        assert!(is_whole_block(true, Some(4 * 1024 * 1024), 4 * 1024 * 1024));
+        // A few bytes per response is a misbehaving server: back off.
+        assert!(!is_whole_block(true, Some(1_000), 1_000));
+        // Cut short of its own length, or no length at all.
+        assert!(!is_whole_block(true, Some(MIN_BLOCK * 2), MIN_BLOCK));
+        assert!(!is_whole_block(true, None, MIN_BLOCK));
+        // Not a 206, or nothing gained.
+        assert!(!is_whole_block(false, Some(MIN_BLOCK), MIN_BLOCK));
     }
 
     #[test]
@@ -547,6 +744,96 @@ mod tests {
         let no_tag = meta(Some(100), None, Some("Mon"));
         assert!(!no_tag.same_object(&meta(Some(100), None, Some("Tue"))));
         assert!(no_tag.same_object(&meta(Some(100), Some("\"x\""), Some("Mon"))));
+    }
+
+    /// A sink that keeps the partial's record in memory.
+    #[derive(Default)]
+    struct MemorySink {
+        meta: Option<PartMeta>,
+    }
+
+    impl FetchSink for MemorySink {
+        async fn recall(&mut self, _partial: &Path) -> Option<PartMeta> {
+            self.meta.clone()
+        }
+        async fn remember(&mut self, _partial: &Path, meta: &PartMeta) -> Result<(), PipelineError> {
+            self.meta = Some(meta.clone());
+            Ok(())
+        }
+        async fn forget(&mut self, _partial: &Path) {
+            self.meta = None;
+        }
+        async fn progress(&mut self, _: u64, _: Option<u64>, _: Option<u64>, _: bool) {}
+    }
+
+    /// Answer every request `200` with `body` and no `Content-Length` (the end of the
+    /// body is the connection closing). Counts requests.
+    async fn lengthless_server(body: &'static [u8]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/book.aaxc", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, hits)
+    }
+
+    async fn fetch_lengthless(expected_len: Option<u64>) -> (Result<u64, PipelineError>, usize) {
+        static BODY: &[u8] = b"0123456789";
+        let (url, hits) = lengthless_server(BODY).await;
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("book.aaxc.part");
+        let headers = HeaderMap::new();
+        let fetch = Fetch { url: &url, headers: &headers, partial: &partial, label: "test", expected_len };
+        let policy = RetryPolicy {
+            stall_timeout: Duration::from_secs(2),
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        let result = fetch_resumable(
+            &reqwest::Client::new(),
+            &fetch,
+            &mut MemorySink::default(),
+            &policy,
+            &CancellationToken::new(),
+        )
+        .await;
+        (result, hits.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_lengthless_response_is_complete_only_at_the_licences_size() {
+        // No size from anywhere: whatever arrived is all there is (as before).
+        let (result, _) = fetch_lengthless(None).await;
+        assert_eq!(result.unwrap(), 10);
+        // The licence agrees: complete.
+        let (result, _) = fetch_lengthless(Some(10)).await;
+        assert_eq!(result.unwrap(), 10);
+        // The licence says there is more: an early end, retried, never "complete".
+        let (result, hits) = fetch_lengthless(Some(20)).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FailureKind::Network, "{error:?}");
+        assert!(error.message.contains("10 of 20 bytes the licence states"), "{}", error.message);
+        assert!(hits >= 2, "retried: {hits}");
+        // More than the licence states: refused.
+        let (result, _) = fetch_lengthless(Some(5)).await;
+        assert!(result.unwrap_err().message.contains("received 10 bytes but the licence states 5"));
     }
 
     #[test]

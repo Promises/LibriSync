@@ -1,0 +1,87 @@
+{
+  "content_license": {
+    "access_expiry_date": "2027-01-10T12:00:00Z",
+    "acr": "CR!0A1B2C3D4E5F60718293A4B5C6D7E8F9",
+    "asin": "B0TESTASIN",
+    "content_metadata": {
+      "chapter_info": {
+        "brandIntroDurationMs": 2043,
+        "brandOutroDurationMs": 5061,
+        "chapters": [
+          {
+            "length_ms": 24753,
+            "start_offset_ms": 0,
+            "start_offset_sec": 0,
+            "title": "Opening Credits"
+          },
+          {
+            "length_ms": 3120,
+            "start_offset_ms": 24753,
+            "start_offset_sec": 25,
+            "title": "Part One",
+            "chapters": [
+              {
+                "length_ms": 1504211,
+                "start_offset_ms": 27873,
+                "start_offset_sec": 28,
+                "title": "One"
+              },
+              {
+                "length_ms": 1387402,
+                "start_offset_ms": 1532084,
+                "start_offset_sec": 1532,
+                "title": "Two"
+              }
+            ]
+          },
+          {
+            "length_ms": 61530,
+            "start_offset_ms": 2919486,
+            "start_offset_sec": 2919,
+            "title": "End Credits"
+          }
+        ],
+        "is_accurate": true,
+        "runtime_length_ms": 2981016,
+        "runtime_length_sec": 2981
+      },
+      "content_reference": {
+        "acr": "CR!0A1B2C3D4E5F60718293A4B5C6D7E8F9",
+        "asin": "B0TESTASIN",
+        "codec": "mp4a.40.2",
+        "content_format": "AAX_44_128",
+        "content_size_in_bytes": 47816210,
+        "file_version": "3",
+        "marketplace": "AF2M0KC94RCEA",
+        "sku": "BK_TEST_000001",
+        "tempo": "1.0",
+        "version": "2"
+      },
+      "content_url": {
+        "offline_url": "https://dcs.example.invalid/bk_test_000001_aax_44_128.aaxc?voucherId=cdn:TEST"
+      },
+      "last_position_heard": {
+        "last_updated": "2026-12-01T20:15:00Z",
+        "position_ms": 123456,
+        "status": "Exists"
+      }
+    },
+    "drm_type": "Adrm",
+    "license_id": "00000000-0000-0000-0000-000000000000",
+    "license_response": "VGhpcyBpcyBub3QgYSByZWFsIHZvdWNoZXIu",
+    "message": "Ownership: User has Purchase rights",
+    "refresh_date": "2027-01-03T12:00:00Z",
+    "removal_date": "2027-01-10T12:00:00Z",
+    "request_id": "TESTREQUESTID0000000",
+    "requires_ad_supported_playback": false,
+    "status_code": "Granted",
+    "voucher_id": "cdn:TEST"
+  },
+  "response_groups": [
+    "always-returned",
+    "chapter_info",
+    "content_reference",
+    "last_position_heard",
+    "pdf_url"
+  ]
+}

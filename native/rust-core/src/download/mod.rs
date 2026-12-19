@@ -37,13 +37,9 @@
 //!
 //! ## Core Components
 //!
-//! ### NetworkFileStream (stream.rs)
-//! Direct port of NetworkFileStream.cs - A simultaneous file downloader and reader that:
-//! - Downloads file in background task
-//! - Flushes data to disk periodically (every 1MB)
-//! - Saves download state to JSON for resume
-//! - Supports HTTP range requests for resume
-//! - Provides Stream interface for reading while downloading
+//! The HTTP side (resume, validators, reconnects) is `pipeline::download::fetch_resumable`,
+//! shared with the server's pipeline. (The earlier `stream.rs` port of NetworkFileStream
+//! had no callers and was removed.)
 //!
 //! ### PersistentDownloadManager (persistent_manager.rs)
 //! High-level download orchestration with persistent queue that:
@@ -88,10 +84,9 @@
 //!    - Close file handles
 //!    - Report 100% complete
 
-pub mod stream;
 pub mod progress;
 pub mod persistent_manager;
 
 // Re-export commonly used types
 pub use progress::DownloadProgress;
-pub use persistent_manager::{PersistentDownloadManager, DownloadTask, TaskStatus};
+pub use persistent_manager::{PersistentDownloadManager, DownloadTask, SourceUpdate, TaskStatus};

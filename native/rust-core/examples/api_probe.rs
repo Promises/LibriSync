@@ -168,6 +168,7 @@ async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std:
                 library_scan: true,
                 decrypt_key: String::new(),
                 identity: Some(identity),
+                additional_marketplaces: Vec::new(),
             };
 
             std::fs::write(out_path, serde_json::to_string_pretty(&account)?)?;

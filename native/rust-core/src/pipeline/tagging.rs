@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use tokio::process::Command;
 
 use super::{BookMeta, MediaTools};
-use crate::tags::{self, IdentityTags};
+use crate::tags::{self, ExtraTag, IdentityTags};
 
 /// What [`ensure_tagged`] found or did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +32,25 @@ pub enum Tagged {
 /// Bring `path` up to the current identity tags for `meta`. Errors leave the file as it
 /// was.
 pub async fn ensure_tagged(tools: &MediaTools, path: &Path, meta: &BookMeta, identity: &IdentityTags) -> Result<Tagged, String> {
+    ensure_tagged_with(tools, path, meta, identity, &[]).await
+}
+
+/// [`ensure_tagged`], also setting `m4b_extra` in an M4B/M4A (the book tags ffmpeg can't
+/// write, for a file the pipeline has just produced). With extras the file is always
+/// rewritten; MP3s ignore them (ffmpeg wrote their equivalents as ID3 frames).
+pub(crate) async fn ensure_tagged_with(
+    tools: &MediaTools,
+    path: &Path,
+    meta: &BookMeta,
+    identity: &IdentityTags,
+    m4b_extra: &[ExtraTag],
+) -> Result<Tagged, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let is_mp4 = matches!(ext.as_str(), "m4b" | "m4a");
     if !is_mp4 && ext != "mp3" {
         return Ok(Tagged::Skipped);
     }
+    let extra = if is_mp4 { m4b_extra.to_vec() } else { Vec::new() };
     let (probe, wanted) = (path.to_path_buf(), identity.clone());
     let current = tokio::task::spawn_blocking(move || {
         let mut f = std::fs::File::open(&probe)?;
@@ -45,12 +59,12 @@ pub async fn ensure_tagged(tools: &MediaTools, path: &Path, meta: &BookMeta, ide
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    if current {
+    if current && extra.is_empty() {
         return Ok(Tagged::Current);
     }
     if is_mp4 {
         let (p, t) = (path.to_path_buf(), identity.clone());
-        tokio::task::spawn_blocking(move || tags::rewrite_m4b(&p, &t, true))
+        tokio::task::spawn_blocking(move || tags::rewrite_m4b_with(&p, &t, &extra, true))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;

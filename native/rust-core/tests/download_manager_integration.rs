@@ -51,6 +51,7 @@ fn load_test_account() -> Result<Account, Box<dyn std::error::Error>> {
         library_scan: true,
         decrypt_key: String::new(),
         identity: Some(identity),
+        additional_marketplaces: Vec::new(),
     };
 
     Ok(account)

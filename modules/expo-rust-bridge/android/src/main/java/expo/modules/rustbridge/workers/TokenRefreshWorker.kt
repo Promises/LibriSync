@@ -5,20 +5,22 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import expo.modules.rustbridge.AppPaths
-import expo.modules.rustbridge.ExpoRustBridgeModule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.util.Date
 
 /**
  * WorkManager-based token refresh worker
  *
  * Features:
- * - Checks token expiry and refreshes if needed
+ * - Refreshes every Audible account's access token when it has less than 30 minutes left,
+ *   one account at a time, each on its own (one account's failure never skips the next)
  * - Runs periodically (recommended: 12 hours)
- * - Saves updated tokens to SQLite database
- * - Handles errors gracefully with retry logic
+ * - Refreshes through Rust's single-flight path (`nativeEnsureValidToken`), which
+ *   persists by patching the stored tokens. This worker never writes the account JSON
+ *   back: a whole-row save from its copy could undo a refresh-token rotation another
+ *   refresher had just stored.
+ * - Retries transient failures; a refused refresh token asks the user to sign in again
  */
 class TokenRefreshWorker(
     context: Context,
@@ -27,40 +29,15 @@ class TokenRefreshWorker(
 
     companion object {
         private const val TAG = "TokenRefreshWorker"
-        private const val REFRESH_THRESHOLD_MS = 1800_000L // Refresh if < 30 minutes remaining
-
-        /**
-         * Parse date from multiple possible formats
-         */
-        private fun parseDate(dateStr: String): Date? {
-            // Try ISO 8601 format first (e.g., "2025-10-24T00:09:28.000Z")
-            try {
-                return java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }.parse(dateStr)
-            } catch (e: Exception) {
-                // Ignore, try next format
-            }
-
-            // Try Java toString() format (e.g., "Fri Oct 24 00:09:28 GMT+02:00 2025")
-            try {
-                return java.text.SimpleDateFormat("EEE MMM dd HH:mm:ss zzz yyyy", java.util.Locale.US).parse(dateStr)
-            } catch (e: Exception) {
-                // Ignore, try next format
-            }
-
-            // Try ISO 8601 without milliseconds (e.g., "2025-10-24T00:09:28Z")
-            try {
-                return java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }.parse(dateStr)
-            } catch (e: Exception) {
-                // Ignore
-            }
-
-            return null
-        }
+        /** Refresh if less than 30 minutes remain. */
+        private const val REFRESH_THRESHOLD_SECONDS = 1_800L
+        /** Where the account the last run served last is kept ([AccountRotation]). */
+        private const val ROTATION_PREFS = "account_rotation"
+        private const val ROTATION_LAST_SERVED = "token_refresh_last_served"
     }
+
+    /** How one account's refresh ended. */
+    private enum class Outcome { DONE, RETRY }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
@@ -69,148 +46,78 @@ class TokenRefreshWorker(
             // Get database path
             val dbPath = AppPaths.databasePath(applicationContext)
 
-            // Load account from SQLite database. Only Audible tokens refresh; scoped so a
-            // store or LibriSync Server account is never handed to Audible's token endpoint.
-            val getAccountParams = JSONObject().apply {
-                put("db_path", dbPath)
-                put("provider", "audible")
-            }
-            val accountResultJson = ExpoRustBridgeModule.nativeGetPrimaryAccount(getAccountParams.toString())
-            val accountResultObj = JSONObject(accountResultJson)
-
-            if (!accountResultObj.getBoolean("success")) {
-                Log.d(TAG, "No account found, skipping token refresh")
-                return@withContext Result.success()
-            }
-
-            val accountJson = accountResultObj.getJSONObject("data").optString("account")
-            if (accountJson.isNullOrEmpty() || accountJson == "null") {
-                Log.d(TAG, "No account in database, skipping token refresh")
-                return@withContext Result.success()
-            }
-
-            val account = JSONObject(accountJson)
-            val identity = account.optJSONObject("identity")
-            if (identity == null) {
-                Log.d(TAG, "No identity in account, skipping")
-                return@withContext Result.success()
-            }
-
-            // Debug: Log identity structure
-            Log.d(TAG, "Identity keys: ${identity.keys().asSequence().toList()}")
-
-            // Get token expiry
-            val accessTokenObj = identity.opt("access_token")
-            val expiresAtStr = when (accessTokenObj) {
-                is JSONObject -> accessTokenObj.optString("expires_at")
-                else -> null
-            }
-
-            if (expiresAtStr == null) {
-                Log.d(TAG, "No token expiry found, skipping refresh")
-                return@withContext Result.success()
-            }
-
-            // Parse expiry date (supports multiple formats)
-            val expiresAt = parseDate(expiresAtStr)
-            if (expiresAt == null) {
-                Log.e(TAG, "Invalid expiry date: $expiresAtStr")
-                return@withContext Result.failure()
-            }
-
-            val now = Date()
-            val timeRemaining = expiresAt.time - now.time
-
-            Log.d(TAG, "Token expires at: $expiresAt (${timeRemaining / 1000 / 60} minutes remaining)")
-
-            // Refresh if already expired OR if less than 30 minutes remaining
-            val shouldRefresh = timeRemaining <= 0 || timeRemaining < REFRESH_THRESHOLD_MS
-
-            if (!shouldRefresh) {
-                val hoursRemaining = timeRemaining / 1000 / 60 / 60
-                Log.d(TAG, "Token still valid for $hoursRemaining hours, no refresh needed")
-                return@withContext Result.success()
-            }
-
-            if (timeRemaining <= 0) {
-                Log.d(TAG, "Token EXPIRED! Triggering immediate refresh")
-            } else {
-                Log.d(TAG, "Token expiring soon (< 30 minutes), triggering refresh")
-            }
-
-            // Get refresh credentials
-            val countryCode = account.getJSONObject("locale").getString("country_code")
-            val refreshToken = identity.getString("refresh_token")
-            val deviceSerial = identity.getString("device_serial_number")
-
-            // Call Rust to refresh token
-            Log.d(TAG, "Calling Rust to refresh token")
-            val refreshParams = JSONObject().apply {
-                put("locale_code", countryCode)
-                put("refresh_token", refreshToken)
-                put("device_serial", deviceSerial)
-            }
-            val refreshResultJson = ExpoRustBridgeModule.nativeRefreshAccessToken(refreshParams.toString())
-            val refreshResultObj = JSONObject(refreshResultJson)
-
-            if (!refreshResultObj.getBoolean("success")) {
-                val error = refreshResultObj.optString("error", "Failed to refresh token")
-                Log.e(TAG, "Token refresh failed: $error")
+            // Every Audible account. Only Audible tokens refresh; scoped so a store or
+            // LibriSync Server account is never handed to Audible's token endpoint.
+            val accounts = AccountSignIn.audibleAccounts(dbPath)
+            if (accounts == null) {
+                Log.w(TAG, "Couldn't read the accounts; retrying later")
                 return@withContext Result.retry()
             }
+            if (accounts.isEmpty()) {
+                Log.d(TAG, "No Audible account in database, skipping token refresh")
+                return@withContext Result.success()
+            }
 
-            // Extract new tokens
-            val dataObj = refreshResultObj.getJSONObject("data")
-            val newAccessToken = dataObj.getString("access_token")
-            val expiresIn = dataObj.optString("expires_in", "3600").toLongOrNull() ?: 3600L
-
-            // Only update refresh token if Amazon actually returned a new one
-            // Amazon often doesn't return a new refresh_token - keep the old one in that case
-            val newRefreshToken = if (dataObj.has("refresh_token") && !dataObj.isNull("refresh_token")) {
-                val token = dataObj.getString("refresh_token")
-                if (token.isNotEmpty()) {
-                    Log.d(TAG, "Amazon returned new refresh_token")
-                    token
-                } else {
-                    Log.d(TAG, "Amazon returned empty refresh_token, keeping old one")
-                    refreshToken
+            // Starting after the account the last run served last, so a refresh that hangs
+            // until WorkManager's time limit doesn't keep the same accounts waiting.
+            val rotationPrefs = applicationContext.getSharedPreferences(ROTATION_PREFS, Context.MODE_PRIVATE)
+            val ids = accounts.map { runCatching { JSONObject(it).optString("account_id") }.getOrDefault("") }
+            val order = AccountRotation.order(ids, rotationPrefs.getString(ROTATION_LAST_SERVED, null))
+            val outcomes = order.mapIndexed { position, index ->
+                val outcome = try {
+                    refresh(dbPath, JSONObject(accounts[index]))
+                } catch (e: Exception) {
+                    // Not the account id: logs get shared in bug reports.
+                    Log.e(TAG, "Token refresh of account ${position + 1}/${accounts.size} failed", e)
+                    Outcome.RETRY
                 }
+                ids[index].takeIf { it.isNotBlank() }?.let {
+                    rotationPrefs.edit().putString(ROTATION_LAST_SERVED, it).apply()
+                }
+                outcome
+            }
+            // A retry re-checks every account, but one whose token is fresh costs no request.
+            val failed = outcomes.count { it == Outcome.RETRY }
+            if (failed > 0) {
+                Log.w(TAG, "$failed of ${accounts.size} account(s) couldn't refresh; retrying later")
+                Result.retry()
             } else {
-                Log.d(TAG, "Amazon didn't return refresh_token, keeping old one")
-                refreshToken
+                Result.success()
             }
-
-            val newExpiry = Date(System.currentTimeMillis() + (expiresIn * 1000))
-
-            // Update account with new token
-            identity.put("access_token", JSONObject().apply {
-                put("token", newAccessToken)
-                put("expires_at", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }.format(newExpiry))
-            })
-            identity.put("refresh_token", newRefreshToken)
-
-            // Save updated account to database
-            val saveParams = JSONObject().apply {
-                put("db_path", dbPath)
-                put("account_json", account.toString())
-            }
-            val saveResult = ExpoRustBridgeModule.nativeSaveAccount(saveParams.toString())
-            val saveResultObj = JSONObject(saveResult)
-
-            if (!saveResultObj.getBoolean("success")) {
-                val error = saveResultObj.optString("error", "Failed to save account")
-                Log.e(TAG, "Failed to save updated account: $error")
-                return@withContext Result.retry()
-            }
-
-            Log.d(TAG, "Token refresh complete. New expiry: $newExpiry")
-            return@withContext Result.success()
-
         } catch (e: Exception) {
             Log.e(TAG, "Token refresh worker failed", e)
-            return@withContext Result.retry()
+            Result.retry()
+        }
+    }
+
+    private fun refresh(dbPath: String, account: JSONObject): Outcome {
+        if (AccountSignIn.lacksCredentials(account)) {
+            Log.w(TAG, "Account has no stored credentials; it must sign in")
+            AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.NEVER_SIGNED_IN)
+            return Outcome.DONE
+        }
+
+        val accountId = account.optString("account_id")
+        return when (val token = AccountSignIn.ensureValidToken(dbPath, accountId, REFRESH_THRESHOLD_SECONDS)) {
+            is AccountSignIn.TokenResult.Valid -> {
+                // A refreshing token doesn't mean Audible accepts the registration again; the
+                // library sync clears that notice once a page goes through.
+                if (!AccountSignIn.isRejected(applicationContext, accountId)) {
+                    AccountSignIn.clearSignInRequired(applicationContext, accountId)
+                }
+                Log.d(TAG, "Token is valid (refreshed if it was expiring)")
+                Outcome.DONE
+            }
+            is AccountSignIn.TokenResult.AuthExpired -> {
+                // Retrying a refused refresh token can't succeed; only a sign-in can.
+                Log.w(TAG, "Refresh token refused: ${token.error}")
+                AccountSignIn.notifySignInRequired(applicationContext, account, AccountSignIn.Cause.EXPIRED)
+                Outcome.DONE
+            }
+            is AccountSignIn.TokenResult.Failed -> {
+                Log.e(TAG, "Token refresh failed: ${token.error}")
+                Outcome.RETRY
+            }
         }
     }
 }

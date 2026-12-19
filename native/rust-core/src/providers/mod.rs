@@ -133,6 +133,12 @@ pub enum DownloadPart {
         key: String,
         iv: String,
         filename: String,
+        /// The file's size as the licence states it (`content_size_in_bytes`). Only
+        /// consulted when the CDN announces no length of its own (a `200` without
+        /// `Content-Length`, a `Content-Range` total of `*`): the download then counts
+        /// as complete only at exactly this size. Absent in older plans.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_size: Option<u64>,
     },
     /// Legacy AAX — download, then FFmpeg-decrypt with per-account `activation_bytes`
     /// (no IV). Produced by the CDE fallback when Audible refuses a download licence.
@@ -152,10 +158,52 @@ pub enum DownloadPart {
     },
 }
 
+/// Where a plan's [`DownloadPlan::chapters`] came from. It decides whether they replace
+/// the chapter markers the downloaded file already carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChaptersFrom {
+    /// Not stated: plans from before this field existed, and stores whose chapters only
+    /// stand in for a file that has none. The file's own markers win.
+    #[default]
+    Unspecified,
+    /// Audible's download licence: timed for exactly the file it grants.
+    Licence,
+    /// Audible's content metadata for the licensed version (`acr`, `drm_type`,
+    /// `file_version`), whose content reference matched the licence's. It corrects a
+    /// licence whose chapters are wrong.
+    LicensedVersionMetadata,
+    /// Audible's content metadata for its default version, which need not be the file
+    /// downloaded (the AAX fallback, or a licence without chapters).
+    DefaultVersionMetadata,
+}
+
+impl ChaptersFrom {
+    /// The chapters are timed for the very file downloaded, so an M4B gets them in place
+    /// of its own markers. Libation writes its (corrected) `ChapterInfo` into every
+    /// output the same way (`AaxcDownloadSingleConverter.decryptAsync`, fixup on).
+    pub fn replaces_embedded(self) -> bool {
+        matches!(self, ChaptersFrom::Licence | ChaptersFrom::LicensedVersionMetadata)
+    }
+}
+
+/// A companion file a store delivers with a book: Audible's PDF supplement (the
+/// licence's `pdf_url`). Not part of the audio: the pipeline fetches it only when the
+/// job asks for it ([`crate::pipeline::SupplementOptions`]), saves it beside the book as
+/// `<file stem>.pdf`, and never fails the book over it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSupplement {
+    /// A signed link that expires (Audible's lasts at least as long as the licence's
+    /// download link). Fetched as-is: Libation sends no auth headers for it.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: Headers,
+}
+
 /// A provider-agnostic download plan for one book. The engine downloads each
 /// part, applies its per-`kind` post-processing (decrypt/unzip), then copies to
 /// the user's chosen directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadPlan {
     pub parts: Vec<DownloadPart>,
     /// Whether to embed metadata/cover during conversion (Audible = true;
@@ -165,6 +213,10 @@ pub struct DownloadPlan {
     /// Chapter markers, when the provider supplies them.
     #[serde(default)]
     pub chapters: Vec<PlanChapter>,
+    /// Where `chapters` came from (see [`ChaptersFrom`]). Plans without it read as
+    /// [`ChaptersFrom::Unspecified`] and behave as before.
+    #[serde(default)]
+    pub chapters_from: ChaptersFrom,
     /// The parts are consecutive slices of one recording (Chirp's per-track files), not
     /// independent files. The engine downloads all of them, then joins them into a
     /// single book before applying the user's output format, using `chapters` as the
@@ -176,7 +228,39 @@ pub struct DownloadPlan {
     /// throttled even though this plan is usable.
     #[serde(default)]
     pub licence_throttled: bool,
+    /// Audible's content reference id (`acr`) of the recording the licence grants,
+    /// written into the files as `AUDIBLE_ACR` (Libation 7dfdc068). With one account
+    /// spanning several stores, it and [`DownloadPlan::locale`] are what tell which
+    /// recording and store a file came from. `None` for other providers and the AAX
+    /// fallback (whose metadata describes Audible's default version, not the file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acr: Option<String>,
+    /// Country code of the Audible store that granted the licence (`us`, `uk`, …),
+    /// written as `AUDIBLE_LOCALE`. `None` for other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// The title's PDF supplement, taken from the licence this plan was made from (never
+    /// a second licence request; Libation e97c6825). `None` when the licence names none,
+    /// for the AAX fallback (no licence) and for every other provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplement: Option<PlanSupplement>,
 }
+
+impl DownloadPlan {
+    /// The plan came from Audible's legacy AAX fallback (an [`DownloadPart::Aax`] part,
+    /// which nothing else produces): the licence was refused and the audio rescued
+    /// without one, so the plan says nothing about a supplement either way.
+    pub fn is_aax_fallback(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, DownloadPart::Aax { .. }))
+    }
+}
+
+/// The plan option ([`PlanOptions`]) that asks Audible for a plan of the PDF supplement
+/// alone, for a book whose audio is already downloaded: `{"supplement_only": true}`. The
+/// plan then has no parts, only [`DownloadPlan::supplement`] (or none), and costs one
+/// plain licence request with no AAX fallback and no metadata requests. Other providers
+/// ignore it.
+pub const SUPPLEMENT_ONLY_OPTION: &str = "supplement_only";
 
 /// The behaviour every audiobook provider implements. Not object-safe (async
 /// methods) — dispatched through [`AnyProvider`], not `dyn Provider`.
@@ -210,6 +294,28 @@ pub trait Provider: Send + Sync {
         item_ref: &str,
         options: &PlanOptions,
     ) -> Result<DownloadPlan>;
+
+    /// The stores one sync of this account reads, in order: `None` is the account's
+    /// own store, `Some(code)` another one it holds a library in (Audible's extra
+    /// marketplaces, Libation 14.0.0). An account is synced as a unit across them: one
+    /// `begin_paged_sync` generation, every store's pages through
+    /// [`Provider::sync_library_page_in`], then one `mark_absent_after_paged_sync`
+    /// with the numbers summed, and only if every store reached its end.
+    fn scan_stores(&self, _creds: &CredentialBlob) -> Vec<Option<String>> {
+        vec![None]
+    }
+
+    /// [`Provider::sync_library_page`] for one of [`Provider::scan_stores`]. Providers
+    /// with one store per account ignore `store`.
+    async fn sync_library_page_in(
+        &self,
+        db: &Database,
+        creds: &CredentialBlob,
+        _store: Option<&str>,
+        page: i32,
+    ) -> Result<SyncStats> {
+        self.sync_library_page(db, creds, page).await
+    }
 }
 
 /// Enum-dispatch registry over the compile-time set of providers. This is the
@@ -288,11 +394,42 @@ mod tests {
             key: "abcd".into(),
             iv: "ef01".into(),
             filename: "B01.aaxc".into(),
+            content_size: None,
         };
         let json = serde_json::to_value(&part).unwrap();
         assert_eq!(json["kind"], "aaxc");
+        assert!(json.get("content_size").is_none(), "absent stays absent: {json}");
         let round: DownloadPart = serde_json::from_value(json).unwrap();
-        matches!(round, DownloadPart::Aaxc { .. });
+        assert!(matches!(round, DownloadPart::Aaxc { content_size: None, .. }));
+
+        // A plan from before the size existed reads as unknown; one with it keeps it.
+        let sized: DownloadPart = serde_json::from_value(serde_json::json!({
+            "kind": "aaxc", "url": "u", "key": "k", "iv": "i", "filename": "f",
+            "content_size": 47816210u64
+        }))
+        .unwrap();
+        assert!(matches!(sized, DownloadPart::Aaxc { content_size: Some(47_816_210), .. }));
+    }
+
+    #[test]
+    fn plans_without_recording_fields_still_parse() {
+        let plan: DownloadPlan = serde_json::from_value(serde_json::json!({ "parts": [] })).unwrap();
+        assert_eq!((&plan.acr, &plan.locale), (&None, &None));
+        let json = serde_json::to_value(&plan).unwrap();
+        assert!(json.get("acr").is_none() && json.get("locale").is_none(), "{json}");
+        assert!(plan.supplement.is_none() && json.get("supplement").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_plan_carries_its_supplement_through_json() {
+        let plan = DownloadPlan {
+            supplement: Some(PlanSupplement { url: "https://x/companion.pdf?sig=1".into(), headers: Headers::new() }),
+            ..DownloadPlan::default()
+        };
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["supplement"], serde_json::json!({ "url": "https://x/companion.pdf?sig=1" }));
+        let round: DownloadPlan = serde_json::from_value(json).unwrap();
+        assert_eq!(round.supplement, plan.supplement);
     }
 
     #[test]

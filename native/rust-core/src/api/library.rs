@@ -562,8 +562,10 @@ impl LibraryItem {
 
     /// The episode number to store. Audible sometimes sends a sentinel (2147483647) or a
     /// timestamp instead of omitting the field; those count as missing, and the item then
-    /// falls back to its parent relationship's sort, then that relationship's sequence.
-    /// Reference: ApiExtended.cs `UsableEpisodeNumber` / `FallbackSeriesSequence` (67b476ea).
+    /// falls back to its podcast-parent relationship's sort, then that relationship's
+    /// sequence. Only an *episode* relationship counts: a book's series is a parent too, and
+    /// its position there is not an episode number (found on device: "The Green Mile ·
+    /// Episode 2"). Reference: ApiExtended.cs `UsableEpisodeNumber` (67b476ea).
     pub fn usable_episode_number(&self) -> Option<i64> {
         if let Some(n) = self
             .episode_number
@@ -578,6 +580,9 @@ impl LibraryItem {
                 r.relationship_to_product
                     .as_deref()
                     .is_some_and(|v| v.eq_ignore_ascii_case("parent"))
+                    && r.relationship_type
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("episode"))
             })
             .find_map(|r| {
                 r.sort
@@ -3594,10 +3599,21 @@ mod tests {
     }
 
     #[test]
+    fn a_books_series_position_is_not_an_episode_number() {
+        let item: LibraryItem = serde_json::from_value(serde_json::json!({
+            "asin": "B1", "title": "The Green Mile", "purchase_date": "2020-01-01T00:00:00Z",
+            "relationships": [{"asin": "S1", "relationship_to_product": "parent",
+                               "relationship_type": "series", "sort": "2", "sequence": "2"}]
+        }))
+        .unwrap();
+        assert_eq!(item.usable_episode_number(), None);
+    }
+
+    #[test]
     fn sentinel_episode_numbers_fall_back_to_the_parent_relationship() {
         let item: LibraryItem = serde_json::from_value(serde_json::json!({
             "asin": "E1", "title": "Episode", "episode_number": 2147483647_i64,
-            "relationships": [{"asin": "P1", "relationship_to_product": "parent", "sort": "42"}]
+            "relationships": [{"asin": "P1", "relationship_to_product": "parent", "relationship_type": "episode", "sort": "42"}]
         }))
         .unwrap();
         assert_eq!(item.usable_episode_number(), Some(42));
@@ -3614,7 +3630,7 @@ mod tests {
 
         let negative: LibraryItem = serde_json::from_value(serde_json::json!({
             "asin": "E3", "title": "Episode", "episode_number": -3,
-            "relationships": [{"asin": "P1", "relationship_to_product": "parent", "sequence": "1-6"}]
+            "relationships": [{"asin": "P1", "relationship_to_product": "parent", "relationship_type": "episode", "sequence": "1-6"}]
         }))
         .unwrap();
         assert_eq!(
@@ -3635,7 +3651,7 @@ mod tests {
         let product: crate::api::content::CatalogProduct =
             serde_json::from_value(serde_json::json!({
                 "asin": "E1", "title": "Episode", "episode_number": 2147483647_i64,
-                "relationships": [{"asin": "P1", "relationship_to_product": "parent", "sort": 9}],
+                "relationships": [{"asin": "P1", "relationship_to_product": "parent", "relationship_type": "episode", "sort": 9}],
                 "series": [{"asin": "P1", "title": "Pod", "sequence": "8"}]
             }))
             .unwrap();

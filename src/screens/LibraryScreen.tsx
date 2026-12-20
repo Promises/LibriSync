@@ -15,7 +15,6 @@ import {
     isServerAccountId,
     isStoreAccount,
     initializeDatabase,
-    refreshToken,
     enqueueDownloadNew,
     listDownloadTasks,
     getStageProgress,
@@ -31,10 +30,10 @@ import {
     requestNotificationPermission,
     getPrimaryAccount,
     getAccount,
-    saveAccount,
     downloadLibrivoxFile,
     enqueueProviderDownload,
     copyTextToClipboard,
+    removeFromAudibleLibrary,
     ExpoRustBridge,
 } from '../../modules/expo-rust-bridge';
 import type {Book, Account, DownloadTask, EnqueueStatus, ProviderId, StageProgress} from '../../modules/expo-rust-bridge';
@@ -47,6 +46,15 @@ import LegacyAccountBanner from '../components/LegacyAccountBanner';
 import {hasLegacyAudibleAccounts} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
 import {isStandalonePaused} from '../services/server/connection';
+import {explainAuthExpired, withFreshToken} from '../services/providerAccounts';
+import {
+    downloadAccountIdFor,
+    isPlusFor,
+    isUnavailable,
+    removalTargetFor,
+    UNAVAILABLE_EXPLANATION,
+} from '../services/bookAvailability';
+import PlusAvailability from '../components/PlusAvailability';
 import {formatEtaShort, isBetweenParts, isSavedTask, taskPerBook} from '../services/downloadTasks';
 import {subscribeToReconcile} from '../services/reconcile';
 import {DEMO_BOOKS, DEMO_SERIES, DEMO_CATEGORIES, DEMO_ACCOUNT} from '../services/demo/demoData';
@@ -490,7 +498,7 @@ export default function LibraryScreen() {
             let remoteEpisodeCount: number | null = null;
 
             try {
-                const accountId = getBookAccountIds(podcast)[0] || singleAccountFilter;
+                const accountId = downloadAccountIdFor(podcast, getBookAccountIds(podcast), singleAccountFilter);
                 // Connected to a LibriSync Server: the phone's Audible account is paused,
                 // so show the episodes already stored rather than syncing more.
                 const account = isStandalonePaused()
@@ -599,16 +607,24 @@ export default function LibraryScreen() {
                 return;
             }
 
-            const episodesToDownload = podcastEpisodes.filter(episode =>
+            const notYetDownloaded = podcastEpisodes.filter(episode =>
                 episode.is_downloadable !== false
                 && !episode.file_path
                 && !downloadTasks.has(episode.audible_product_id)
             );
+            // Unavailable episodes would only fail one by one in the queue.
+            const episodesToDownload = notYetDownloaded.filter(episode => !isUnavailable(episode));
+            const unavailableCount = notYetDownloaded.length - episodesToDownload.length;
+            const unavailableText = unavailableCount > 0
+                ? `\n\n${unavailableCount} unavailable episode${unavailableCount === 1 ? ' was' : 's were'} skipped.`
+                : '';
 
             if (episodesToDownload.length === 0) {
                 Alert.alert(
                     'Nothing to Download',
-                    'All loaded episodes are already downloaded or in the queue.'
+                    unavailableCount > 0
+                        ? `The remaining loaded episodes are unavailable.\n\n${UNAVAILABLE_EXPLANATION}`
+                        : 'All loaded episodes are already downloaded or in the queue.'
                 );
                 return;
             }
@@ -626,7 +642,7 @@ export default function LibraryScreen() {
             const dbPath = getDatabasePath();
             initializeDatabase(dbPath);
 
-            const owningAccountId = singleAccountFilter || getBookAccountIds(selectedPodcast)[0] || null;
+            const owningAccountId = downloadAccountIdFor(selectedPodcast, getBookAccountIds(selectedPodcast), singleAccountFilter);
             let account = owningAccountId
                 ? await getAccount(dbPath, owningAccountId)
                 : await getPrimaryAccount(dbPath, 'audible');
@@ -640,25 +656,12 @@ export default function LibraryScreen() {
                 return;
             }
 
-            if (account.identity?.access_token) {
-                const expiresAt = new Date(account.identity.access_token.expires_at);
-                const minutesUntilExpiry = (expiresAt.getTime() - Date.now()) / 1000 / 60;
-
-                if (minutesUntilExpiry < 5) {
-                    try {
-                        const newTokens = await refreshToken(account);
-                        account.identity.access_token.token = newTokens.access_token;
-                        if (newTokens.refresh_token) {
-                            account.identity.refresh_token = newTokens.refresh_token;
-                        }
-                        account.identity.access_token.expires_at = new Date(Date.now() + parseInt(newTokens.expires_in.toString()) * 1000).toISOString();
-                        await saveAccount(dbPath, account);
-                    } catch (refreshError) {
-                        console.error('[LibraryScreen] Token refresh failed:', refreshError);
-                        Alert.alert('Error', 'Please log in again - token refresh failed');
-                        return;
-                    }
-                }
+            try {
+                account = await withFreshToken(dbPath, account);
+            } catch (refreshError: any) {
+                console.error('[LibraryScreen] Token refresh failed:', refreshError);
+                Alert.alert('Error', refreshError?.message || 'Please log in again - token refresh failed');
+                return;
             }
 
             let queued = 0;
@@ -686,7 +689,7 @@ export default function LibraryScreen() {
                 : '';
             Alert.alert(
                 queued > 0 ? 'Downloads Started' : 'Downloads Failed',
-                `${queued} episode${queued === 1 ? '' : 's'} added to the download queue.${failedText}`
+                `${queued} episode${queued === 1 ? '' : 's'} added to the download queue.${failedText}${unavailableText}`
             );
         } catch (error: any) {
             console.error('[LibraryScreen] Download all error:', error);
@@ -944,7 +947,7 @@ export default function LibraryScreen() {
                 case 'failed':
                     return {text: '✗ Failed', color: colors.error};
                 default:
-                    return {text: 'Available', color: colors.textSecondary};
+                    return availabilityStatus(book);
             }
         }
 
@@ -956,8 +959,14 @@ export default function LibraryScreen() {
             return {text: 'Episodes Only', color: colors.textSecondary};
         }
 
-        return {text: 'Available', color: colors.textSecondary};
+        return availabilityStatus(book);
     };
+
+    /** The status of a book with no download in play. */
+    const availabilityStatus = (book: Book): { text: string; color: string } =>
+        isUnavailable(book)
+            ? {text: 'Unavailable', color: colors.warning}
+            : {text: 'Available', color: colors.textSecondary};
 
     const isPodcastParent = (book: Book): boolean => {
         const deliveryType = book.content_delivery_type?.toLowerCase() || '';
@@ -977,11 +986,28 @@ export default function LibraryScreen() {
             .filter(value => value && !isServerAccountId(value));
     };
 
-    const getBookAccountLabels = (book: Book): string[] => {
-        return getBookAccountIds(book).map((accountId) => {
-            const savedAccount = allAccounts.find((a) => a.account_id === accountId);
-            return savedAccount?.account_name || accountId;
-        });
+    const accountLabel = (accountId: string): string =>
+        allAccounts.find((a) => a.account_id === accountId)?.account_name || accountId;
+
+    const getBookAccountLabels = (book: Book): string[] => getBookAccountIds(book).map(accountLabel);
+
+    /**
+     * Who holds a book through Audible Plus, by name — only when it is linked to more than
+     * one account, where a bare "Audible Plus" could be read as true of all of them.
+     */
+    const getPlusAccountLabels = (book: Book): string[] | undefined => {
+        const accountIds = getBookAccountIds(book);
+        if (accountIds.length < 2) return undefined;
+        return accountIds.filter((accountId) => isPlusFor(book, accountId)).map(accountLabel);
+    };
+
+    /**
+     * Whether "Remove from Audible Library" applies: some signed-in Audible account still
+     * holds the book through Plus (or several do, and the action will ask which).
+     */
+    const canRemoveFromAudible = (book: Book): boolean => {
+        const target = removalTargetFor(book, getBookAccountIds(book), allAccounts, singleAccountFilter);
+        return 'account' in target || target.reason === 'several_owners';
     };
 
     const requestNotificationPermission = async (): Promise<boolean> => {
@@ -1051,6 +1077,10 @@ export default function LibraryScreen() {
             if (!silent) Alert.alert('Already in Progress', `"${book.title}" is already downloading or queued.`);
             return false;
         }
+        if (isUnavailable(book)) {
+            if (!silent) Alert.alert('Unavailable', UNAVAILABLE_EXPLANATION);
+            return false;
+        }
         try {
             // Demo mode: real LibriVox MP3 download to the app sandbox (no SAF dir,
             // no DRM, no native pipeline). Progress shows through the same UI.
@@ -1110,7 +1140,12 @@ export default function LibraryScreen() {
             if (planProvider) {
                 const dbPath = getDatabasePath();
                 initializeDatabase(dbPath);
-                const accountId = getBookAccountIds(book)[0];
+                // Only an owner of this store's book can download it: with none, there is
+                // no account to fall back to (the filter may be another store's).
+                const owners = getBookAccountIds(book);
+                const accountId = owners.length > 0
+                    ? downloadAccountIdFor(book, owners, singleAccountFilter)
+                    : null;
                 const account = accountId ? await getAccount(dbPath, accountId) : null;
                 if (!account) {
                     if (!silent) Alert.alert('Not Signed In', `Sign in to ${planProvider.name} again from the Accounts tab.`);
@@ -1174,7 +1209,7 @@ export default function LibraryScreen() {
             const dbPath = getDatabasePath();
             initializeDatabase(dbPath);
 
-            const owningAccountId = singleAccountFilter || getBookAccountIds(book)[0] || null;
+            const owningAccountId = downloadAccountIdFor(book, getBookAccountIds(book), singleAccountFilter);
             let account = owningAccountId
                 ? await getAccount(dbPath, owningAccountId)
                 : await getPrimaryAccount(dbPath, 'audible');
@@ -1188,30 +1223,12 @@ export default function LibraryScreen() {
                 return false;
             }
 
-            if (account.identity?.access_token) {
-                const expiresAt = new Date(account.identity.access_token.expires_at);
-                const now = new Date();
-                const minutesUntilExpiry = (expiresAt.getTime() - now.getTime()) / 1000 / 60;
-
-                if (minutesUntilExpiry < 5) {
-                    console.log('[LibraryScreen] Token expiring soon, refreshing...');
-                    try {
-                        const newTokens = await refreshToken(account);
-                        account.identity.access_token.token = newTokens.access_token;
-                        if (newTokens.refresh_token) {
-                            account.identity.refresh_token = newTokens.refresh_token;
-                        }
-                        const newExpiresAt = new Date(Date.now() + parseInt(newTokens.expires_in.toString()) * 1000).toISOString();
-                        account.identity.access_token.expires_at = newExpiresAt;
-
-                        await saveAccount(dbPath, account);
-                        console.log('[LibraryScreen] Token refreshed successfully');
-                    } catch (refreshError) {
-                        console.error('[LibraryScreen] Token refresh failed:', refreshError);
-                        if (!silent) Alert.alert('Error', 'Please log in again - token refresh failed');
-                        return false;
-                    }
-                }
+            try {
+                account = await withFreshToken(dbPath, account);
+            } catch (refreshError: any) {
+                console.error('[LibraryScreen] Token refresh failed:', refreshError);
+                if (!silent) Alert.alert('Error', refreshError?.message || 'Please log in again - token refresh failed');
+                return false;
             }
 
             console.log('[LibraryScreen] Enqueueing download:', book.title, book.audible_product_id);
@@ -1552,6 +1569,57 @@ export default function LibraryScreen() {
         }
     };
 
+    /**
+     * Remove an Audible Plus title from the user's Audible library (upstream 1514de54).
+     * This changes their real Audible account, so it always asks first, and names the
+     * account when there is more than one.
+     */
+    const handleRemoveFromAudible = (book: Book) => {
+        const target = removalTargetFor(book, getBookAccountIds(book), allAccounts, singleAccountFilter);
+        if (!('account' in target)) {
+            Alert.alert(
+                'Remove from Audible Library',
+                target.reason === 'several_owners'
+                    ? 'More than one of your Audible accounts has this title through Audible Plus. Filter the library to one account first, so it is removed from the right one.'
+                    : 'None of your signed-in Audible accounts has this title through Audible Plus.'
+            );
+            return;
+        }
+        const {account} = target;
+        const accountLine = allAccounts.length > 1 ? `\n\nAccount: ${account.account_name}` : '';
+
+        Alert.alert(
+            'Remove from Audible Library?',
+            `"${book.title}" will be removed from your Audible account, not just from this app. ` +
+            'The only way to get it back is to add it again on the Audible website or app.' +
+            accountLine,
+            [
+                {text: 'Cancel', style: 'cancel'},
+                {
+                    text: 'Remove',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            // Rust makes sure the token is fresh before the request.
+                            const dbPath = getDatabasePath();
+                            const removed = await removeFromAudibleLibrary(dbPath, account.account_id, book.audible_product_id);
+                            if (!removed) {
+                                Alert.alert('Not Removed', `Audible didn't remove "${book.title}". Try again later.`);
+                                return;
+                            }
+                            loadBooks(true);
+                            Alert.alert('Removed', `"${book.title}" was removed from your Audible library.`);
+                        } catch (rawError) {
+                            console.error('[LibraryScreen] Remove from Audible failed:', rawError);
+                            const error = explainAuthExpired(account, rawError) as any;
+                            Alert.alert('Error', error?.message || 'Failed to remove the title from Audible');
+                        }
+                    },
+                },
+            ]
+        );
+    };
+
     const handleBookLongPress = (book: Book) => {
         setSelectedBook(book);
         setShowContextMenu(true);
@@ -1623,7 +1691,8 @@ export default function LibraryScreen() {
         const isActive = isDownloading || isPaused || isQueued || isProcessing;
         // Retriable whenever it is not actually downloaded and nothing is actively running:
         // covers cancelled, failed, interrupted, and a stale "completed" with no saved file.
-        const canDownload = item.is_downloadable !== false && !isDownloaded && !isActive && !canRetryConversion;
+        const canDownload = item.is_downloadable !== false && !isUnavailable(item)
+            && !isDownloaded && !isActive && !canRetryConversion;
 
         return (
             <TouchableOpacity
@@ -1681,6 +1750,7 @@ export default function LibraryScreen() {
                                 Episode {item.episode_number}
                             </Text>
                         )}
+                        <PlusAvailability book={item} variant="row" accountNames={getPlusAccountLabels(item)} />
                         <View style={styles.metadata}>
                             {!parentPodcast && (
                                 <Text style={styles.duration}>{formatDuration(item.duration_seconds)}</Text>
@@ -2478,6 +2548,19 @@ export default function LibraryScreen() {
                                     Account: {getBookAccountLabels(selectedBook).join(', ')}
                                 </Text>
                             )}
+                            {selectedBook && (
+                                <PlusAvailability
+                                    book={selectedBook}
+                                    variant="detail"
+                                    accountNames={getPlusAccountLabels(selectedBook)}
+                                />
+                            )}
+                            {selectedBook && isUnavailable(selectedBook) && (
+                                <Text style={styles.detailUnavailable}>{UNAVAILABLE_EXPLANATION}</Text>
+                            )}
+                            {!!selectedBook?.copyright && (
+                                <Text style={styles.detailLine}>{selectedBook.copyright}</Text>
+                            )}
                             <Text
                                 style={styles.detailDescription}
                                 numberOfLines={detailDescriptionExpanded ? undefined : DETAIL_DESCRIPTION_LINES}
@@ -2596,6 +2679,31 @@ export default function LibraryScreen() {
                             </>
                         )}
 
+                        {selectedBook && !isDemoBook(selectedBook) && canRemoveFromAudible(selectedBook) && (
+                            <TouchableOpacity
+                                style={styles.modalOption}
+                                onPress={() => {
+                                    setShowContextMenu(false);
+                                    handleRemoveFromAudible(selectedBook);
+                                }}
+                            >
+                                <Ionicons
+                                    name="remove-circle-outline"
+                                    size={24}
+                                    color={colors.error}
+                                    style={styles.modalOptionIcon}
+                                />
+                                <View style={styles.modalOptionTextContainer}>
+                                    <Text style={styles.modalOptionTextDestructive}>
+                                        Remove from Audible Library
+                                    </Text>
+                                    <Text style={styles.modalOptionDescription}>
+                                        Return this Plus title on your Audible account
+                                    </Text>
+                                </View>
+                            </TouchableOpacity>
+                        )}
+
                         {selectedBook && !selectedBookIsPodcastParent && (
                             <>
                                 <View style={styles.modalDivider} />
@@ -2613,7 +2721,7 @@ export default function LibraryScreen() {
                                         style={styles.modalOptionIcon}
                                     />
                                     <View style={styles.modalOptionTextContainer}>
-                                        <Text style={[styles.modalOptionText, {color: colors.error}]}>
+                                        <Text style={styles.modalOptionTextDestructive}>
                                             Mark as Not Downloaded
                                         </Text>
                                         <Text style={styles.modalOptionDescription}>
@@ -2989,6 +3097,11 @@ const createStyles = (theme: Theme) => ({
         color: theme.colors.textSecondary,
         marginBottom: theme.spacing.xs,
     },
+    detailUnavailable: {
+        ...theme.typography.caption,
+        color: theme.colors.warning,
+        marginBottom: theme.spacing.xs,
+    },
     detailDescription: {
         fontSize: 14,
         color: theme.colors.textPrimary,
@@ -3170,6 +3283,10 @@ const createStyles = (theme: Theme) => ({
     },
     modalOptionText: {
         ...theme.typography.body,
+    },
+    modalOptionTextDestructive: {
+        ...theme.typography.body,
+        color: theme.colors.error,
     },
     modalCheck: {
         ...theme.typography.body,

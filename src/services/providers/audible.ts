@@ -11,6 +11,7 @@ import * as SecureStore from 'expo-secure-store';
 import {
   accountProvider,
   cancelAllBackgroundTasks,
+  clearLicenseThrottle,
   deleteAccount,
   saveAccount,
   scheduleLibrarySync,
@@ -87,9 +88,56 @@ export function getLocaleCode(account: Account | null): string {
   return getAccountLocale(account)?.country_code || '';
 }
 
+/**
+ * Where the user can see and remove the device registrations on the account's Amazon
+ * login: "amazon.co.uk → Devices" for an audible.co.uk account. Each sign-in registers a
+ * device, and nothing in the app deregisters the previous one.
+ */
+export function amazonDevicesLocation(account: Account | null): string {
+  const domain = getAccountLocale(account)?.domain ?? '';
+  const site = domain.startsWith('audible.')
+    ? `amazon.${domain.slice('audible.'.length)}`
+    : 'your Amazon account';
+  return `${site} → Devices`;
+}
+
+/**
+ * What a Sign In Again leaves on Amazon. The app never deregisters (unverified against
+ * the live API), so each sign-in's device registration stays on the Amazon login:
+ * `replaced` after the account took the new sign-in (the old registration remains),
+ * `refused` after a sign-in to a different account was not saved (its new one remains).
+ */
+export const audibleRegistrationsLeftBehind = {
+  replaced: (existing: Account) =>
+    'The previous device registration stays listed on the Amazon account; you can '
+    + `remove it at ${amazonDevicesLocation(existing)}.`,
+  refused: (fresh: Account) =>
+    'That sign-in still registered a device on the Amazon account you used, and it '
+    + `stays listed there; you can remove it at ${amazonDevicesLocation(fresh)}.`,
+};
+
+/**
+ * The other marketplaces an Audible account's library sync also reads (lowercase
+ * country codes), without its own.
+ */
+export function getAdditionalMarketplaces(account: Account | null): string[] {
+  const home = getLocaleCode(account).toLowerCase();
+  return (account?.additional_marketplaces ?? [])
+    .map((code) => code.toLowerCase())
+    .filter((code, index, all) => !!code && code !== home && all.indexOf(code) === index);
+}
+
+/**
+ * The account's region: "United States (US)", or every marketplace its sync reads as
+ * codes, home first ("US + UK"), when it scans more than its own.
+ */
 export function formatAudibleAccountRegion(account: Account): string {
   const locale = getAccountLocale(account);
   const countryCode = locale?.country_code || '';
+  const extras = getAdditionalMarketplaces(account);
+  if (extras.length > 0) {
+    return [countryCode || '?', ...extras].map((code) => code.toUpperCase()).join(' + ');
+  }
   const countrySuffix = countryCode ? ` (${countryCode.toUpperCase()})` : '';
 
   return `${locale?.name || countryCode.toUpperCase() || 'Unknown Region'}${countrySuffix}`;
@@ -224,16 +272,61 @@ export async function scheduleWorkersFromSettings(): Promise<void> {
  *
  * The demo account is deliberately never written to SQLite — it only ever lives
  * in memory and in the selected-account key.
+ *
+ * Signing in again also lifts the account's licence-throttle cooldown (upstream
+ * fb8b53cf): it is a new registration, and the user re-authenticating is the clearest
+ * sign they want to try again rather than wait out the hour.
+ *
+ * Saved as a sign-in: this is the one save allowed to replace the stored device
+ * registration (Sign In Again); every other save keeps it.
  */
 export async function persistAudibleAccount(dbPath: string, account: Account): Promise<void> {
   if (isDemoAccount(account)) return;
 
-  await saveAccount(dbPath, account);
+  await saveAccount(dbPath, account, { fromSignIn: true });
+  await clearLicenseThrottle(account.account_id);
   const expiresAt = account.identity?.access_token?.expires_at;
   if (expiresAt) {
     await SecureStore.setItemAsync('token_expires_at', expiresAt);
   }
   await scheduleWorkersFromSettings();
+}
+
+/** The Amazon user id an Audible account belongs to. */
+function audibleUserId(account: Account): string {
+  return (
+    account.identity?.amazon_account_id
+    || account.identity?.customer_info?.user_id
+    // Ids are `${user_id}:${country_code}`; accounts from before 2026-06 are the bare id.
+    || account.account_id.split(':')[0]
+  ).toLowerCase();
+}
+
+/**
+ * The account to save after signing an existing Audible account in again, or null
+ * when the fresh sign-in is a different account (another Amazon login or store).
+ *
+ * The result keeps the existing `account_id`, so saving it updates the existing row in
+ * place: the new registration replaces the old one, while the stored marketplaces and
+ * library-scan flag are kept (`saveAccount` never writes either). They are copied here
+ * too only so the screen's in-memory copy matches the row. Matching on user and store
+ * rather than on the id also covers accounts from before 2026-06, whose id is the bare
+ * user id where a fresh login builds `${user_id}:${country_code}`. Activation bytes
+ * belong to the Amazon account, not the device, so the stored ones stay valid.
+ */
+export function mergeAudibleSignInAgain(existing: Account, fresh: Account): Account | null {
+  const sameUser = audibleUserId(fresh) === audibleUserId(existing);
+  // An account saved without a region can't be checked; the fresh login supplies one.
+  const existingStore = getLocaleCode(existing).toLowerCase();
+  const sameStore = !existingStore || getLocaleCode(fresh).toLowerCase() === existingStore;
+  if (!sameUser || !sameStore) return null;
+  return {
+    ...fresh,
+    account_id: existing.account_id,
+    decrypt_key: existing.decrypt_key || fresh.decrypt_key,
+    library_scan: existing.library_scan ?? fresh.library_scan,
+    additional_marketplaces: existing.additional_marketplaces,
+  };
 }
 
 /**

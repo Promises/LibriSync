@@ -18,6 +18,9 @@ import org.json.JSONObject
  * sequential mode, which have no DB task yet — without a lookup per row.
  */
 object StageProgressStore {
+    /** The stage of a book held in sequential mode until a download slot frees up. */
+    const val STAGE_QUEUED = "queued"
+
     data class Entry(
         val stage: String,
         val percentage: Int,
@@ -52,6 +55,9 @@ object StageProgressStore {
 
     /** The books the download service is working on right now. */
     fun activeIds(): Set<String> = entries.keys.toSet()
+
+    /** A copy of every book's entry. */
+    fun snapshot(): Map<String, Entry> = HashMap(entries)
 
     /**
      * JSON: { "<asin>": { "stage": String, "percentage": Int, "eta_seconds": Long,

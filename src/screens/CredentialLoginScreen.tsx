@@ -67,7 +67,7 @@ export default function CredentialLoginScreen({
         provider,
         identity: creds as unknown as Account['identity'],
       };
-      await saveAccount(dbPath, account);
+      await saveAccount(dbPath, account, { fromSignIn: true });
 
       // Don't hold the password in component state any longer than needed.
       setPassword('');

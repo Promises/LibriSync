@@ -473,7 +473,7 @@ pub struct SeriesBook {
     pub book_id: i64,
     #[sqlx(default)]
     pub order: Option<String>, // Order string (e.g., "1", "2.5", "Book 3")
-    pub index: f32,             // Numeric index extracted from order string
+    pub index: f64,             // Numeric index extracted from order string
 }
 
 /// BookCategory - junction table for Book <-> CategoryLadder

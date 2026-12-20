@@ -46,10 +46,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Step 2: Get activation bytes
     println!("🔓 Step 2: Retrieving activation bytes from Audible...");
 
-    let activation_bytes_result = get_activation_bytes(
-        &locale,
-        &account.identity.as_ref().unwrap().access_token.token
-    ).await;
+    // Activation bytes need a signed request (adp_token + device key), which
+    // Account::get_activation_bytes takes from the identity.
+    let activation_bytes_result = account.get_activation_bytes().await;
 
     let activation_bytes_hex = match activation_bytes_result {
         Ok(bytes) => {

@@ -108,6 +108,7 @@ fn xml_escape(value: &str) -> String {
             '\'' => out.push_str("&apos;"),
             // Characters XML 1.0 cannot carry at all.
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c => out.push(c),
         }
     }
@@ -290,6 +291,26 @@ mod tests {
         assert!(xml.contains("<meta name=\"calibre:series\" content=\"Saga\"/>"));
         assert!(xml.contains("<meta name=\"calibre:series_index\" content=\"2.5\"/>"));
         assert!(xml.trim_end().ends_with("</package>"));
+    }
+
+    #[test]
+    fn a_plain_text_description_is_written_as_text_and_escaped_once() {
+        // Descriptions arrive as plain text (flattened at import). Characters that look
+        // like markup are text: verbatim in desc.txt, escaped exactly once in the OPF,
+        // and an already-decoded entity is not decoded again.
+        let text = "Use <b> & 5 > 3; \"quoted\" it's &amp; fine.\u{1}\u{FFFF}\nNext line.";
+        let m = BookMeta { description: Some(text.into()), ..meta() };
+        let files = text_sidecars(&m);
+        let desc = &files.iter().find(|(name, _)| *name == "desc.txt").unwrap().1;
+        assert_eq!(desc, &format!("{text}\n"));
+        let xml = &files.iter().find(|(name, _)| *name == "metadata.opf").unwrap().1;
+        assert!(
+            xml.contains(
+                "<dc:description>Use &lt;b&gt; &amp; 5 &gt; 3; &quot;quoted&quot; it&apos;s \
+                 &amp;amp; fine.\nNext line.</dc:description>"
+            ),
+            "{xml}"
+        );
     }
 
     #[test]

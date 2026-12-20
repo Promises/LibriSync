@@ -420,8 +420,9 @@ object DownloadReconciler {
      *
      * Confident means: the expected file name (any audio extension) with the expected
      * size; or, for a multi-file book, every one of the server's files by name and size.
-     * Without [expectedFiles] only a single file with the expected name counts. Anything
-     * less returns null and the caller downloads as usual.
+     * Without [expectedFiles] only a single file with the expected name counts. The name
+     * may also be the one the old naming rules gave it ([findExpected]). Anything less
+     * returns null and the caller downloads as usual.
      *
      * @return the linked file's location, or null.
      */
@@ -437,10 +438,7 @@ object DownloadReconciler {
         if (folder == null) return null
 
         val relative = expectedRelativePath(context, dbPath, bookId) ?: return null
-        val parts = relative.split('/').filter { it.isNotEmpty() }
-        if (parts.isEmpty()) return null
-        val entries = folder.listFolder(parts.dropLast(1)) ?: return null
-        val found = ExpectedFiles.pick(entries, parts.last(), expectedFiles) ?: return null
+        val found = findExpected(folder, relative, expectedFiles) ?: return null
 
         // Never adopt a file another book's download already points at.
         val errors = mutableListOf<String>()
@@ -456,6 +454,33 @@ object DownloadReconciler {
             Log.w(TAG, "Linking existing file for $bookId failed: $errors")
             null
         }
+    }
+
+    /**
+     * The book's file at [relative] (today's naming), by its exact name; else one saved
+     * there under the naming rules before 2026-12 ([LegacyNames]): every folder and the
+     * file compared by their letters and digits, and a `/` inside a value splitting the
+     * path as it used to. The fallback only queries again when today's folders don't
+     * exist, so a book that simply isn't there costs at most a few more folder listings.
+     */
+    private fun findExpected(
+        folder: DownloadFolder,
+        relative: String,
+        expectedFiles: List<Pair<String, Long>>?,
+    ): FolderEntry? {
+        val parts = relative.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        val entries = folder.listFolder(parts.dropLast(1))
+        if (entries != null) {
+            ExpectedFiles.pick(entries, parts.last(), expectedFiles)?.let { return it }
+            ExpectedFiles.pick(entries, parts.last(), expectedFiles, legacy = true)?.let { return it }
+        }
+        for (layout in LegacyNames.layouts(relative)) {
+            if (entries != null && layout == parts) continue // that folder was just searched
+            val legacyEntries = folder.listFolder(layout.dropLast(1), legacy = true) ?: continue
+            ExpectedFiles.pick(legacyEntries, layout.last(), expectedFiles, legacy = true)?.let { return it }
+        }
+        return null
     }
 
     // ---- bridge calls --------------------------------------------------------------------

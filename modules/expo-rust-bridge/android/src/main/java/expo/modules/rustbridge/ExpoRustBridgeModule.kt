@@ -84,62 +84,6 @@ class ExpoRustBridgeModule : Module() {
      * @param pkceVerifier The PKCE code verifier from initial OAuth request
      * @return Promise resolving to Map with tokens or rejecting with error
      */
-    /**
-     * Seed the cookies Amazon's sign-in page expects from a real Audible app
-     * (`frc`, `map-md`, `sid`) before the login WebView loads.
-     *
-     * The official app sets these; we never have. Since Audible started denying download
-     * licences to third-party registrations while serving its own app, the registration
-     * handshake is the only place the two still differ — so the login has to look right,
-     * not just the API calls that follow it.
-     */
-    AsyncFunction("prepareSignIn") { localeCode: String, deviceSerial: String ->
-      try {
-        val offsetMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
-        val sign = if (offsetMinutes < 0) "-" else "+"
-        val absolute = kotlin.math.abs(offsetMinutes)
-        val params = JSONObject().apply {
-          put("device_serial", deviceSerial)
-          put("language", java.util.Locale.getDefault().toLanguageTag())
-          put("timezone_offset", String.format("%s%02d:%02d", sign, absolute / 60, absolute % 60))
-          put("device_profile", deviceProfile())
-        }
-
-        val parsed = parseJsonResponse(nativeSignInCookies(params.toString()))
-        if (parsed["success"] != true) throw Exception(parsed["error"]?.toString() ?: "unknown error")
-
-        @Suppress("UNCHECKED_CAST")
-        val cookies = parsed["data"] as? Map<String, Any?> ?: throw Exception("no cookies returned")
-        val amazonDomain = when (localeCode.lowercase()) {
-          "uk" -> "amazon.co.uk"
-          "de" -> "amazon.de"
-          "fr" -> "amazon.fr"
-          "ca" -> "amazon.ca"
-          "au" -> "amazon.com.au"
-          "it" -> "amazon.it"
-          "es" -> "amazon.es"
-          "in" -> "amazon.in"
-          "jp" -> "amazon.co.jp"
-          else -> "amazon.com"
-        }
-
-        val manager = android.webkit.CookieManager.getInstance()
-        manager.setAcceptCookie(true)
-        val base = "https://www.$amazonDomain"
-        // frc and map-md are scoped to /ap, sid to the whole site — as the app sets them.
-        manager.setCookie("$base/ap", "frc=${cookies["frc"]}; Path=/ap; Domain=.$amazonDomain")
-        manager.setCookie("$base/ap", "map-md=${cookies["map_md"]}; Path=/ap; Domain=.$amazonDomain")
-        manager.setCookie(base, "sid=${cookies["sid"]}; Path=/; Domain=.$amazonDomain")
-        manager.flush()
-
-        android.util.Log.d("ExpoRustBridge", "Seeded sign-in cookies for .$amazonDomain")
-        mapOf("success" to true)
-      } catch (e: Exception) {
-        android.util.Log.e("ExpoRustBridge", "Failed to seed sign-in cookies", e)
-        mapOf("success" to false, "error" to (e.message ?: "Failed to seed sign-in cookies"))
-      }
-    }
-
     AsyncFunction("exchangeAuthCode") { localeCode: String, authCode: String, deviceSerial: String, pkceVerifier: String ->
       try {
         val params = JSONObject().apply {
@@ -259,18 +203,25 @@ class ExpoRustBridgeModule : Module() {
      * @param dbPath The path to the SQLite database file
      * @param accountJson JSON string containing account info (access_token, locale, etc.)
      * @param page The page number to fetch (1-indexed)
+     * @param marketplace The store to scan, as a country code (`"uk"`): one of the account's
+     *   extra marketplaces. Null scans the account's home store.
      * @return Promise resolving to Map with sync results including has_more flag
      */
-    AsyncFunction("syncLibraryPage") { dbPath: String, accountJson: String, page: Int ->
+    AsyncFunction("syncLibraryPage") { dbPath: String, accountJson: String, page: Int, importPlusTitles: Boolean?, marketplace: String? ->
       try {
-        // Routed through the generic provider dispatcher (Audible provider).
+        // Audible-only. nativeSyncLibraryPage is the Audible sync with options (the generic
+        // provider dispatcher has none); same token check, same result shape.
+        val importPlus = importPlusTitles ?: appContext.reactContext
+          ?.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+          ?.let { importPlusTitlesSetting(it) } ?: true
         val params = JSONObject().apply {
-          put("provider", "audible")
           put("db_path", dbPath)
           put("account_json", accountJson)
           put("page", page)
+          put("import_plus_titles", importPlus)
+          if (!marketplace.isNullOrBlank()) put("marketplace", marketplace)
         }
-        val result = nativeProviderSyncLibraryPage(params.toString())
+        val result = nativeSyncLibraryPage(params.toString())
         val parsed = parseJsonResponse(result)
         // On the final page of a full sync, tell the background manager the library sync
         // finished so auto-download (if enabled) checks for newly added books. Nothing
@@ -333,6 +284,112 @@ class ExpoRustBridgeModule : Module() {
         mapOf("success" to false, "error" to "Provider sync error: ${e.message}")
       }
     }
+
+    // ---- Paged-sync bookkeeping, token refresh and Audible library removal ----
+    // parseJsonResponse keeps `error_code`, so TS can tell a refused credential
+    // (`auth_expired`) from a transient failure.
+
+    // Start a paged library sync; returns {generation} for markAbsentAfterSync.
+    AsyncFunction("beginPagedSync") { dbPath: String, accountId: String ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+        }
+        parseJsonResponse(nativeBeginPagedSync(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Begin paged sync error: ${e.message}")
+      }
+    }
+
+    // `paramsJson`: {db_path, account_id, generation, reached_end, pages_skipped,
+    // items_failed, items_seen}. Returns {marked, skipped}.
+    AsyncFunction("markAbsentAfterSync") { paramsJson: String ->
+      try {
+        parseJsonResponse(nativeMarkAbsentAfterSync(paramsJson))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Mark absent error: ${e.message}")
+      }
+    }
+
+    // Refresh the stored account's token if it has less than `minSecondsLeft` left
+    // (single-flight, persisted by patching the tokens). Returns {account}; fails with
+    // error_code `auth_expired` when the refresh token is refused.
+    AsyncFunction("ensureValidToken") { dbPath: String, accountId: String, minSecondsLeft: Int ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+          put("min_seconds_left", minSecondsLeft)
+        }
+        parseJsonResponse(nativeEnsureValidToken(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Token refresh error: ${e.message}")
+      }
+    }
+
+    // Remove an Audible Plus title from the account's Audible library, then mark it
+    // absent locally. Returns {removed}.
+    AsyncFunction("removeFromAudibleLibrary") { dbPath: String, accountId: String, asin: String ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+          put("asin", asin)
+        }
+        parseJsonResponse(nativeRemoveFromAudibleLibrary(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Remove from library error: ${e.message}")
+      }
+    }
+
+    // ---- Extra Audible marketplaces (upstream 14.0.0 #1983) ----
+
+    // Ask the other stores of the account's kind whether they hold titles for this login.
+    // Returns {marketplaces: [{country_code, name, outcome, title_count, claimed_by, error}]}.
+    // Each ask is a library request, so it is refused during the account's licence cooldown
+    // (error_code `license_throttled`): Rust can't see that cooldown, it lives in prefs here.
+    AsyncFunction("probeMarketplaces") { dbPath: String, accountId: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val cooldown = DownloadOrchestrator.licenseCooldownRemainingMs(context, accountId)
+        if (cooldown > 0) {
+          val minutes = DownloadOrchestrator.cooldownMinutes(cooldown)
+          mapOf<String, Any?>(
+            "success" to false,
+            "error_code" to "license_throttled",
+            "error" to "Audible is limiting requests for this account, so other marketplaces " +
+              "can't be checked now. Try again in about $minutes minute${if (minutes == 1L) "" else "s"}.",
+          )
+        } else {
+          val params = JSONObject().apply {
+            put("db_path", dbPath)
+            put("account_id", accountId)
+          }
+          parseJsonResponse(nativeProbeMarketplaces(params.toString()))
+        }
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Marketplace check error: ${e.message}")
+      }
+    }
+
+    // Replace the account's extra stores. `codesJson`: a JSON array of country codes.
+    // Returns {additional_marketplaces} (canonical, home dropped); a store another account
+    // of the same login scans fails with error_code `marketplace_claimed`.
+    AsyncFunction("setAccountMarketplaces") { dbPath: String, accountId: String, codesJson: String ->
+      try {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("account_id", accountId)
+          put("marketplaces", JSONArray(codesJson))
+        }
+        parseJsonResponse(nativeSetAccountMarketplaces(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to "Save marketplaces error: ${e.message}")
+      }
+    }
+    // ---- end extra marketplaces ----
+    // ---- end paged-sync / token / library-removal block ----
 
     // `optionsJson` carries provider-specific download settings, e.g. Libro.fm's
     // {"format":"parts"|"m4b"}. Pass "{}" when the provider has none.
@@ -1070,6 +1127,26 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    // --- Licence throttle (wave 2, K2) ---------------------------------------------
+    /**
+     * Forget an account's licence-throttle cooldowns (keyed per Audible customer, so every
+     * marketplace of the same login: [LicenceThrottleKey]) and its titles' recorded licence
+     * denials. Call after the account signs in again: the
+     * refusals belonged to the old registration (upstream fb8b53cf).
+     *
+     * @return `{success, data: {cleared}}`; `cleared` says whether a cooldown was in effect
+     */
+    Function("clearLicenseThrottle") { accountId: String ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val cleared = DownloadOrchestrator.clearLicenseThrottle(context, accountId)
+        mapOf("success" to true, "data" to mapOf("cleared" to cleared))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+    // --- end licence throttle ------------------------------------------------------
+
     /**
      * Start library sync using WorkManager.
      *
@@ -1119,12 +1196,16 @@ class ExpoRustBridgeModule : Module() {
      *
      * @param dbPath Database path
      * @param accountJson Account JSON string
+     * @param fromSignIn The user just signed in: the save may replace the stored device
+     *   registration. Every other save keeps it (a stale copy must not undo a sign-in).
      */
-    AsyncFunction("saveAccount") { dbPath: String, accountJson: String ->
+    AsyncFunction("saveAccount") { dbPath: String, accountJson: String, fromSignIn: Boolean? ->
       try {
         val params = JSONObject().apply {
           put("db_path", dbPath)
           put("account_json", accountJson)
+          // Only a real sign-in may replace a stored registration; absent means "no".
+          put("from_sign_in", fromSignIn == true)
         }
         val result = nativeSaveAccount(params.toString())
         parseJsonResponse(result)
@@ -1888,7 +1969,7 @@ class ExpoRustBridgeModule : Module() {
 
     /**
      * Master stop — cancel all running processes: everything cancelAllDownloads does, plus
-     * quiescing the background task manager (DownloadWorker monitoring + queued tasks) and
+     * quiescing the background task manager (its queued tasks) and
      * cancelling all scheduled WorkManager jobs (library sync + token refresh).
      */
     Function("cancelAllProcesses") {
@@ -2045,6 +2126,53 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    // Whether an Audible sync imports Audible Plus catalogue titles (Libation 368e6952).
+    // Stored as "true"/"false"; LibrarySyncWorker and syncLibraryPage read it.
+    Function("setImportPlusTitles") { enabled: Boolean ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        prefs.edit().putString("import_plus_titles", enabled.toString()).apply()
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    Function("getImportPlusTitles") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        mapOf("success" to true, "data" to mapOf("enabled" to importPlusTitlesSetting(prefs)))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    // Books per rolling 24 h that auto-download may start; 0 = no limit (Libation 818510d1).
+    // Stored as a decimal string; AutoDownloadWorker reads it.
+    Function("setDailyDownloadLimit") { limit: Int ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        prefs.edit().putString("daily_download_limit", limit.coerceAtLeast(0).toString()).apply()
+        mapOf("success" to true)
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    Function("getDailyDownloadLimit") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        val limit = AppSettingValues.dailyDownloadLimit(prefs.all[AppSettingValues.DAILY_DOWNLOAD_LIMIT])
+        mapOf("success" to true, "data" to mapOf("limit" to limit))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
     Function("setValidationLevel") { level: String ->
       try {
         val context = appContext.reactContext ?: throw Exception("Context not available")
@@ -2179,10 +2307,15 @@ class ExpoRustBridgeModule : Module() {
           "data" to parseJsonValue(json.get("data"))
         )
       } else {
-        mapOf(
-          "success" to false,
-          "error" to json.getString("error")
-        )
+        // Keep the classification Rust attaches (error_code, and on licence refusals
+        // not_entitled / throttled), so TS can tell "sign in again" from a network blip.
+        buildMap {
+          put("success", false)
+          put("error", json.getString("error"))
+          for (key in CODED_ERROR_KEYS) {
+            if (json.has(key) && !json.isNull(key)) put(key, json.get(key))
+          }
+        }
       }
     } catch (e: Exception) {
       mapOf(
@@ -2191,6 +2324,8 @@ class ExpoRustBridgeModule : Module() {
       )
     }
   }
+
+  private val CODED_ERROR_KEYS = listOf("error_code", "not_entitled", "throttled")
 
   /**
    * Recursively parse JSON values into Kotlin types.
@@ -2975,6 +3110,10 @@ class ExpoRustBridgeModule : Module() {
     put("software_version", "130050002")
   }
 
+  /** `app_settings/import_plus_titles`: off only when stored as false; unset is on. */
+  private fun importPlusTitlesSetting(prefs: android.content.SharedPreferences): Boolean =
+    AppSettingValues.importPlusTitles(prefs.all[AppSettingValues.IMPORT_PLUS_TITLES])
+
   companion object {
     /** Request code for `pickDirectoryNative`'s ACTION_OPEN_DOCUMENT_TREE. */
     private const val PICK_DIRECTORY_REQUEST = 0x5AF7
@@ -2995,12 +3134,19 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeGenerateOAuthUrl(paramsJson: String): String
     @JvmStatic external fun nativeParseOAuthCallback(paramsJson: String): String
     @JvmStatic external fun nativeExchangeAuthCode(paramsJson: String): String
-    @JvmStatic external fun nativeSignInCookies(paramsJson: String): String
     @JvmStatic external fun nativeRefreshAccessToken(paramsJson: String): String
     @JvmStatic external fun nativeGetActivationBytes(paramsJson: String): String
     @JvmStatic external fun nativeInitDatabase(paramsJson: String): String
     @JvmStatic external fun nativeSyncLibrary(paramsJson: String): String
     @JvmStatic external fun nativeSyncLibraryPage(paramsJson: String): String
+    // Paged-sync bookkeeping, token refresh, Audible library removal
+    @JvmStatic external fun nativeBeginPagedSync(paramsJson: String): String
+    @JvmStatic external fun nativeMarkAbsentAfterSync(paramsJson: String): String
+    @JvmStatic external fun nativeEnsureValidToken(paramsJson: String): String
+    @JvmStatic external fun nativeRemoveFromAudibleLibrary(paramsJson: String): String
+    // Extra Audible marketplaces of an account
+    @JvmStatic external fun nativeProbeMarketplaces(paramsJson: String): String
+    @JvmStatic external fun nativeSetAccountMarketplaces(paramsJson: String): String
     // Multi-provider generic dispatchers (crate::providers)
     @JvmStatic external fun nativeProviderLogin(paramsJson: String): String
     @JvmStatic external fun nativeProviderSyncLibraryPage(paramsJson: String): String
@@ -3039,6 +3185,7 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeCancelDownload(paramsJson: String): String
     @JvmStatic external fun nativeUpdateDownloadTaskStatus(paramsJson: String): String
     @JvmStatic external fun nativeStoreConversionKeys(paramsJson: String): String
+    @JvmStatic external fun nativeUpdateDownloadTaskSource(paramsJson: String): String
 
     // Account functions
     @JvmStatic external fun nativeSaveAccount(paramsJson: String): String

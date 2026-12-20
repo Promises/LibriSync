@@ -100,7 +100,11 @@ pub fn rfc3339_millis(now: DateTime<Utc>) -> String {
 /// without PEM armour, so try each in turn rather than assuming.
 /// Reference: PrivateKey.cs:42-60.
 fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
-    let trimmed = raw.trim();
+    // Un-escape first: a key that went through a JSON string twice carries literal `\n`
+    // sequences, and a single-line PEM has no real line breaks at all. Stripping marker
+    // *lines* before this left the markers glued to the base64 (AudibleApi 9443976).
+    let unescaped = raw.replace("\\r", "").replace("\\n", "\n");
+    let trimmed = unescaped.trim();
     if trimmed.is_empty() {
         return Err(LibationError::InvalidInput(
             "Account has no device private key; sign in again to register the device".to_string(),
@@ -116,13 +120,13 @@ fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
         }
     }
 
-    // Bare base64 DER: strip any armour and whitespace, then try both encodings.
-    let body: String = trimmed
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<String>()
-        .replace(['\r', '\n', ' ', '\t'], "")
-        .replace("\\n", "");
+    // Bare base64 DER, or armour the PEM readers refused (single-line, or a PKCS#8 body
+    // under PKCS#1 markers): strip the markers by pattern and all whitespace, then try
+    // both encodings.
+    let body: String = strip_pem_markers(trimmed)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
 
     let der = BASE64.decode(body.as_bytes()).map_err(|e| {
         LibationError::InvalidInput(format!("Device private key is not valid base64: {e}"))
@@ -135,6 +139,26 @@ fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
                 "Device private key is neither PKCS#1 nor PKCS#8: {e}"
             ))
         })
+}
+
+/// Remove every `-----…-----` marker (`-----BEGIN RSA PRIVATE KEY-----` and friends),
+/// wherever it sits: on its own line, or glued to the base64 in a single-line key.
+fn strip_pem_markers(text: &str) -> String {
+    const DASHES: &str = "-----";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(DASHES) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + DASHES.len()..];
+        match after_open.find(DASHES) {
+            Some(end) => rest = &after_open[end + DASHES.len()..],
+            // An unterminated marker: drop the dashes and keep the rest, so decoding
+            // fails on the stray label rather than silently eating the key.
+            None => rest = after_open,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -202,6 +226,43 @@ mod tests {
             sign_request("GET", "/license/token", "", "adp", &encoding, now)
                 .expect("every encoding Audible returns must be readable");
         }
+    }
+
+    #[test]
+    fn accepts_single_line_and_escaped_pem() {
+        let key = test_key();
+        let now = Utc.with_ymd_and_hms(2026, 9, 3, 18, 31, 28).unwrap();
+
+        for pem in [
+            key.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string(),
+            key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string(),
+        ] {
+            // Every line break as a literal `\n`, as a twice-encoded JSON string has it.
+            let escaped = pem.trim().replace('\n', "\\n");
+            // No line breaks at all: markers glued to the base64.
+            let single_line = pem.replace('\n', "");
+            // CRLF escapes as well.
+            let escaped_crlf = pem.trim().replace('\n', "\\r\\n");
+            for encoding in [escaped, single_line, escaped_crlf] {
+                sign_request("GET", "/license/token", "", "adp", &encoding, now)
+                    .unwrap_or_else(|e| panic!("{encoding:?} must parse: {e}"));
+            }
+        }
+
+        // A PKCS#8 body under the PKCS#1 markers, as AudibleApi once stored Android keys.
+        let mislabelled = format!(
+            "-----BEGIN RSA PRIVATE KEY-----{}-----END RSA PRIVATE KEY-----",
+            BASE64.encode(key.to_pkcs8_der().unwrap().as_bytes())
+        );
+        sign_request("GET", "/license/token", "", "adp", &mislabelled, now)
+            .expect("the body decides the encoding, not the markers");
+    }
+
+    #[test]
+    fn strips_markers_wherever_they_sit() {
+        assert_eq!(strip_pem_markers("-----BEGIN X-----AAAA-----END X-----"), "AAAA");
+        assert_eq!(strip_pem_markers("-----BEGIN X-----\nAA\nBB\n-----END X-----\n"), "\nAA\nBB\n\n");
+        assert_eq!(strip_pem_markers("AAAA"), "AAAA");
     }
 
     #[test]

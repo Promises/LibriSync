@@ -158,6 +158,8 @@ pub(crate) struct ProbeInfo {
     pub bit_rate: Option<u64>,
     pub audio: Option<AudioStreamInfo>,
     pub chapters: Vec<Chapter>,
+    /// The container's own copyright tag (an M4B's `cprt`), when it has a non-blank one.
+    pub copyright: Option<String>,
 }
 
 impl ProbeInfo {
@@ -253,7 +255,19 @@ pub(crate) fn parse_probe_json(text: &str) -> Result<ProbeInfo, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let copyright = format
+        .get("tags")
+        .and_then(|tags| tags.as_object())
+        .and_then(|tags| {
+            tags.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("copyright"))
+                .and_then(|(_, value)| value.as_str())
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
     Ok(ProbeInfo {
+        copyright,
         format_name: format
             .get("format_name")
             .and_then(|f| f.as_str())
@@ -452,6 +466,23 @@ fn display_args(args: &[OsString]) -> String {
         .join(" ")
 }
 
+/// Whether lower-cased error text says the disk (or the user's quota on it) is full.
+/// The phrases of Libation's `DiskSpaceHelper.ErrorMessageIndicatesDiskFull`
+/// (b9490966): ENOSPC and EDQUOT ("Disk quota exceeded") as ffmpeg prints them, and
+/// the Windows wording.
+pub(crate) fn indicates_disk_full(lower: &str) -> bool {
+    [
+        "no space left",
+        "not enough space on the disk",
+        "disk was full",
+        "disk quota",
+        "quota exceeded",
+        "storage quota",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Port of Android's `ffmpegFailureMessage`: turn a failed run's stderr into an error.
 /// `context` names the step ("Decrypting", "Joining tracks", …).
 pub(crate) fn ffmpeg_failure(context: &str, outcome: &FfmpegOutcome, decrypting: bool) -> PipelineError {
@@ -461,7 +492,7 @@ pub(crate) fn ffmpeg_failure(context: &str, outcome: &FfmpegOutcome, decrypting:
     } else {
         last_lines(&outcome.stderr_tail, 4)
     };
-    if lower.contains("no space left") {
+    if indicates_disk_full(&lower) {
         return PipelineError::new(
             FailureKind::DiskFull,
             format!("{context} failed: ran out of storage ({detail})"),
@@ -552,9 +583,11 @@ mod tests {
                 {"start_time": "12.500000", "end_time": "12.500000", "tags": {"title": "Empty"}},
                 {"start_time": "12.500000", "end_time": "30.000000"}
             ],
-            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30.000000", "bit_rate": "128000"}
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30.000000", "bit_rate": "128000",
+                       "tags": {"title": "T", "copyright": "(P)2019 Studio"}}
         }"#;
         let info = parse_probe_json(json).unwrap();
+        assert_eq!(info.copyright.as_deref(), Some("(P)2019 Studio"));
         assert!(info.is_mp4());
         assert!(!info.is_mp3());
         assert_eq!(info.duration_ms(), Some(30_000));
@@ -584,6 +617,18 @@ mod tests {
             ffmpeg_failure("Joining", &outcome("Error writing: No space left on device"), false).kind,
             FailureKind::DiskFull
         );
+        for quota in [
+            "av_interleaved_write_frame(): Disk quota exceeded",
+            "Error closing file book.m4b: Disk quota exceeded",
+            "Write failed: disk quota has been exceeded.",
+            "Storage quota reached",
+        ] {
+            assert_eq!(
+                ffmpeg_failure("Decrypting", &outcome(quota), true).kind,
+                FailureKind::DiskFull,
+                "{quota}"
+            );
+        }
         assert_eq!(
             ffmpeg_failure("Decrypting", &outcome("x.aaxc: Invalid data found when processing input"), true).kind,
             FailureKind::Validation

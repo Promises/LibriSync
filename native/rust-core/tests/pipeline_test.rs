@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use rust_core::pipeline::{
     self, BookMeta, FailureKind, MediaTools, OutputFormat, PipelineError, PipelineJob,
-    PipelineOutput, Progress, ProgressFn,
+    PipelineOutput, Progress, ProgressFn, SupplementOptions, SupplementOutcome,
 };
-use rust_core::providers::{DownloadPart, DownloadPlan, PlanChapter};
+use rust_core::providers::{ChaptersFrom, DownloadPart, DownloadPlan, PlanChapter, PlanSupplement};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -264,6 +264,7 @@ fn meta(cover_url: Option<String>) -> BookMeta {
         series: Some("Test Saga".into()),
         series_sequence: Some("2".into()),
         publisher: Some("Test House".into()),
+        copyright: Some("&#169;2021 Ann Author (P)2021 Test House".into()),
         release_date: Some("2021-03-04".into()),
         description: Some("A book used in tests.".into()),
         language: Some("English".into()),
@@ -287,6 +288,7 @@ fn job(plan: DownloadPlan, meta: BookMeta, format: OutputFormat, root: &Path, si
         dest_dir: root.join("library/Ann Author/The Test Book"),
         file_stem: "The Test Book".into(),
         write_sidecars: sidecars,
+        supplement: Default::default(),
     }
 }
 
@@ -310,10 +312,11 @@ fn names_in(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Three 4 s tracks: longer than the 3 s minimum, so MP3 output keeps one per chapter.
 fn three_track_plan(server: &TestServer, scratch: &Path) -> DownloadPlan {
     let parts = (1..=3)
         .map(|i| {
-            let bytes = tone(scratch, &format!("src{i}.m4a"), 300 * i, 2, 44_100, "aac", &[]);
+            let bytes = tone(scratch, &format!("src{i}.m4a"), 300 * i, 4, 44_100, "aac", &[]);
             plain(server.add(&format!("track{i}.m4a"), bytes), &format!("{i:03}.m4a"))
         })
         .collect();
@@ -322,11 +325,11 @@ fn three_track_plan(server: &TestServer, scratch: &Path) -> DownloadPlan {
         .enumerate()
         .map(|(i, title)| PlanChapter {
             title: title.to_string(),
-            start_ms: i as u64 * 2000,
-            end_ms: (i as u64 + 1) * 2000,
+            start_ms: i as u64 * 4000,
+            end_ms: (i as u64 + 1) * 4000,
         })
         .collect();
-    DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false }
+    DownloadPlan { parts, embed_metadata: true, chapters, join_parts: true, licence_throttled: false, acr: None, locale: None, supplement: None, chapters_from: ChaptersFrom::Unspecified }
 }
 
 // ------------------------------------------------------------------ tests
@@ -356,7 +359,8 @@ async fn a_store_file_delivered_as_is_still_gets_the_identity_tags() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
     let out = run(job, &tools).await.expect("pipeline");
@@ -384,7 +388,8 @@ async fn single_plain_m4b_is_tagged_with_cover_and_sidecars() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(Some(cover)), OutputFormat::M4b, root.path(), true);
     let (dest, work) = (job.dest_dir.clone(), job.work_dir.clone());
@@ -409,6 +414,145 @@ async fn single_plain_m4b_is_tagged_with_cover_and_sidecars() {
     assert_eq!(std::fs::read_to_string(dest.join("reader.txt")).unwrap(), "Nora Narrator, Ned Reader\n");
     let opf = std::fs::read_to_string(dest.join("metadata.opf")).unwrap();
     assert!(opf.contains("<dc:identifier id=\"BookId\" opf:scheme=\"ISBN\">9780000000002</dc:identifier>"));
+}
+
+#[tokio::test]
+async fn an_m4b_carries_the_book_tags_libation_adds() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let book = tone(root.path(), "book-src.m4b", 440, 4, 44_100, "aac", &["-f", "ipod"]);
+    let plan = DownloadPlan {
+        parts: vec![plain(server.add("book.m4b", book), "B0TEST.m4b")],
+        embed_metadata: true,
+        ..Default::default()
+    };
+    let meta = BookMeta {
+        product_id: "B0TESTASIN".into(),
+        source: Some("audible".into()),
+        asin: Some("B0TESTASIN".into()),
+        subtitle: Some("A Subtitle".into()),
+        ..meta(None)
+    };
+    let out = run(job(plan, meta, OutputFormat::M4b, root.path(), false), &tools).await.expect("pipeline");
+
+    let probe = ffprobe(&out.audio_files[0]);
+    // The store's copyright line, normalised as Libation does; the long description.
+    assert_eq!(tag(&probe, "copyright"), Some("©2021 Ann Author ℗2021 Test House"));
+    assert_eq!(tag(&probe, "synopsis"), Some("A book used in tests."));
+    // com.pilabor.tone freeform atoms and the iTunes `asin` atom.
+    for (key, value) in [
+        ("SUBTITLE", "A Subtitle"),
+        ("PUBLISHER", "Test House"),
+        ("LANGUAGE", "English"),
+        ("SERIES", "Test Saga"),
+        ("PART", "2"),
+        ("AUDIBLE_ASIN", "B0TESTASIN"),
+        ("LIBRISYNC_ID", "B0TESTASIN"),
+    ] {
+        assert_eq!(tag(&probe, key), Some(value), "{key}: {}", probe["format"]["tags"]);
+    }
+    assert_eq!(tag(&probe, "grouping"), None, "the product id never goes in grouping");
+    let bytes = std::fs::read(&out.audio_files[0]).unwrap();
+    assert!(bytes.windows(16).any(|w| w == b"com.pilabor.tone"));
+    // ffprobe skips item atoms it doesn't know, so look for `asin` → `data` directly.
+    let asin = b"asin\0\0\0\x1adata\0\0\0\x01\0\0\0\0B0TESTASIN";
+    assert!(bytes.windows(asin.len()).any(|w| w == asin), "an iTunes asin atom");
+}
+
+/// An M4B source with its own chapter markers, as an AAXC carries them: "Source A" and
+/// "Source B", 3 s each.
+fn m4b_with_chapters(dir: &Path) -> Vec<u8> {
+    let meta = dir.join("source-chapters.ffmeta");
+    std::fs::write(
+        &meta,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3000\ntitle=Source A\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=3000\nEND=6000\ntitle=Source B\n",
+    )
+    .unwrap();
+    let path = dir.join("chaptered-src.m4b");
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=44100",
+        "-f", "ffmetadata", "-i", meta.to_str().unwrap(),
+        "-map", "0:a", "-map_chapters", "1", "-c:a", "aac", "-b:a", "96k", "-f", "ipod",
+        path.to_str().unwrap(),
+    ]);
+    std::fs::read(path).unwrap()
+}
+
+/// The plan's chapters replace the file's own only when they are timed for that very
+/// file (Audible's licence, or the licensed version's metadata that corrects it). Here
+/// the store's chapters stop 1 s short; written over the file's, the last one runs on
+/// to the end of the audio.
+#[tokio::test]
+async fn licensed_chapters_replace_the_files_own_markers_and_others_do_not() {
+    let Some(tools) = tools_or_skip().await else { return };
+    for (from, expected) in [
+        (ChaptersFrom::LicensedVersionMetadata, ["Plan One", "Plan Two"]),
+        (ChaptersFrom::Licence, ["Plan One", "Plan Two"]),
+        (ChaptersFrom::DefaultVersionMetadata, ["Source A", "Source B"]),
+        (ChaptersFrom::Unspecified, ["Source A", "Source B"]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = TestServer::start().await;
+        let url = server.add("book.m4b", m4b_with_chapters(root.path()));
+        let plan = DownloadPlan {
+            parts: vec![plain(url, "B0TEST.m4b")],
+            embed_metadata: true,
+            chapters: vec![
+                PlanChapter { title: "Plan One".into(), start_ms: 0, end_ms: 2_000 },
+                PlanChapter { title: "Plan Two".into(), start_ms: 2_000, end_ms: 5_000 },
+            ],
+            chapters_from: from,
+            ..Default::default()
+        };
+        let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+            .await
+            .expect("pipeline");
+        assert_eq!(out.chapter_count, 2, "{from:?}");
+
+        let probe = ffprobe(&out.audio_files[0]);
+        let chapters = probe["chapters"].as_array().unwrap();
+        let titles: Vec<&str> = chapters.iter().map(|c| c["tags"]["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, expected, "{from:?}");
+        let second_start: f64 = chapters[1]["start_time"].as_str().unwrap().parse().unwrap();
+        let last_end: f64 = chapters[1]["end_time"].as_str().unwrap().parse().unwrap();
+        if from.replaces_embedded() {
+            assert!((second_start - 2.0).abs() < 0.1, "{from:?}: second chapter at {second_start}");
+            assert!(last_end > 5.8, "{from:?}: the last chapter runs to the end, not {last_end}");
+        } else {
+            assert!((second_start - 3.0).abs() < 0.1, "{from:?}: second chapter at {second_start}");
+        }
+    }
+}
+
+/// MP3 per chapter splits by the plan's chapters, except Audible's default-version ones
+/// when the file has its own markers (the AAX fallback).
+#[tokio::test]
+async fn default_version_chapters_do_not_override_the_files_markers_when_splitting() {
+    let Some(tools) = tools_or_skip().await else { return };
+    for (from, expected) in [
+        (ChaptersFrom::Licence, ["01 - Plan One.mp3", "02 - Plan Two.mp3"]),
+        (ChaptersFrom::DefaultVersionMetadata, ["01 - Source A.mp3", "02 - Source B.mp3"]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = TestServer::start().await;
+        let url = server.add("book.m4b", m4b_with_chapters(root.path()));
+        let plan = DownloadPlan {
+            parts: vec![plain(url, "B0TEST.m4b")],
+            embed_metadata: true,
+            chapters: vec![
+                PlanChapter { title: "Plan One".into(), start_ms: 0, end_ms: 3_500 },
+                PlanChapter { title: "Plan Two".into(), start_ms: 3_500, end_ms: 6_000 },
+            ],
+            chapters_from: from,
+            ..Default::default()
+        };
+        let job = job(plan, meta(None), OutputFormat::Mp3, root.path(), false);
+        let dest = job.dest_dir.clone();
+        run(job, &tools).await.expect("pipeline");
+        assert_eq!(names_in(&dest), expected, "{from:?}");
+    }
 }
 
 #[tokio::test]
@@ -490,7 +634,7 @@ async fn joined_tracks_as_mp3_per_chapter_replace_a_previous_m4b() {
         assert_eq!(tag(&probe, "LIBRISYNC_ID"), Some("chirp_123"));
         assert!(probe["chapters"].as_array().unwrap().is_empty(), "no per-file chapters");
         let secs: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
-        assert!((1.8..2.3).contains(&secs), "chapter {} lasts {secs}s", i + 1);
+        assert!((3.8..4.3).contains(&secs), "chapter {} lasts {secs}s", i + 1);
     }
 }
 
@@ -509,7 +653,8 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
         .await
@@ -524,6 +669,36 @@ async fn mixed_codec_tracks_are_joined_by_reencoding() {
         .map(|c| c["tags"]["title"].as_str().unwrap())
         .collect();
     assert_eq!(titles, vec!["Part 1", "Part 2"]);
+    // A join drops the parts' metadata, so the store's line (normalised) is written.
+    assert_eq!(tag(&probe, "copyright"), Some("©2021 Ann Author ℗2021 Test House"));
+}
+
+/// Libation 178b7ee1 (`tags.Copyright ??= book.Copyright`): a source file's own copyright
+/// line wins over the store's, and is normalised like it.
+#[tokio::test]
+async fn a_source_files_own_copyright_wins_over_the_store_line() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let book = tone(
+        root.path(),
+        "own-cprt.m4b",
+        440,
+        3,
+        44_100,
+        "aac",
+        &["-metadata", "copyright=&#169;2019 Recording Line (P)2019 Studio", "-f", "ipod"],
+    );
+    let plan = DownloadPlan {
+        parts: vec![plain(server.add("book.m4b", book), "B0CPRT.m4b")],
+        embed_metadata: true,
+        ..Default::default()
+    };
+    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
+        .await
+        .expect("pipeline");
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(tag(&probe, "copyright"), Some("©2019 Recording Line ℗2019 Studio"));
 }
 
 /// Audiobooks.com's shape: the whole book is one MP3, and the store's chapters are
@@ -539,7 +714,8 @@ fn one_file_with_store_chapters(server: &TestServer, scratch: &Path) -> Download
             PlanChapter { title: "Chapter 2".into(), start_ms: 3_500, end_ms: 6_000 },
         ],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     }
 }
 
@@ -574,9 +750,37 @@ async fn one_mp3_with_store_chapters_splits_into_mp3_per_chapter() {
     let dest = job.dest_dir.clone();
     let out = run(job, &tools).await.expect("pipeline");
 
-    assert_eq!(names_in(&dest), vec!["01 - Introduction.mp3", "02 - Chapter 1.mp3", "03 - Chapter 2.mp3"]);
+    // The 1 s introduction is under the 3 s minimum, so it is merged into the next
+    // chapter (titles joined with a space, as Libation does); the M4B keeps all three
+    // markers (`one_mp3_with_store_chapters_becomes_a_chaptered_m4b`).
+    assert_eq!(names_in(&dest), vec!["01 - Introduction Chapter 1.mp3", "02 - Chapter 2.mp3"]);
+    assert_eq!(out.chapter_count, 2);
+    let probe = ffprobe(&out.audio_files[0]);
+    assert_eq!(tag(&probe, "title"), Some("Introduction Chapter 1"));
+    assert_eq!(tag(&probe, "track"), Some("1/2"));
+    let secs: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((3.3..3.8).contains(&secs), "merged chapter lasts {secs}s");
     let secs: f64 = ffprobe(&out.audio_files[1])["format"]["duration"].as_str().unwrap().parse().unwrap();
-    assert!((2.3..2.8).contains(&secs), "chapter 1 lasts {secs}s");
+    assert!((2.3..2.8).contains(&secs), "chapter 2 lasts {secs}s");
+}
+
+#[tokio::test]
+async fn mp3_per_chapter_runs_the_last_chapter_to_the_end_of_the_audio() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let mut plan = one_file_with_store_chapters(&server, root.path());
+    // The store's chapters stop 2 s short of the 6 s file.
+    plan.chapters = vec![
+        PlanChapter { title: "One".into(), start_ms: 0, end_ms: 3_000 },
+        PlanChapter { title: "Two".into(), start_ms: 3_000, end_ms: 4_000 },
+    ];
+    let job = job(plan, meta(None), OutputFormat::Mp3, root.path(), false);
+    let out = run(job, &tools).await.expect("pipeline");
+
+    assert_eq!(out.chapter_count, 2, "a short last chapter has nothing to merge into");
+    let secs: f64 = ffprobe(&out.audio_files[1])["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((2.8..3.3).contains(&secs), "the tail isn't cut off: last chapter lasts {secs}s");
 }
 
 #[tokio::test]
@@ -599,7 +803,8 @@ async fn joined_mp3_tracks_become_an_m4b_timed_by_the_files() {
             PlanChapter { title: "Second".into(), start_ms: 3_000, end_ms: 9_000 },
         ],
         join_parts: true,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
     let dest = job.dest_dir.clone();
@@ -648,7 +853,8 @@ async fn zip_parts_are_extracted_flat_and_safely() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::Mp3, root.path(), true);
     let dest = job.dest_dir.clone();
@@ -699,7 +905,8 @@ fn big_plain_plan(server: &TestServer, scratch: &Path) -> (DownloadPlan, Vec<u8>
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     (plan, bytes)
 }
@@ -811,7 +1018,8 @@ async fn a_truncated_file_fails_validation_and_is_kept() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
     let (work, dest) = (job.work_dir.clone(), job.dest_dir.clone());
@@ -833,7 +1041,8 @@ async fn a_refused_link_is_reported_as_expired() {
         embed_metadata: false,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let err = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools)
         .await
@@ -863,7 +1072,8 @@ async fn an_error_page_served_as_200_is_not_audio() {
         embed_metadata: true,
         chapters: vec![],
         join_parts: false,
-        licence_throttled: false,
+        licence_throttled: false, acr: None, locale: None, supplement: None,
+        chapters_from: ChaptersFrom::Unspecified,
     };
     let job = job(plan, meta(None), OutputFormat::M4b, root.path(), false);
     let (work, dest) = (job.work_dir.clone(), job.dest_dir.clone());
@@ -878,4 +1088,198 @@ async fn an_error_page_served_as_200_is_not_audio() {
     assert!(names_in(&dest).is_empty(), "nothing left in the book folder");
     let downloads = server.hits().iter().filter(|h| h.path == "/book.aax").count();
     assert_eq!(downloads, 1);
+}
+
+// ------------------------------------------------------------------ PDF supplements
+
+const PDF: &[u8] = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer << >>\n%%EOF\n";
+
+/// One plain M4B and, when `pdf` names a served path, the plan's supplement.
+fn plan_with_supplement(server: &TestServer, scratch: &Path, pdf: Option<&str>) -> DownloadPlan {
+    let book = tone(scratch, "book-src.m4b", 440, 4, 44_100, "aac", &["-f", "ipod"]);
+    DownloadPlan {
+        parts: vec![plain(server.add("book.m4b", book), "B0TEST.m4b")],
+        embed_metadata: true,
+        supplement: pdf.map(|p| PlanSupplement { url: format!("{}/{p}", server.base), headers: Default::default() }),
+        ..Default::default()
+    }
+}
+
+fn wanting_supplement(mut job: PipelineJob) -> PipelineJob {
+    job.supplement = SupplementOptions { fetch: true, overwrite: false };
+    job
+}
+
+/// No file of the job's left behind under a temp name.
+fn no_temps(dir: &Path) {
+    let names = names_in(dir);
+    assert!(names.iter().all(|n| !n.starts_with(".librisync-tmp")), "{names:?}");
+}
+
+#[tokio::test]
+async fn the_pdf_supplement_is_saved_beside_the_book() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    server.add("companion.pdf", PDF.to_vec());
+    let plan = plan_with_supplement(&server, root.path(), Some("companion.pdf"));
+    let job = wanting_supplement(job(plan, meta(None), OutputFormat::M4b, root.path(), false));
+    let dest = job.dest_dir.clone();
+
+    let out = run(job, &tools).await.expect("pipeline");
+
+    let pdf = dest.join("The Test Book.pdf");
+    assert_eq!(
+        out.supplement,
+        Some(SupplementOutcome::Saved { path: pdf.clone(), bytes: PDF.len() as u64, kept_existing: false })
+    );
+    assert_eq!(std::fs::read(&pdf).unwrap(), PDF);
+    assert_eq!(names_in(&dest), vec!["The Test Book.m4b", "The Test Book.pdf"]);
+    let json = serde_json::to_value(&out.supplement).unwrap();
+    assert_eq!(json["status"], "saved", "{json}");
+}
+
+#[tokio::test]
+async fn a_supplement_that_is_not_a_pdf_is_dropped_and_the_book_still_succeeds() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    server.add("companion.pdf", b"<!DOCTYPE html><html><body>Sign in</body></html>".to_vec());
+    let plan = plan_with_supplement(&server, root.path(), Some("companion.pdf"));
+    let job = wanting_supplement(job(plan, meta(None), OutputFormat::M4b, root.path(), false));
+    let dest = job.dest_dir.clone();
+
+    let out = run(job, &tools).await.expect("the book does not fail over its PDF");
+
+    match &out.supplement {
+        Some(SupplementOutcome::Failed { kind: FailureKind::NotPdf, message }) => {
+            assert!(message.contains("web page"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(names_in(&dest), vec!["The Test Book.m4b"], "nothing saved under the PDF's name");
+    no_temps(&dest);
+}
+
+#[tokio::test]
+async fn a_missing_or_expired_supplement_is_reported_and_the_book_still_succeeds() {
+    let Some(tools) = tools_or_skip().await else { return };
+    for (path, kind) in [("gone.pdf", FailureKind::Http), ("expired/companion.pdf", FailureKind::Expired)] {
+        let root = tempfile::tempdir().unwrap();
+        let server = TestServer::start().await;
+        let plan = plan_with_supplement(&server, root.path(), Some(path));
+        let job = wanting_supplement(job(plan, meta(None), OutputFormat::M4b, root.path(), false));
+        let dest = job.dest_dir.clone();
+
+        let out = run(job, &tools).await.expect("the book does not fail over its PDF");
+
+        match &out.supplement {
+            Some(SupplementOutcome::Failed { kind: k, message }) => {
+                assert_eq!(*k, kind, "{path}: {message}");
+                assert!(!message.contains(&server.base), "no signed URL in the message: {message}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        assert_eq!(names_in(&dest), vec!["The Test Book.m4b"], "{path}");
+        no_temps(&dest);
+    }
+}
+
+#[tokio::test]
+async fn the_supplement_is_fetched_only_when_the_job_asks() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    server.add("companion.pdf", PDF.to_vec());
+    let plan = plan_with_supplement(&server, root.path(), Some("companion.pdf"));
+    let out = run(job(plan, meta(None), OutputFormat::M4b, root.path(), false), &tools).await.expect("pipeline");
+    assert_eq!(out.supplement, None);
+    assert!(server.hits().iter().all(|h| h.path != "/companion.pdf"), "{:?}", server.hits());
+
+    // Asked for, but the licence named none: Audible has no PDF for the title.
+    let root = tempfile::tempdir().unwrap();
+    let plan = plan_with_supplement(&server, root.path(), None);
+    let job = wanting_supplement(job(plan, meta(None), OutputFormat::M4b, root.path(), false));
+    let out = run(job, &tools).await.expect("pipeline");
+    assert_eq!(out.supplement, Some(SupplementOutcome::NotOffered));
+}
+
+/// The back-fill path (Libation 870b596d): a supplement for a book already on disk,
+/// outside a pipeline run. Needs no ffmpeg.
+#[tokio::test]
+async fn a_supplement_is_saved_for_a_book_already_downloaded() {
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    server.add("companion.pdf", PDF.to_vec());
+    let supplement = PlanSupplement { url: format!("{}/companion.pdf", server.base), headers: Default::default() };
+    let dest = root.path().join("Ann Author/The Test Book");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("The Test Book.m4b"), b"audio").unwrap();
+    let pdf = dest.join("The Test Book.pdf");
+    let save = |overwrite| {
+        let (supplement, dest) = (supplement.clone(), dest.clone());
+        async move {
+            pipeline::save_supplement(&reqwest::Client::new(), &supplement, &dest, "The Test Book", overwrite, CancellationToken::new())
+                .await
+        }
+    };
+
+    let saved = SupplementOutcome::Saved { path: pdf.clone(), bytes: PDF.len() as u64, kept_existing: false };
+    assert_eq!(save(false).await, saved);
+    assert_eq!(std::fs::read(&pdf).unwrap(), PDF);
+
+    // A valid PDF already there is kept without a request, unless overwriting.
+    let hits = server.hits().len();
+    assert_eq!(
+        save(false).await,
+        SupplementOutcome::Saved { path: pdf.clone(), bytes: PDF.len() as u64, kept_existing: true }
+    );
+    assert_eq!(server.hits().len(), hits, "nothing fetched");
+    assert_eq!(save(true).await, saved);
+    assert_eq!(server.hits().len(), hits + 1);
+
+    // An error page an earlier version saved under the name is replaced.
+    std::fs::write(&pdf, b"{\"message\":\"Not found\"}").unwrap();
+    assert_eq!(save(false).await, saved);
+    assert_eq!(std::fs::read(&pdf).unwrap(), PDF);
+    no_temps(&dest);
+
+    // A book folder that is gone is not recreated for a PDF alone.
+    let missing = root.path().join("Ann Author/Moved Away");
+    let outcome = pipeline::save_supplement(
+        &reqwest::Client::new(),
+        &supplement,
+        &missing,
+        "Moved Away",
+        false,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(outcome, SupplementOutcome::Failed { kind: FailureKind::Io, .. }), "{outcome:?}");
+    assert!(!missing.exists());
+}
+
+/// MP3 per chapter: the PDF is named after the book (its stem), not after a chapter
+/// file, and sits beside the chapter files.
+#[tokio::test]
+async fn the_pdf_supplement_is_saved_beside_mp3_chapter_files() {
+    let Some(tools) = tools_or_skip().await else { return };
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    server.add("companion.pdf", PDF.to_vec());
+    let mut plan = one_file_with_store_chapters(&server, root.path());
+    plan.supplement = Some(PlanSupplement { url: format!("{}/companion.pdf", server.base), headers: Default::default() });
+    let job = wanting_supplement(job(plan, meta(None), OutputFormat::Mp3, root.path(), false));
+    let dest = job.dest_dir.clone();
+
+    let out = run(job, &tools).await.expect("pipeline");
+
+    assert_eq!(
+        names_in(&dest),
+        vec!["01 - Introduction Chapter 1.mp3", "02 - Chapter 2.mp3", "The Test Book.pdf"]
+    );
+    assert_eq!(out.audio_files.len(), 2, "the PDF is not an audio file");
+    assert!(matches!(&out.supplement, Some(SupplementOutcome::Saved { kept_existing: false, .. })), "{:?}", out.supplement);
+    assert!(pipeline::supplement_present(&dest, "The Test Book").await);
+    no_temps(&dest);
 }

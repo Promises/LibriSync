@@ -110,7 +110,9 @@ class ServerWantsWorker(
                     title = title,
                     author = joinStrings(book.optJSONArray("authors")),
                     outputDirectory = outputDirectory,
-                    optionsJson = "{}"
+                    optionsJson = "{}",
+                    // Not the user's tap: never resumes a download the user paused.
+                    automatic = true,
                 )
                 enqueued++
             } catch (e: Exception) {

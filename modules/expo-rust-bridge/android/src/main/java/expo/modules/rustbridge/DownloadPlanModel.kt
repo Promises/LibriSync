@@ -71,15 +71,22 @@ data class DownloadPlan(
      * them all, join them (with [chapters] as markers), then apply the output format.
      */
     val joinParts: Boolean = false,
+    /**
+     * The whole download's size in bytes as the plan states it (each part's
+     * `content_size`, which an Audible licence carries), or 0 when any part's is unknown.
+     */
+    val contentBytes: Long = 0L,
 ) {
     companion object {
         /** Parse a plan from the JSON emitted by `nativeProviderGetDownloadPlan`. */
         fun fromJson(json: JSONObject): DownloadPlan {
             val partsJson = json.optJSONArray("parts") ?: org.json.JSONArray()
             val parts = ArrayList<DownloadPart>(partsJson.length())
+            val partSizes = ArrayList<Long>(partsJson.length())
             for (i in 0 until partsJson.length()) {
                 val p = partsJson.getJSONObject(i)
                 val headers = headersOf(p.optJSONObject("headers"))
+                val before = parts.size
                 when (p.optString("kind")) {
                     "plain" -> parts.add(
                         DownloadPart.PlainPart(p.getString("url"), headers, p.getString("filename"))
@@ -99,13 +106,29 @@ data class DownloadPlan(
                     "zip" -> parts.add(DownloadPart.ZipPart(p.getString("url"), headers))
                     else -> {}
                 }
+                if (parts.size > before) partSizes.add(p.optLong("content_size", 0L))
             }
             return DownloadPlan(
                 parts,
                 json.optBoolean("embed_metadata", false),
                 chaptersOf(json),
                 json.optBoolean("join_parts", false),
+                totalContentBytes(partSizes),
             )
+        }
+
+        /**
+         * The plan's size from its parts' stated sizes: their sum, or 0 (unknown) when
+         * there are no parts, any part's size is unknown (≤ 0), or the sum would overflow.
+         */
+        fun totalContentBytes(partSizes: List<Long>): Long {
+            if (partSizes.isEmpty()) return 0L
+            var total = 0L
+            for (size in partSizes) {
+                if (size <= 0 || total > Long.MAX_VALUE - size) return 0L
+                total += size
+            }
+            return total
         }
 
         /** Parse `chapters[]`; a provider that supplies none yields an empty list. */

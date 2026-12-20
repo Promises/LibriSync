@@ -32,7 +32,6 @@ class BackgroundTaskService : Service() {
 
         // Actions
         const val ACTION_START_SERVICE = "expo.modules.rustbridge.START_SERVICE"
-        const val ACTION_ENQUEUE_DOWNLOAD = "expo.modules.rustbridge.ENQUEUE_DOWNLOAD"
         const val ACTION_START_SYNC = "expo.modules.rustbridge.START_SYNC"
         const val ACTION_ENABLE_AUTO_DOWNLOAD = "expo.modules.rustbridge.ENABLE_AUTO_DOWNLOAD"
         const val ACTION_DISABLE_AUTO_DOWNLOAD = "expo.modules.rustbridge.DISABLE_AUTO_DOWNLOAD"
@@ -142,7 +141,6 @@ class BackgroundTaskService : Service() {
                 // Service already started in onCreate
                 Log.d(TAG, "Service start requested")
             }
-            ACTION_ENQUEUE_DOWNLOAD -> handleEnqueueDownload(intent)
             ACTION_START_SYNC -> handleStartSync(intent)
             ACTION_ENABLE_AUTO_DOWNLOAD -> handleEnableAutoDownload()
             ACTION_DISABLE_AUTO_DOWNLOAD -> handleDisableAutoDownload()
@@ -187,30 +185,6 @@ class BackgroundTaskService : Service() {
     // ========================================================================
     // Command Handlers
     // ========================================================================
-
-    private fun handleEnqueueDownload(intent: Intent) {
-        val asin = intent.getStringExtra(EXTRA_ASIN) ?: return
-        val title = intent.getStringExtra(EXTRA_TITLE) ?: return
-        val author = intent.getStringExtra(EXTRA_AUTHOR)
-        val accountJson = intent.getStringExtra(EXTRA_ACCOUNT_JSON) ?: return
-        val outputDir = intent.getStringExtra(EXTRA_OUTPUT_DIR) ?: return
-        val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "High"
-
-        Log.d(TAG, "Enqueueing download: $asin - $title")
-
-        try {
-            taskManager.enqueueDownload(
-                asin = asin,
-                title = title,
-                author = author,
-                accountJson = accountJson,
-                outputDirectory = outputDir,
-                quality = quality
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to enqueue download", e)
-        }
-    }
 
     private fun handleStartSync(intent: Intent) {
         val fullSync = intent.getBooleanExtra(EXTRA_FULL_SYNC, false)

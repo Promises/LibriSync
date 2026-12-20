@@ -119,6 +119,7 @@ async fn chirp_book_through_the_pipeline() {
         asin: None,
         isbn: None,
         cover_url: book.picture_large.clone(),
+        ..Default::default()
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -137,6 +138,7 @@ async fn chirp_book_through_the_pipeline() {
         dest_dir: root.join("library").join(&product_id),
         file_stem: book.title.clone(),
         write_sidecars: true,
+        supplement: Default::default(),
     };
 
     let started = Instant::now();

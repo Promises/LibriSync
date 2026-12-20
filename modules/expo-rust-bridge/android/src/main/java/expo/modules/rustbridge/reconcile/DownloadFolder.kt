@@ -77,6 +77,18 @@ class DownloadFolder private constructor(
             }
         }
 
+        /**
+         * [location]'s name as a person reads it ("Audiobooks"), not its URI. Works on a
+         * location [open] refused too, so a message about that folder can still name it.
+         */
+        fun displayNameOf(location: String): String {
+            if (!location.startsWith("content://")) return File(location.removePrefix("file://")).absolutePath
+            val treeId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(location)) }.getOrNull()
+                ?: return location
+            val path = treeId.substringAfter(':', treeId)
+            return path.ifBlank { if (treeId.startsWith("primary:")) "Internal storage" else treeId.trimEnd(':') }
+        }
+
         fun isAudioName(name: String, mimeType: String? = null): Boolean {
             if (name.startsWith(".")) return false
             if (mimeType?.startsWith("audio/") == true) return true
@@ -270,12 +282,7 @@ class DownloadFolder private constructor(
 
     /** The folder's name as a person reads it ("Audiobooks"), not its URI. */
     val displayName: String
-        get() {
-            val tree = treeUri ?: return rootFile?.absolutePath ?: location
-            val treeId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return location
-            val path = treeId.substringAfter(':', treeId)
-            return path.ifBlank { if (treeId.startsWith("primary:")) "Internal storage" else treeId.trimEnd(':') }
-        }
+        get() = displayNameOf(location)
 
     private val treeAnswers = HashMap<String, Boolean>()
 
@@ -299,13 +306,27 @@ class DownloadFolder private constructor(
      * The files directly in the folder at [relativeFolders] (names as the naming pattern
      * produced them), or null if any folder on the way doesn't exist. One query per level;
      * for the single-book check, which must stay cheap.
+     *
+     * [legacy]: each folder may also be one named under the old naming rules
+     * ([LegacyNames.pickFolder]); the entries then carry the folders' real names.
      */
-    fun listFolder(relativeFolders: List<String>): List<FolderEntry>? {
+    fun listFolder(relativeFolders: List<String>, legacy: Boolean = false): List<FolderEntry>? {
         if (rootFile != null) {
-            val dir = File(rootFile, relativeFolders.joinToString("/"))
+            var dir: File = rootFile
+            val folders = if (!legacy) {
+                dir = File(rootFile, relativeFolders.joinToString("/"))
+                relativeFolders
+            } else {
+                relativeFolders.map { wanted ->
+                    val names = dir.listFiles()?.filter { it.isDirectory }?.map { it.name } ?: return null
+                    val name = LegacyNames.pickFolder(names, wanted) ?: return null
+                    dir = File(dir, name)
+                    name
+                }
+            }
             val children = dir.listFiles() ?: return null
             return children.filter { it.isFile && isAudioName(it.name) }.map {
-                FolderEntry(MatchFile(keyOf(it.absolutePath), it.absolutePath, relativeFolders, it.name), it.length())
+                FolderEntry(MatchFile(keyOf(it.absolutePath), it.absolutePath, folders, it.name), it.length())
             }
         }
 
@@ -332,11 +353,13 @@ class DownloadFolder private constructor(
             null
         }
 
-        for (folder in relativeFolders) {
-            val match = children(docId)?.firstOrNull {
-                it[1] == folder && it[2] == DocumentsContract.Document.MIME_TYPE_DIR
-            } ?: return null
+        val folders = relativeFolders.map { wanted ->
+            val dirs = children(docId)?.filter { it[2] == DocumentsContract.Document.MIME_TYPE_DIR } ?: return null
+            val name = (if (legacy) LegacyNames.pickFolder(dirs.mapNotNull { it[1] as? String }, wanted) else wanted)
+                ?: return null
+            val match = dirs.firstOrNull { it[1] == name } ?: return null
             docId = match[0] as String
+            match[1] as String
         }
         return children(docId)?.filter {
             val name = it[1] as? String ?: return@filter false
@@ -344,7 +367,7 @@ class DownloadFolder private constructor(
         }?.map {
             val childId = it[0] as String
             val uri = DocumentsContract.buildDocumentUriUsingTree(tree, childId).toString()
-            FolderEntry(MatchFile("saf:$authority:$childId", uri, relativeFolders, it[1] as String), it[3] as Long)
+            FolderEntry(MatchFile("saf:$authority:$childId", uri, folders, it[1] as String), it[3] as Long)
         }
     }
 }

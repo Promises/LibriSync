@@ -24,6 +24,10 @@ import {
   cancelAllProcesses,
   copyTextToClipboard,
   getDownloadReconcileLastRun,
+  getImportPlusTitles,
+  setImportPlusTitles,
+  getDailyDownloadLimit,
+  setDailyDownloadLimit,
   ExpoRustBridge,
 } from '../../modules/expo-rust-bridge';
 import type { DownloadScanSummary, TagUpdateSummary } from '../../modules/expo-rust-bridge';
@@ -46,6 +50,7 @@ import {
 import { describeTagUpdate, loadLastTagUpdate, runTagUpdate, summarizeTagUpdate } from '../services/tagUpdate';
 import { formatRelative } from '../components/server/serverUi';
 import { pickDirectory, pickDirectoryUri } from '../utils/pickDirectory';
+import OptionStepper from '../components/OptionStepper';
 
 const DOWNLOAD_PATH_KEY = 'download_path';
 const NAMING_PATTERN_KEY = 'naming_pattern';
@@ -62,6 +67,11 @@ type NamingPattern = 'flat_file' | 'author_book_folder' | 'author_series_book';
 type PodcastNamingPattern = 'podcast_episode_folder' | 'podcast_flat_file';
 type DownloadMode = 'parallel' | 'sequential';
 type DownloadFormat = 'm4b' | 'mp3';
+
+/** Choices for the daily auto-download limit; 0 is "no limit". */
+const DAILY_DOWNLOAD_LIMIT_OPTIONS = [0, 1, 2, 3, 5, 10, 20, 50] as const;
+
+const formatDailyDownloadLimit = (limit: number): string => (limit === 0 ? 'Off' : String(limit));
 
 export default function SettingsScreen({ navigation }: any) {
   const styles = useStyles(createStyles);
@@ -88,6 +98,8 @@ export default function SettingsScreen({ navigation }: any) {
   const [autoTokenRefresh, setAutoTokenRefresh] = useState(true);
   const [includePodcasts, setIncludePodcasts] = useState(true);
   const [autoDownload, setAutoDownload] = useState(false); // default off — opt-in feature
+  const [dailyDownloadLimit, setDailyDownloadLimitState] = useState(0); // 0 = no limit
+  const [importPlusTitles, setImportPlusTitlesState] = useState(true);
 
   // Secret debug mode activation
   const tapTimestamps = useRef<number[]>([]);
@@ -176,6 +188,8 @@ export default function SettingsScreen({ navigation }: any) {
 
           // Reflect the native auto-download pref (default off).
           setAutoDownload(isAutoDownloadEnabled());
+          setDailyDownloadLimitState(getDailyDownloadLimit());
+          setImportPlusTitlesState(getImportPlusTitles());
         } catch (error) {
           console.error('[Settings] Failed to load native preferences:', error);
         }
@@ -484,6 +498,29 @@ export default function SettingsScreen({ navigation }: any) {
       console.error('[Settings] Failed to toggle auto-download:', error);
       setAutoDownload(!value); // revert the switch on failure
       Alert.alert('Error', error.message || 'Failed to update auto-download');
+    }
+  };
+
+  const handleDailyDownloadLimitChange = (limit: number) => {
+    const previous = dailyDownloadLimit;
+    setDailyDownloadLimitState(limit);
+    try {
+      setDailyDownloadLimit(limit);
+    } catch (error: any) {
+      console.error('[Settings] Failed to save the daily download limit:', error);
+      setDailyDownloadLimitState(previous);
+      Alert.alert('Error', error.message || 'Failed to update the daily download limit');
+    }
+  };
+
+  const handleImportPlusTitlesChange = (value: boolean) => {
+    setImportPlusTitlesState(value);
+    try {
+      setImportPlusTitles(value);
+    } catch (error: any) {
+      console.error('[Settings] Failed to save the Audible Plus import setting:', error);
+      setImportPlusTitlesState(!value);
+      Alert.alert('Error', error.message || 'Failed to update the Audible Plus setting');
     }
   };
 
@@ -1131,6 +1168,24 @@ export default function SettingsScreen({ navigation }: any) {
 
           <View style={styles.settingItem}>
             <View style={styles.settingInfo}>
+              <Text style={styles.settingLabel}>Daily Auto-Download Limit</Text>
+              <Text style={styles.settingDescription}>
+                The most books auto-download starts in any 24 hours, so a large backlog
+                doesn't run into Audible's download throttle. Off means no limit.
+              </Text>
+            </View>
+            <OptionStepper
+              options={DAILY_DOWNLOAD_LIMIT_OPTIONS}
+              value={dailyDownloadLimit}
+              onChange={handleDailyDownloadLimitChange}
+              format={formatDailyDownloadLimit}
+              disabled={isLoading}
+              accessibilityLabel="Daily auto-download limit"
+            />
+          </View>
+
+          <View style={styles.settingItem}>
+            <View style={styles.settingInfo}>
               <Text style={styles.settingLabel}>Include Podcasts</Text>
               <Text style={styles.settingDescription}>
                 Show podcasts, periodicals, and episodes in the library
@@ -1141,6 +1196,23 @@ export default function SettingsScreen({ navigation }: any) {
               onValueChange={handleIncludePodcastsChange}
               trackColor={{ false: colors.border, true: colors.accentDim }}
               thumbColor={includePodcasts ? colors.accent : colors.textSecondary}
+            />
+          </View>
+
+          <View style={styles.settingItem}>
+            <View style={styles.settingInfo}>
+              <Text style={styles.settingLabel}>Import Audible Plus Titles</Text>
+              <Text style={styles.settingDescription}>
+                Include Audible Plus catalogue titles when syncing Audible. Turn off to import
+                only books you own. Applies from the next sync.
+              </Text>
+            </View>
+            <Switch
+              value={importPlusTitles}
+              onValueChange={handleImportPlusTitlesChange}
+              disabled={isLoading}
+              trackColor={{ false: colors.border, true: colors.accentDim }}
+              thumbColor={importPlusTitles ? colors.accent : colors.textSecondary}
             />
           </View>
 

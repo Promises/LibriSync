@@ -21,10 +21,8 @@ data class AudioValidationResult(
 )
 
 /**
- * Validate a decoded audiobook by decoding it end to end and counting FFmpeg errors.
- * Shared by the foreground (DownloadOrchestrator) and background (DownloadWorker)
- * pipelines; each supplies its own progress sink and cancel check so the behaviour is
- * identical apart from where progress is reported.
+ * Used by DownloadOrchestrator (a decrypted or joined book, and a DRM-free M4B); the caller
+ * supplies the progress sink and the cancel check.
  *
  * The "validation_level" preference is "off" to skip validation; any other value
  * (including the retired "full" / "quick") validates. Progress + ETA come from FFmpeg's

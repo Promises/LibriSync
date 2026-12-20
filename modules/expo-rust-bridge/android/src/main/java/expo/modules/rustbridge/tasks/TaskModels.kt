@@ -168,5 +168,4 @@ sealed class TaskEvent {
 
     // System events
     data class WifiAvailable(val available: Boolean) : TaskEvent()
-    data class StorageLow(val availableBytes: Long) : TaskEvent()
 }

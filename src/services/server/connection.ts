@@ -227,7 +227,7 @@ async function connect(
     provider: 'librisync',
     identity: creds as unknown as Account['identity'],
   };
-  await saveAccount(dbPath, account);
+  await saveAccount(dbPath, account, { fromSignIn: true });
 
   let serverVersion: string | null = null;
   try {

@@ -57,6 +57,20 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     run_migration(pool, 7, "add_provider_column", add_provider_column(pool)).await?;
     run_migration(pool, 8, "client_profiles", create_client_profiles_table(pool)).await?;
     run_migration(pool, 9, "add_isbn_column", add_isbn_column(pool)).await?;
+    run_migration(pool, 10, "add_copyright_column", add_copyright_column(pool)).await?;
+    run_migration(pool, 11, "book_accounts_scan_columns", add_book_accounts_scan_columns(pool))
+        .await?;
+    run_migration(pool, 12, "paged_sync_generations", add_paged_sync_generations(pool)).await?;
+    run_migration(
+        pool,
+        13,
+        "merge_case_variant_accounts",
+        merge_case_variant_accounts(pool),
+    )
+    .await?;
+    run_migration(pool, 14, "book_accounts_is_ayce", add_book_accounts_is_ayce(pool)).await?;
+    run_migration(pool, 15, "multi_marketplace_columns", add_multi_marketplace_columns(pool))
+        .await?;
 
     Ok(())
 }
@@ -387,6 +401,7 @@ mod tests {
             "Series",
             "SeriesBooks",
             "Supplements",
+            "SyncGenerations",
             "UserDefinedItems",
         ];
 
@@ -420,6 +435,148 @@ mod tests {
             .expect("Failed to check foreign keys");
 
         assert_eq!(fk_enabled, 1, "Foreign keys not enabled");
+    }
+
+    /// Migration 14 adds a nullable per-account Plus flag, and running it again is a no-op.
+    #[tokio::test]
+    async fn book_accounts_get_a_nullable_is_ayce_idempotently() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        let column = || async {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT type, \"notnull\" FROM pragma_table_info('BookAccounts') WHERE name = 'is_ayce'",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(column().await, [("INTEGER".to_string(), 0)]);
+
+        sqlx::query("DELETE FROM _migrations WHERE id = 14").execute(pool).await.unwrap();
+        run_migrations(pool).await.unwrap();
+        assert_eq!(column().await.len(), 1);
+    }
+
+    /// Migration 15 adds two nullable columns, existing rows read NULL (home store), and
+    /// running it again is a no-op.
+    #[tokio::test]
+    async fn multi_marketplace_columns_are_nullable_and_idempotent() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        let column = |table: &'static str, name: &'static str| async move {
+            sqlx::query_as::<_, (String, i64)>(&format!(
+                "SELECT type, \"notnull\" FROM pragma_table_info('{table}') WHERE name = '{name}'"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(column("Accounts", "additional_marketplaces").await, [("TEXT".to_string(), 0)]);
+        assert_eq!(column("BookAccounts", "marketplace").await, [("TEXT".to_string(), 0)]);
+
+        sqlx::query(
+            "INSERT INTO Accounts (account_id, account_name, locale_code, identity_json) \
+             VALUES ('u:us', 'A', 'us', '{}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE id = 15").execute(pool).await.unwrap();
+        run_migrations(pool).await.unwrap();
+        assert_eq!(column("Accounts", "additional_marketplaces").await.len(), 1);
+        assert_eq!(column("BookAccounts", "marketplace").await.len(), 1);
+        let extras: Option<String> =
+            sqlx::query_scalar("SELECT additional_marketplaces FROM Accounts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(extras, None);
+    }
+
+    /// Migration 13 on a database an older build left with case-duplicate accounts.
+    #[tokio::test]
+    async fn case_variant_accounts_merge_into_the_newest_row() {
+        let db = Database::new_in_memory().await.unwrap();
+        let pool = db.pool();
+        let account = |id: &str, provider: &str, updated: &str| {
+            sqlx::query(
+                "INSERT INTO Accounts (account_id, account_name, locale_code, identity_json, provider, updated_at) \
+                 VALUES (?, ?, 'us', '{}', ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(id.to_string())
+            .bind(provider.to_string())
+            .bind(updated.to_string())
+        };
+        account("me@x.com", "librofm", "2026-01-01 00:00:00").execute(pool).await.unwrap();
+        account("Me@X.com", "librofm", "2026-06-01 00:00:00").execute(pool).await.unwrap();
+        account("ME@X.COM", "librofm", "2026-03-01 00:00:00").execute(pool).await.unwrap();
+        // Another provider's case-variant is a different account.
+        account("ME@x.com", "chirp", "2026-07-01 00:00:00").execute(pool).await.unwrap();
+        account("solo@x.com", "librofm", "2026-01-01 00:00:00").execute(pool).await.unwrap();
+
+        let book: i64 = sqlx::query(
+            "INSERT INTO Books (audible_product_id, title, description, length_in_minutes, content_type, locale) \
+             VALUES ('9780000000002', 'B', '', 1, 1, 'us')",
+        )
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        for linked in ["me@x.com", "ME@X.COM", "ME@x.com"] {
+            sqlx::query("INSERT INTO BookAccounts (book_id, account) VALUES (?, ?)")
+                .bind(book)
+                .bind(linked)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO LibraryBooks (book_id, account) VALUES (?, 'me@x.com')")
+            .bind(book)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO SyncGenerations (account, generation) VALUES ('me@x.com', 7), ('Me@X.com', 2)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        sqlx::query("DELETE FROM _migrations WHERE id = 13").execute(pool).await.unwrap();
+        run_migrations(pool).await.unwrap();
+        // Idempotent: running it again (as a fresh database does) changes nothing.
+        sqlx::query("DELETE FROM _migrations WHERE id = 13").execute(pool).await.unwrap();
+        run_migrations(pool).await.unwrap();
+
+        let accounts: Vec<(String, String)> =
+            sqlx::query_as("SELECT account_id, provider FROM Accounts ORDER BY account_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            accounts,
+            [
+                ("ME@x.com".to_string(), "chirp".to_string()),
+                ("Me@X.com".to_string(), "librofm".to_string()),
+                ("solo@x.com".to_string(), "librofm".to_string()),
+            ]
+        );
+        let links: Vec<String> =
+            sqlx::query_scalar("SELECT account FROM BookAccounts ORDER BY account")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(links, ["ME@x.com", "Me@X.com"], "one link per account, re-pointed");
+        let owner: String = sqlx::query_scalar("SELECT account FROM LibraryBooks")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, "Me@X.com");
+        let generations: Vec<(String, i64)> =
+            sqlx::query_as("SELECT account, generation FROM SyncGenerations")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(generations, [("Me@X.com".to_string(), 7)]);
     }
 }
 
@@ -644,6 +801,159 @@ async fn add_isbn_column(pool: &SqlitePool) -> Result<()> {
     }
     pool.execute("UPDATE Books SET isbn = audible_product_id WHERE source = 'librofm' AND isbn IS NULL")
         .await?;
+    Ok(())
+}
+
+/// The publisher's copyright line (`©2024 Author (P)2025 Publisher`) from the library's
+/// `product_details` response group. Filled in on each book's next sync.
+/// Reference: Libation 178b7ee1 (`Books.Copyright`).
+async fn add_copyright_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('Books')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.contains(&"copyright".to_string()) {
+        pool.execute("ALTER TABLE Books ADD COLUMN copyright TEXT").await?;
+    }
+    Ok(())
+}
+
+/// Per-account scan state on `BookAccounts`:
+/// - `included_until`: when an Audible Plus / free title leaves this account's library
+///   (`plans[].end_date`); NULL when it doesn't expire. Reference: Libation fa8f7617,
+///   ba988209, 07e51f21 (`LibraryBooks.IncludedUntil`).
+/// - `last_seen_at`: when a sync last saw the book for this account
+///   (`%Y-%m-%d %H:%M:%f`, UTC). Informational: absent marking goes by
+///   `last_seen_sync` (migration 12), which a clock step can't upset.
+async fn add_book_accounts_scan_columns(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"included_until".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN included_until TEXT").await?;
+    }
+    if !columns.contains(&"last_seen_at".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN last_seen_at TEXT").await?;
+    }
+    Ok(())
+}
+
+/// Which paged library sync last saw each book, per account, so the end of a sync can
+/// mark what it did not see as absent (`queries::mark_absent_after_paged_sync`).
+/// - `SyncGenerations`: one row per account, its current sync generation, bumped by
+///   `queries::begin_paged_sync`. A counter rather than a time, so a clock step during a
+///   sync can't make every book look unseen.
+/// - `BookAccounts.last_seen_sync`: the account's generation when a sync last saw the
+///   book; NULL when no paged sync has seen it.
+async fn add_paged_sync_generations(pool: &SqlitePool) -> Result<()> {
+    pool.execute(
+        r#"
+CREATE TABLE IF NOT EXISTS SyncGenerations (
+    account TEXT PRIMARY KEY NOT NULL,
+    generation INTEGER NOT NULL,
+    started_at TEXT
+);
+        "#,
+    )
+    .await?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"last_seen_sync".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN last_seen_sync INTEGER").await?;
+    }
+    Ok(())
+}
+
+/// Account ids match regardless of case from now on (Libation 6ca78b04; see
+/// `storage::accounts`). Rows that differ only in case and belong to the same provider
+/// are one account signed in twice (a Libro.fm email typed differently): merge each such
+/// group into its most recently updated row, re-pointing its books
+/// (`accounts::merge_account_into`). Rows of different providers are left alone. One
+/// transaction, so a failure leaves the accounts exactly as they were. Idempotent: a
+/// database without case-variants is not touched.
+///
+/// **LibriSync Server:** this deletes the merged-away ids, which the server also keeps,
+/// exactly, in its own tables (`account_state`, `queue`, `downloads`,
+/// `licence_requests`, `title_backoff`, `history`). Its next pin bump past this
+/// migration must re-point those rows at the kept spelling (or merge them likewise).
+/// Saving no longer renames (see `storage::accounts`), so this is the only place ids
+/// change.
+async fn merge_case_variant_accounts(pool: &SqlitePool) -> Result<()> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT account_id, COALESCE(provider, 'audible')
+        FROM Accounts
+        ORDER BY updated_at DESC, rowid DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    // Newest first, so the first row of each group is the one kept.
+    let mut keep: std::collections::HashMap<(String, String), String> = Default::default();
+    let mut merges: Vec<(String, String)> = Vec::new();
+    for (account_id, provider) in rows {
+        let key = (account_id.to_ascii_lowercase(), provider);
+        match keep.get(&key) {
+            Some(kept) => merges.push((account_id, kept.clone())),
+            None => {
+                keep.insert(key, account_id);
+            }
+        }
+    }
+    if merges.is_empty() {
+        return Ok(());
+    }
+
+    let mut tx = crate::storage::WriteTransaction::begin(pool).await?;
+    for (variant, kept) in &merges {
+        crate::storage::accounts::merge_account_into(tx.conn(), variant, kept).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `BookAccounts.is_ayce`: whether this account holds the book through Audible Plus
+/// (the library item's `is_ayce`), set on every scan. `Books.is_ayce` is one flag shared
+/// by every account holding the book, so it can't say whether *this* account bought it.
+/// NULL until a sync after this migration sees the book for that account.
+/// Reference: Libation `LibraryBook.IsAudiblePlus` (LibraryBookImporter.cs:90).
+async fn add_book_accounts_is_ayce(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"is_ayce".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN is_ayce INTEGER").await?;
+    }
+    Ok(())
+}
+
+/// One Audible login holding libraries in several marketplaces (Libation 72927943,
+/// `Account.AdditionalLocaleNames`). Both columns are nullable, and NULL means exactly
+/// what every row meant before this migration, so nothing changes until a store is ticked:
+/// - `Accounts.additional_marketplaces`: JSON array of the extra stores' lowercase country
+///   codes, never the home (registered) one; NULL when there are none. Written only by
+///   `accounts::set_additional_marketplaces`, never by `save_account`.
+/// - `BookAccounts.marketplace`: the store a link was scanned from; NULL = the account's
+///   home store (`Accounts.locale_code`), which is every existing row.
+async fn add_multi_marketplace_columns(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('Accounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"additional_marketplaces".to_string()) {
+        pool.execute("ALTER TABLE Accounts ADD COLUMN additional_marketplaces TEXT").await?;
+    }
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('BookAccounts')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.contains(&"marketplace".to_string()) {
+        pool.execute("ALTER TABLE BookAccounts ADD COLUMN marketplace TEXT").await?;
+    }
     Ok(())
 }
 

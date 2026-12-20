@@ -39,6 +39,7 @@ pub mod providers;
 pub mod client_profiles;
 pub mod pipeline;
 pub mod tags;
+pub mod text;
 
 // Re-export commonly used types for convenience
 pub use error::{LibationError, Result};

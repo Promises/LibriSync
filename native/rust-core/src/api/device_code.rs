@@ -81,7 +81,7 @@ pub enum CodePairPoll {
 ///
 /// Keep `device_serial` for the polls: the registration is bound to it.
 pub async fn create_code_pair(locale: &Locale, device_serial: &str) -> Result<CodePair> {
-    create_code_pair_at(&amazon_api_base(locale), locale, device_serial).await
+    create_code_pair_at(&amazon_api_base(locale)?, locale, device_serial).await
 }
 
 /// Poll `/auth/register` once with the code pair, registering with the current device
@@ -97,7 +97,7 @@ pub async fn poll_code_pair_registration(
     pair: &CodePair,
     attempt: u32,
 ) -> Result<CodePairPoll> {
-    poll_code_pair_registration_at(&amazon_api_base(locale), locale, device_serial, pair, attempt)
+    poll_code_pair_registration_at(&amazon_api_base(locale)?, locale, device_serial, pair, attempt)
         .await
 }
 
@@ -123,19 +123,20 @@ pub fn account_from_registration(
 // Internals (base URL injectable so tests can drive a local server)
 // ============================================================================
 
-fn amazon_api_base(locale: &Locale) -> String {
-    format!("https://api.{}", locale.amazon_domain())
+/// Fails closed on an unknown marketplace (`Locale::amazon_domain`).
+fn amazon_api_base(locale: &Locale) -> Result<String> {
+    Ok(format!("https://api.{}", locale.amazon_domain()?))
 }
 
 /// The headers every device-code request carries. The auth-domain header names the
 /// real Amazon API host even when `api_base` points elsewhere (tests).
-fn request_headers(locale: &Locale) -> [(&'static str, String); 3] {
+fn request_headers(amazon_domain: &str) -> [(&'static str, String); 3] {
     [
         ("Accept", "application/json".to_string()),
         ("User-Agent", IPHONE_WEBVIEW_USER_AGENT.to_string()),
         (
             "x-amzn-identity-auth-domain",
-            format!("api.{}", locale.amazon_domain()),
+            format!("api.{amazon_domain}"),
         ),
     ]
 }
@@ -152,13 +153,13 @@ struct RawResponse {
 /// timeout, reading the body) is the `Err` case.
 async fn post_json(
     url: &str,
-    locale: &Locale,
+    amazon_domain: &str,
     body: &Value,
 ) -> std::result::Result<RawResponse, reqwest::Error> {
     // A fresh client per request, as the reference does, so no cookie carries over.
     let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build()?;
     let mut request = client.post(url).json(body);
-    for (name, value) in request_headers(locale) {
+    for (name, value) in request_headers(amazon_domain) {
         request = request.header(name, value);
     }
     let response = request.send().await?;
@@ -198,7 +199,7 @@ async fn create_code_pair_at(
     device_serial: &str,
 ) -> Result<CodePair> {
     let url = format!("{}/auth/create/codepair", api_base);
-    let response = post_json(&url, locale, &code_pair_request_body(device_serial))
+    let response = post_json(&url, locale.amazon_domain()?, &code_pair_request_body(device_serial))
         .await
         .map_err(|e| LibationError::NetworkError {
             message: format!("Device code request failed: {}", e),
@@ -253,7 +254,7 @@ fn parse_code_pair_response(response: &RawResponse, locale: &Locale) -> Result<C
         private_code,
         expires_in: expires_in.floor() as u64,
         polling_interval: (polling_interval.ceil() as u64).max(1),
-        verification_url: format!("https://www.{}/code", locale.amazon_domain()),
+        verification_url: format!("https://www.{}/code", locale.amazon_domain()?),
     })
 }
 
@@ -268,9 +269,10 @@ async fn poll_code_pair_registration_at(
         public_code: &pair.public_code,
         private_code: &pair.private_code,
     };
-    let body = registration_request_body(locale.amazon_domain(), device_serial, &auth);
+    let amazon_domain = locale.amazon_domain()?;
+    let body = registration_request_body(amazon_domain, device_serial, &auth);
     let url = format!("{}/auth/register", api_base);
-    match post_json(&url, locale, &body).await {
+    match post_json(&url, amazon_domain, &body).await {
         // Never log the error: the request carries the private code.
         Err(_) => Ok(CodePairPoll::Backoff(backoff_seconds(
             pair.polling_interval,
@@ -484,6 +486,7 @@ fn account_from_registration_at(
             locale,
             customer_info: customer.clone(),
         }),
+        additional_marketplaces: Vec::new(),
     }
 }
 
@@ -597,12 +600,30 @@ mod tests {
 
     #[test]
     fn headers_name_the_amazon_auth_domain_of_the_marketplace() {
-        let headers = request_headers(&Locale::jp());
+        let headers = request_headers(Locale::jp().amazon_domain().unwrap());
         assert!(headers.contains(&("x-amzn-identity-auth-domain", "api.amazon.co.jp".to_string())));
         assert!(headers.contains(&("Accept", "application/json".to_string())));
         assert!(headers
             .iter()
             .any(|(k, v)| *k == "User-Agent" && v.contains("iPhone OS 18_7")));
+    }
+
+    /// An unknown marketplace is refused before anything is sent, instead of signing
+    /// in against amazon.com.
+    #[tokio::test]
+    async fn an_unknown_marketplace_fails_closed() {
+        let unknown = Locale::new("xx".into(), "audible.xx".into(), "X".into(), true);
+        let error = create_code_pair(&unknown, "serial").await.unwrap_err();
+        assert_eq!(error.error_code(), "invalid_input", "{error:?}");
+        let pair = CodePair {
+            public_code: "P".into(),
+            private_code: "S".into(),
+            expires_in: 600,
+            polling_interval: 5,
+            verification_url: String::new(),
+        };
+        let error = poll_code_pair_registration(&unknown, "serial", &pair, 0).await.unwrap_err();
+        assert_eq!(error.error_code(), "invalid_input", "{error:?}");
     }
 
     // ---------- code pair response ----------

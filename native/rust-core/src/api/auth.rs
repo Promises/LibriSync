@@ -185,6 +185,18 @@ pub struct Account {
     /// Maps to C# Account.IdentityTokens (type: Identity)
     /// None if account hasn't been authenticated yet
     pub identity: Option<Identity>,
+
+    /// Further marketplaces (country codes) this same login holds a library in, beyond
+    /// the registered one. Maps to C# `Account.AdditionalLocaleNames` (Libation 14.0.0).
+    ///
+    /// A title bought while an Amazon address was briefly set to another country stays
+    /// in that country's library, and only a scan of that marketplace sees it. One
+    /// device registration is honoured by every marketplace, so these are read with the
+    /// very tokens the home marketplace issued; no credentials live here. Omitted from
+    /// the JSON when empty, so an account with one marketplace serialises exactly as
+    /// before. Read it through [`Account::scan_marketplaces`], which canonicalises.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_marketplaces: Vec<String>,
 }
 
 // ============================================================================
@@ -453,6 +465,7 @@ impl Account {
             library_scan: true,
             decrypt_key: String::new(),
             identity: None,
+            additional_marketplaces: Vec::new(),
         })
     }
 
@@ -523,6 +536,43 @@ impl Account {
     /// ```
     pub fn locale(&self) -> Option<&Locale> {
         self.identity.as_ref().map(|i| &i.locale)
+    }
+
+    /// Every marketplace a scan of this account reads: its own first, then each extra.
+    /// Extras are canonicalised; unknown codes, duplicates and the home marketplace are
+    /// dropped (a stored list naming the home store must not scan it twice). An account
+    /// is scanned as a unit across these, so a title found in one marketplace is never
+    /// counted absent because another was scanned.
+    ///
+    /// Port of `Account.ScanLocales` / `AdditionalLocales` (Libation 14.0.0 #1983).
+    pub fn scan_marketplaces(&self) -> Vec<Locale> {
+        let home = self.locale();
+        let home_code = home.and_then(|l| Locale::canonical_code(&l.country_code));
+        let mut codes: Vec<&'static str> = Vec::new();
+        for code in self
+            .additional_marketplaces
+            .iter()
+            .filter_map(|name| Locale::canonical_code(name))
+        {
+            if Some(code) != home_code && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        home.cloned()
+            .into_iter()
+            .chain(codes.into_iter().filter_map(Locale::from_country_code))
+            .collect()
+    }
+
+    /// Whether `name` is this account's own marketplace or one of its extras
+    /// (`Account.HasMarketplace`).
+    pub fn has_marketplace(&self, name: &str) -> bool {
+        let Some(code) = Locale::canonical_code(name) else {
+            return false;
+        };
+        self.scan_marketplaces()
+            .iter()
+            .any(|l| Locale::canonical_code(&l.country_code) == Some(code))
     }
 
     /// Check if access token needs refresh
@@ -606,25 +656,13 @@ impl Account {
                     account_id: Some(self.account_id.clone()),
                 })?;
 
-        // Call the refresh_access_token function
-        let token_response = refresh_access_token(
-            &identity.locale,
-            &identity.refresh_token,
-            &identity.device_serial_number,
-        )
+        // Single-flight: if another task refreshed this account while we waited for the
+        // lock, its token is adopted instead of asking Amazon again.
+        let before = identity.access_token.token.clone();
+        refresh_identity_single_flight(&self.account_id, identity, |current| {
+            current.token == before
+        })
         .await?;
-
-        // Update the identity with new tokens
-        identity.access_token.token = token_response.access_token;
-        identity.access_token.expires_at =
-            Utc::now() + chrono::Duration::seconds(token_response.expires_in);
-
-        // Update refresh token if provided (some implementations return a new refresh token)
-        if let Some(new_refresh_token) = token_response.refresh_token {
-            if !new_refresh_token.is_empty() {
-                identity.refresh_token = new_refresh_token;
-            }
-        }
 
         Ok(())
     }
@@ -849,6 +887,37 @@ impl Locale {
         ]
     }
 
+    /// The canonical country code for a marketplace name, so that a country code
+    /// (`"de"`), upstream's internal name (`"germany"`) and the display name
+    /// (`"Germany"`) can never be stored as three marketplaces. Case and surrounding
+    /// space are ignored; `"gb"` is taken as `"uk"`. `None` for anything unknown.
+    ///
+    /// Counterpart of `Account.canonicalize` (Libation), which stores the locale's
+    /// canonical name; LibriSync stores country codes.
+    pub fn canonical_code(name: &str) -> Option<&'static str> {
+        const CODES: [(&str, &str, &str); 11] = [
+            ("us", "us", "united states"),
+            ("uk", "uk", "united kingdom"),
+            ("de", "germany", "germany"),
+            ("fr", "france", "france"),
+            ("ca", "canada", "canada"),
+            ("au", "australia", "australia"),
+            ("it", "italy", "italy"),
+            ("es", "spain", "spain"),
+            ("in", "india", "india"),
+            ("jp", "japan", "japan"),
+            ("br", "brazil", "brazil"),
+        ];
+        let key = name.trim().to_ascii_lowercase();
+        if key == "gb" {
+            return Some("uk");
+        }
+        CODES
+            .iter()
+            .find(|(code, internal, display)| key == *code || key == *internal || key == *display)
+            .map(|(code, _, _)| *code)
+    }
+
     /// Find a locale by country code
     pub fn from_country_code(code: &str) -> Option<Self> {
         Self::all()
@@ -863,11 +932,16 @@ impl Locale {
 
     /// The Amazon domain this marketplace signs in and registers against, e.g.
     /// `amazon.co.uk` for `uk`. Sign-in (`www.`), registration and token refresh
-    /// (`api.`) all live on it. Unknown country codes fall back to `amazon.com`.
+    /// (`api.`) all live on it. The country code is read through [`Locale::canonical_code`]
+    /// (any case, `gb`, the marketplace's name).
+    ///
+    /// Fails closed: an unknown marketplace is an error, never the US store's domain
+    /// (AudibleApi 1f3e1f8). Sending a non-US account's credentials to amazon.com
+    /// registers or refreshes against the wrong identity domain.
     ///
     /// Reference: mkb79/Audible `localization.py` (`LOCALE_TEMPLATES[...]["domain"]`).
-    pub fn amazon_domain(&self) -> &'static str {
-        match self.country_code.as_str() {
+    pub fn amazon_domain(&self) -> Result<&'static str> {
+        Ok(match self.canonical()? {
             "us" => "amazon.com",
             "uk" => "amazon.co.uk",
             "de" => "amazon.de",
@@ -879,8 +953,37 @@ impl Locale {
             "in" => "amazon.in",
             "jp" => "amazon.co.jp",
             "br" => "amazon.com.br",
-            _ => "amazon.com",
-        }
+            other => unreachable!("canonical_code returned {other:?}, which has no Amazon domain"),
+        })
+    }
+
+    /// The Amazon marketplace id sign-in asks for (`marketPlaceId`). Fails closed like
+    /// [`Locale::amazon_domain`].
+    pub fn amazon_marketplace_id(&self) -> Result<&'static str> {
+        Ok(match self.canonical()? {
+            "us" => "AF2M0KC94RCEA",
+            "uk" => "A2I9A3Q2GNFNGQ",
+            "de" => "AN7V1F1VY261K",
+            "fr" => "A2728XDNODOQ8T",
+            "ca" => "A2CQZ5RBY40XE",
+            "au" => "AN7EY7DTAW63G",
+            "it" => "A2N7FU2W2BU2ZC",
+            "es" => "ALMIKO4SZCSAR",
+            "in" => "AJO3FBRUE6J4S",
+            "jp" => "A1QAP3MOU4173J",
+            "br" => "A10J1VAYUDTYRN",
+            other => unreachable!("canonical_code returned {other:?}, which has no marketplace id"),
+        })
+    }
+
+    /// This locale's canonical country code, or an error naming the unknown one.
+    fn canonical(&self) -> Result<&'static str> {
+        Self::canonical_code(&self.country_code).ok_or_else(|| {
+            LibationError::InvalidInput(format!(
+                "Unknown Audible marketplace {:?}; refusing to fall back to the US store",
+                self.country_code
+            ))
+        })
     }
 
     /// Get the OAuth URL for this locale
@@ -1119,7 +1222,7 @@ pub fn generate_authorization_url(
     let client_id = format!("device:{}", serial_and_type);
 
     // Amazon login domain varies by region
-    let amazon_domain = locale.amazon_domain();
+    let amazon_domain = locale.amazon_domain()?;
 
     // Build authorization URL
     let mut url = Url::parse(&format!("https://www.{}/ap/signin", amazon_domain))
@@ -1171,22 +1274,9 @@ pub fn generate_authorization_url(
             "http://specs.openid.net/extensions/pape/1.0",
         );
 
-        // Marketplace ID (locale-specific)
-        let marketplace_id = match locale.country_code.as_str() {
-            "us" => "AF2M0KC94RCEA",
-            "uk" => "A2I9A3Q2GNFNGQ",
-            "de" => "AN7V1F1VY261K",
-            "fr" => "A2728XDNODOQ8T",
-            "ca" => "A2CQZ5RBY40XE",
-            "au" => "AN7EY7DTAW63G",
-            "it" => "A2N7FU2W2BU2ZC",
-            "es" => "ALMIKO4SZCSAR",
-            "in" => "AJO3FBRUE6J4S",
-            "jp" => "A1QAP3MOU4173J",
-            "br" => "A10J1VAYUDTYRN",
-            _ => "AF2M0KC94RCEA", // Default to US
-        };
-        query.append_pair("marketPlaceId", marketplace_id);
+        // Marketplace ID (locale-specific; an unknown locale already failed above, at
+        // amazon_domain)
+        query.append_pair("marketPlaceId", locale.amazon_marketplace_id()?);
 
         // OAuth scope and state
         query.append_pair("openid.oa2.scope", config.scope);
@@ -1450,7 +1540,7 @@ pub async fn exchange_authorization_code_as(
         .map(|b| format!("{:02x}", b)) // lowercase hex!
         .collect::<String>();
 
-    let amazon_domain = locale.amazon_domain();
+    let amazon_domain = locale.amazon_domain()?;
     let register_url = format!("https://api.{}/auth/register", amazon_domain);
 
     let auth = RegistrationAuth::AuthorizationCode {
@@ -1733,10 +1823,15 @@ pub(crate) fn parse_registration_response(
 /// refresh token to obtain a new access token without requiring the
 /// user to log in again.
 ///
+/// This is the bare network call: it does not take the per-account refresh lock. Code
+/// that refreshes a stored account should go through [`ensure_valid_token`] (or the
+/// client's 401 path), which are single-flight per account.
+///
 /// # Reference
 /// Based on mkb79 Python library auth.py:
 /// - POST to https://api.amazon.{domain}/auth/token
 /// - Form data with grant_type=refresh_token
+/// AudibleApi/Authorization/Authorize.cs (RefreshAccessTokenAsync)
 ///
 /// # Arguments
 /// * `locale` - The Audible market/region
@@ -1747,18 +1842,25 @@ pub(crate) fn parse_registration_response(
 /// TokenResponse with new access_token (refresh_token may be same or new)
 ///
 /// # Errors
-/// Returns error if refresh fails (user may need to re-authenticate)
+/// - `AuthenticationFailed` only when Amazon refuses the refresh token (4xx): the user
+///   has to sign in again.
+/// - `ApiRequestFailed` (429/5xx) or `NetworkError` when the token endpoint is
+///   unreachable or overloaded: transient, says nothing about the credential.
+/// - `HtmlResponse` when a web page comes back instead of JSON (VPN, proxy, captcha).
 pub async fn refresh_access_token(
     locale: &Locale,
     refresh_token: &str,
     device_serial: &str,
 ) -> Result<TokenResponse> {
-    let config = OAuthConfig::default();
-    let client_id = format!("device:{}#{}", device_serial, config.device_type);
+    if refresh_token.trim().is_empty() {
+        return Err(LibationError::AuthenticationFailed {
+            message: "No refresh token is stored for this account. Sign in again.".to_string(),
+            account_id: None,
+        });
+    }
 
-    let amazon_domain = locale.amazon_domain();
-
-    let token_url = format!("https://api.{}/auth/token", amazon_domain);
+    let token_url = token_refresh_url(locale, device_serial)?;
+    let auth_domain = locale.amazon_domain()?;
 
     let mut form_data = StdHashMap::new();
     form_data.insert("app_name".to_string(), "Audible".to_string());
@@ -1770,9 +1872,20 @@ pub async fn refresh_access_token(
         "access_token".to_string(),
     );
 
-    let client = reqwest::Client::new();
+    // A bounded wait: `Client::new()` has no timeout, so a stalled token endpoint used to
+    // hold the per-account refresh lock (and everything queued behind it) indefinitely.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TOKEN_REFRESH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| LibationError::InternalError(format!("HTTP client: {e}")))?;
     let response = client
         .post(&token_url)
+        // AudibleApi Authorize.cs:137 names the identity domain the token belongs to:
+        // the registration host, which is the host this request goes to.
+        .header(
+            "x-amzn-identity-auth-domain",
+            format!("api.{auth_domain}"),
+        )
         .form(&form_data)
         .send()
         .await
@@ -1781,10 +1894,24 @@ pub async fn refresh_access_token(
             is_transient: true,
         })?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let error_body = response.text().await.unwrap_or_default();
-        let message = format!("Token refresh failed (status {}): {}", status, error_body);
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| LibationError::NetworkError {
+            message: format!("Token refresh response could not be read: {}", e),
+            is_transient: true,
+        })?;
+
+    // A captcha or proxy page is neither a refusal of the credential nor a parse bug.
+    if let Some(page) = crate::api::client::html_page_error(&body, status.as_u16(), "/auth/token")
+    {
+        return Err(page);
+    }
+
+    if !status.is_success() {
+        let snippet: String = body.chars().take(300).collect();
+        let message = format!("Token refresh failed (status {}): {}", status, snippet);
         // An overloaded or failing token endpoint says nothing about the refresh token;
         // only a 4xx means the stored credential itself was refused (expired, revoked,
         // device deregistered). Keeping them apart stops a transient outage from being
@@ -1803,15 +1930,355 @@ pub async fn refresh_access_token(
     }
 
     let token_response: TokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| LibationError::InvalidApiResponse {
-                message: format!("Failed to parse refresh token response: {}", e),
-                response_body: None,
-            })?;
+        serde_json::from_str(&body).map_err(|e| LibationError::InvalidApiResponse {
+            message: format!("Failed to parse refresh token response: {}", e),
+            response_body: None,
+        })?;
+
+    if token_response.access_token.trim().is_empty() {
+        return Err(LibationError::InvalidApiResponse {
+            message: "Token refresh returned an empty access token".to_string(),
+            response_body: None,
+        });
+    }
 
     Ok(token_response)
+}
+
+/// How long one `/auth/token` request may take.
+const TOKEN_REFRESH_TIMEOUT_SECS: u64 = 30;
+
+/// `https://api.amazon.{tld}/auth/token` for this marketplace.
+fn token_refresh_url(locale: &Locale, device_serial: &str) -> Result<String> {
+    #[cfg(test)]
+    if let Some(url) = test_token_url::get(device_serial) {
+        return Ok(url);
+    }
+    let _ = device_serial;
+    Ok(format!("https://api.{}/auth/token", locale.amazon_domain()?))
+}
+
+/// Tests point one device serial's token refreshes at a local server. Keyed by serial so
+/// tests running in parallel can't see each other's override.
+#[cfg(test)]
+pub(crate) mod test_token_url {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn map() -> &'static Mutex<HashMap<String, String>> {
+        static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    pub(crate) fn set(device_serial: &str, url: &str) {
+        map()
+            .lock()
+            .unwrap()
+            .insert(device_serial.to_string(), url.to_string());
+    }
+
+    pub(crate) fn get(device_serial: &str) -> Option<String> {
+        map().lock().unwrap().get(device_serial).cloned()
+    }
+}
+
+// ============================================================================
+// Single-flight token refresh
+// ============================================================================
+//
+// Port of AudibleApi a17c263 (`IdentityMaintainer._refreshLock`): concurrent refreshes of
+// one account must not each hit `/auth/token`. A library sync, an auto-download and the
+// UI can all find the same token expiring at once; Amazon then sees a burst of refreshes
+// for one device, and every caller but the last saves a token that is already replaced.
+
+/// Tokens a refresh in this process produced, so that callers which queued behind it for
+/// the same device registration adopt them instead of asking Amazon again.
+#[derive(Clone)]
+struct RefreshedTokens {
+    /// The refresh token the request was made with.
+    source_refresh_token: String,
+    device_serial: String,
+    access_token: AccessToken,
+    refresh_token: String,
+    refreshed_at: DateTime<Utc>,
+}
+
+/// What a refresh is single-flight over: the device registration (its serial), which is
+/// what Amazon sees refreshing and the one thing every caller has. The bridges'
+/// `refreshAccessToken` (TokenRefreshWorker, LibrarySyncWorker, the app's
+/// `refreshAccountToken`) pass only locale, refresh token and serial, so keying by
+/// account id would leave them outside the flight. A legacy identity without a serial
+/// falls back to its account id.
+fn flight_key(account_id: Option<&str>, device_serial: &str) -> Option<String> {
+    if !device_serial.trim().is_empty() {
+        return Some(format!("device:{device_serial}"));
+    }
+    account_id.map(|id| format!("account:{id}"))
+}
+
+fn refresh_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.entry(key.to_string()).or_default().clone()
+}
+
+fn recent_refreshes() -> std::sync::MutexGuard<'static, HashMap<String, RefreshedTokens>> {
+    static RECENT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, RefreshedTokens>>> =
+        std::sync::OnceLock::new();
+    RECENT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The tokens being refreshed: what a caller holds, updated in place.
+struct HeldTokens<'a> {
+    access_token: &'a mut AccessToken,
+    refresh_token: &'a mut String,
+}
+
+/// Take the tokens another caller refreshed under this key, if they belong to the same
+/// device and refresh-token lineage (a re-sign-in in between makes them someone else's)
+/// and are newer than ours.
+fn adopt_recent_refresh(key: &str, device_serial: &str, held: &mut HeldTokens<'_>) {
+    let recent = recent_refreshes();
+    let Some(entry) = recent.get(key) else {
+        return;
+    };
+    let same_lineage = entry.device_serial == device_serial
+        && (*held.refresh_token == entry.source_refresh_token
+            || *held.refresh_token == entry.refresh_token);
+    if same_lineage && entry.access_token.expires_at > held.access_token.expires_at {
+        *held.access_token = entry.access_token.clone();
+        *held.refresh_token = entry.refresh_token.clone();
+    }
+}
+
+/// When this process minted `access_token` for the account's device, if it did.
+pub(crate) fn refreshed_at(
+    account_id: &str,
+    device_serial: &str,
+    access_token: &str,
+) -> Option<DateTime<Utc>> {
+    let key = flight_key(Some(account_id), device_serial)?;
+    recent_refreshes()
+        .get(&key)
+        .filter(|entry| entry.access_token.token == access_token)
+        .map(|entry| entry.refreshed_at)
+}
+
+/// Refresh `identity`'s access token at most once across concurrent callers for the same
+/// device registration (see [`flight_key`]).
+///
+/// Takes a process-wide lock for the registration, adopts whatever a caller ahead of us
+/// obtained, then asks `needs_refresh` again: only if it still says yes does this call
+/// `/auth/token`. Errors keep [`refresh_access_token`]'s classification (429/5xx/network
+/// stay transient, only a refusal is `AuthenticationFailed`), with the account id filled
+/// in. Nothing is deregistered on failure (a17c263: that destroyed credentials over a
+/// transient error).
+///
+/// Persisting the new tokens is the caller's job.
+pub(crate) async fn refresh_identity_single_flight(
+    account_id: &str,
+    identity: &mut Identity,
+    needs_refresh: impl Fn(&AccessToken) -> bool,
+) -> Result<()> {
+    let Identity {
+        access_token,
+        refresh_token,
+        device_serial_number,
+        locale,
+        ..
+    } = identity;
+    refresh_single_flight(
+        Some(account_id),
+        locale,
+        device_serial_number,
+        HeldTokens {
+            access_token,
+            refresh_token,
+        },
+        needs_refresh,
+    )
+    .await
+}
+
+async fn refresh_single_flight(
+    account_id: Option<&str>,
+    locale: &Locale,
+    device_serial: &str,
+    mut held: HeldTokens<'_>,
+    needs_refresh: impl Fn(&AccessToken) -> bool,
+) -> Result<()> {
+    let key = flight_key(account_id, device_serial);
+    let lock = key.as_deref().map(refresh_lock);
+    let _guard = match &lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    if let Some(key) = key.as_deref() {
+        adopt_recent_refresh(key, device_serial, &mut held);
+    }
+    if !needs_refresh(held.access_token) {
+        return Ok(());
+    }
+
+    let source_refresh_token = held.refresh_token.clone();
+    let response = refresh_access_token(locale, held.refresh_token, device_serial)
+        .await
+        .map_err(|error| match (error, account_id) {
+            (
+                LibationError::AuthenticationFailed {
+                    message,
+                    account_id: None,
+                },
+                Some(id),
+            ) => LibationError::AuthenticationFailed {
+                message,
+                account_id: Some(id.to_string()),
+            },
+            (other, _) => other,
+        })?;
+
+    let now = Utc::now();
+    *held.access_token = AccessToken {
+        token: response.access_token,
+        expires_at: now + chrono::Duration::seconds(response.expires_in),
+    };
+    if let Some(new_refresh_token) = response.refresh_token.filter(|t| !t.is_empty()) {
+        *held.refresh_token = new_refresh_token;
+    }
+
+    if let Some(key) = key {
+        recent_refreshes().insert(
+            key,
+            RefreshedTokens {
+                source_refresh_token,
+                device_serial: device_serial.to_string(),
+                access_token: held.access_token.clone(),
+                refresh_token: held.refresh_token.clone(),
+                refreshed_at: now,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// A token another caller refreshed is handed out instead of a new one only while it
+/// has at least this long left (the token workers refresh at 30 minutes left).
+const SHARED_TOKEN_MIN_REMAINING_MINUTES: i64 = 30;
+
+/// Token refresh for callers that hold only the refresh credentials: the bridges'
+/// `refreshAccessToken` (Android `TokenRefreshWorker` and `LibrarySyncWorker`, the app's
+/// `refreshAccountToken`, iOS `rust_refresh_access_token`).
+///
+/// Single-flight with every other refresh of the same device registration (sync, the
+/// client's 401 path, [`ensure_valid_token`]): if one of them minted a token for this
+/// refresh token that still has [`SHARED_TOKEN_MIN_REMAINING_MINUTES`] to run, that token
+/// is returned and `/auth/token` is not called; otherwise this call refreshes and records
+/// its result for the others. The caller gets the newest token this process holds, so
+/// saving it can't put an older token over a row a concurrent refresh just patched.
+///
+/// `expires_in` counts from now (a shared token is part-used); `refresh_token` is always
+/// set: the new one if Amazon rotated it, otherwise the one passed in.
+pub async fn refresh_access_token_shared(
+    locale: &Locale,
+    refresh_token: &str,
+    device_serial: &str,
+) -> Result<TokenResponse> {
+    let mut access_token = AccessToken {
+        token: String::new(),
+        expires_at: DateTime::<Utc>::MIN_UTC,
+    };
+    let mut current_refresh_token = refresh_token.to_string();
+    let min_remaining = chrono::Duration::minutes(SHARED_TOKEN_MIN_REMAINING_MINUTES);
+    refresh_single_flight(
+        None,
+        locale,
+        device_serial,
+        HeldTokens {
+            access_token: &mut access_token,
+            refresh_token: &mut current_refresh_token,
+        },
+        |held| held.expires_at <= Utc::now() + min_remaining,
+    )
+    .await?;
+
+    Ok(TokenResponse {
+        expires_in: (access_token.expires_at - Utc::now()).num_seconds().max(0),
+        access_token: access_token.token,
+        refresh_token: Some(current_refresh_token),
+        token_type: "bearer".to_string(),
+    })
+}
+
+/// Write refreshed tokens into the stored account row, changing nothing else.
+///
+/// Read-modify-write of the stored row rather than saving the caller's JSON: the
+/// caller's copy may be older than the row (decrypt key, name), and a row from a later
+/// sign-in (another device serial) must not get this device's tokens. With no stored row,
+/// `fallback_json` is saved, as before.
+pub(crate) async fn persist_refreshed_tokens(
+    pool: &SqlitePool,
+    account_id: &str,
+    identity: &Identity,
+    fallback_json: &str,
+) -> Result<()> {
+    use crate::storage::accounts::{get_account, save_account};
+
+    let (row_id, json) = match get_account(pool, account_id).await? {
+        Some(stored) => {
+            let mut stored: serde_json::Value = serde_json::from_str(&stored)?;
+            let stored_serial = stored["identity"]["device_serial_number"].as_str();
+            if stored_serial != Some(identity.device_serial_number.as_str()) {
+                eprintln!(
+                    "Not saving refreshed tokens for '{}': the stored account was signed in again on another device",
+                    crate::text::mask_account_id(account_id)
+                );
+                return Ok(());
+            }
+            patch_identity_tokens(&mut stored, identity)?;
+            // The row's own spelling of the id (lookups ignore case; a save keeps the
+            // stored spelling either way, this just names the row we read).
+            let row_id = stored["account_id"].as_str().unwrap_or(account_id).to_string();
+            (row_id, stored.to_string())
+        }
+        None => (account_id.to_string(), fallback_json.to_string()),
+    };
+    match save_account(pool, &row_id, &json).await {
+        // No row to write the tokens to, and adding one would scan a store another
+        // account of this login already scans. The refresh itself succeeded; the tokens
+        // live on in the caller's account.
+        Err(e @ LibationError::MarketplaceClaimed { .. }) => {
+            log::warn!("Refreshed tokens for '{}' not saved: {e}", crate::text::mask_account_id(account_id));
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Set `identity.access_token` and `identity.refresh_token` inside an account JSON value,
+/// leaving every other field (including ones `Account` doesn't model) as it was.
+fn patch_identity_tokens(account: &mut serde_json::Value, identity: &Identity) -> Result<()> {
+    let target = account
+        .get_mut("identity")
+        .and_then(|i| i.as_object_mut())
+        .ok_or_else(|| LibationError::InvalidState("Account JSON has no identity".to_string()))?;
+    target.insert(
+        "access_token".to_string(),
+        serde_json::to_value(&identity.access_token)?,
+    );
+    target.insert(
+        "refresh_token".to_string(),
+        serde_json::Value::String(identity.refresh_token.clone()),
+    );
+    Ok(())
 }
 
 /// Ensure access token is valid, refreshing if expired or expiring soon
@@ -1820,18 +2287,23 @@ pub async fn refresh_access_token(
 /// making any Audible API requests. It checks if the access token is expired
 /// or expiring within the threshold, and automatically refreshes it if needed.
 ///
+/// Single-flight per account: concurrent calls for one account make one `/auth/token`
+/// request between them; the others adopt its result.
+///
 /// # Arguments
 /// * `pool` - Database connection pool for saving updated tokens
 /// * `account_json` - Complete account JSON string
 /// * `refresh_threshold_minutes` - Minutes before expiry to trigger refresh (default: 30)
 ///
 /// # Returns
-/// Account JSON string (either original or with updated tokens)
+/// Account JSON string (either original or with updated tokens). Fields `Account` does
+/// not model (`provider`, top-level `locale`) are kept.
 ///
 /// # Errors
 /// Returns error if:
 /// - Account JSON is invalid
-/// - Token is expired and refresh fails
+/// - Token is expired and refresh fails (`auth_expired` only if Amazon refused the
+///   refresh token; an unreachable or overloaded token endpoint stays `network`)
 /// - Database update fails
 ///
 /// # Example
@@ -1851,89 +2323,110 @@ pub async fn ensure_valid_token(
     account_json: &str,
     refresh_threshold_minutes: i64,
 ) -> Result<String> {
-    use crate::storage::accounts::save_account;
-    use chrono::Duration;
+    ensure_valid_token_within(
+        pool,
+        account_json,
+        chrono::Duration::minutes(refresh_threshold_minutes),
+    )
+    .await
+}
 
-    // Parse account JSON
-    let mut account: Account = serde_json::from_str(account_json)
+/// The stored account `account_id`, with an access token good for at least
+/// `min_seconds_left` more seconds.
+///
+/// Reads the row (the id matches regardless of case), refreshes through the single-flight
+/// path only if needed, saves by patching just the row's tokens (never a whole-JSON
+/// overwrite), and returns the row as it is stored afterwards. This is what the bridges'
+/// `ensureValidToken` calls; callers no longer refresh and save themselves.
+///
+/// # Errors
+/// - `AccountNotFound` when there is no such account;
+/// - `InvalidInput` for an account of another provider (only Audible tokens refresh);
+/// - `AuthenticationFailed` (`auth_expired`) when Amazon refuses the refresh token;
+///   an unreachable or overloaded token endpoint stays `network`.
+pub async fn ensure_stored_account_token(
+    pool: &SqlitePool,
+    account_id: &str,
+    min_seconds_left: i64,
+) -> Result<String> {
+    use crate::storage::accounts::get_account;
+
+    let stored = get_account(pool, account_id)
+        .await?
+        .ok_or_else(|| LibationError::AccountNotFound(crate::text::mask_account_id(account_id)))?;
+    let value: serde_json::Value = serde_json::from_str(&stored)?;
+    let provider = value["provider"].as_str().unwrap_or("audible");
+    if provider != "audible" {
+        return Err(LibationError::InvalidInput(format!(
+            "Account '{}' is a {provider} account; only Audible tokens are refreshed here",
+            crate::text::mask_account_id(account_id)
+        )));
+    }
+
+    ensure_valid_token_within(
+        pool,
+        &stored,
+        chrono::Duration::seconds(min_seconds_left.max(0)),
+    )
+    .await?;
+
+    // Whatever is stored now: the refresh's tokens, or a newer sign-in's that the
+    // refresh correctly left alone.
+    let row_id = value["account_id"].as_str().unwrap_or(account_id);
+    get_account(pool, row_id)
+        .await?
+        .ok_or_else(|| LibationError::AccountNotFound(crate::text::mask_account_id(account_id)))
+}
+
+async fn ensure_valid_token_within(
+    pool: &SqlitePool,
+    account_json: &str,
+    threshold: chrono::Duration,
+) -> Result<String> {
+    let mut account_value: serde_json::Value = serde_json::from_str(account_json)
+        .map_err(|e| LibationError::InvalidInput(format!("Invalid account JSON: {}", e)))?;
+    let account: Account = serde_json::from_value(account_value.clone())
         .map_err(|e| LibationError::InvalidInput(format!("Invalid account JSON: {}", e)))?;
 
-    // Check if we have identity with access token
-    let identity = account.identity.as_ref().ok_or_else(|| {
+    let mut identity = account.identity.ok_or_else(|| {
         LibationError::InvalidState(
             "Account has no identity - cannot check token expiry".to_string(),
         )
     })?;
 
-    let expires_at = identity.access_token.expires_at;
-    let now = chrono::Utc::now();
-    let threshold = Duration::minutes(refresh_threshold_minutes);
-    let refresh_by = expires_at - threshold;
+    let expiring = |token: &AccessToken| Utc::now() >= token.expires_at - threshold;
 
-    // Check if token is expired or expiring soon
-    if now >= refresh_by {
-        eprintln!(
-            "🔄 Access token for account '{}' is expiring soon (expires: {}, refresh by: {}). Refreshing...",
-            account.account_id,
-            expires_at.to_rfc3339(),
-            refresh_by.to_rfc3339()
-        );
-
-        // Extract data needed for refresh
-        let locale = identity.locale.clone();
-        let refresh_token = identity.refresh_token.clone();
-        let device_serial = identity.device_serial_number.clone();
-
-        // Refresh token
-        let token_response = refresh_access_token(&locale, &refresh_token, &device_serial).await?;
-
-        // Update account with new tokens
-        let identity_mut = account.identity.as_mut().unwrap();
-
-        // Calculate expiry time from expires_in (seconds)
-        let expires_at = now + Duration::seconds(token_response.expires_in);
-
-        // Update access token
-        identity_mut.access_token = AccessToken {
-            token: token_response.access_token.clone(),
-            expires_at,
-        };
-
-        // Update refresh token if Amazon returned a new one
-        if let Some(new_refresh_token) = token_response.refresh_token {
-            identity_mut.refresh_token = new_refresh_token;
-            eprintln!("🔑 Received new refresh token from Amazon");
-        }
-
-        // Serialize updated account
-        let updated_json = serde_json::to_string(&account).map_err(|e| {
-            LibationError::InvalidState(format!("Failed to serialize account: {}", e))
-        })?;
-
-        // Get the new expiry for logging before account is moved
-        let new_expiry_str = expires_at.to_rfc3339();
-        let account_id = account.account_id.clone();
-
-        // Save to database
-        save_account(pool, &account_id, &updated_json).await?;
-
-        eprintln!(
-            "✅ Access token refreshed for account '{}'. New expiry: {}",
-            account_id, new_expiry_str
-        );
-
-        Ok(updated_json)
-    } else {
-        // Token is still valid
-        let time_until_expiry = expires_at - now;
+    if !expiring(&identity.access_token) {
         eprintln!(
             "✓ Access token for account '{}' is still valid (expires in {} minutes)",
-            account.account_id,
-            time_until_expiry.num_minutes()
+            crate::text::mask_account_id(&account.account_id),
+            (identity.access_token.expires_at - Utc::now()).num_minutes()
         );
-
-        Ok(account_json.to_string())
+        return Ok(account_json.to_string());
     }
+
+    eprintln!(
+        "🔄 Access token for account '{}' is expiring soon (expires: {}). Refreshing...",
+        crate::text::mask_account_id(&account.account_id),
+        identity.access_token.expires_at.to_rfc3339(),
+    );
+
+    refresh_identity_single_flight(&account.account_id, &mut identity, expiring).await?;
+
+    patch_identity_tokens(&mut account_value, &identity)?;
+    let updated_json = serde_json::to_string(&account_value).map_err(|e| {
+        LibationError::InvalidState(format!("Failed to serialize account: {}", e))
+    })?;
+
+    persist_refreshed_tokens(pool, &account.account_id, &identity, &updated_json).await?;
+
+    eprintln!(
+        "✅ Access token refreshed for account '{}'. New expiry: {}",
+        crate::text::mask_account_id(&account.account_id),
+        identity.access_token.expires_at.to_rfc3339()
+    );
+
+    Ok(updated_json)
 }
 
 /// Register a new device with Audible
@@ -1990,16 +2483,18 @@ pub async fn register_device(
 /// Retrieve activation bytes for DRM decryption
 ///
 /// Activation bytes are required to decrypt AAX audiobook files.
-/// This makes an authenticated API call to retrieve them.
+/// This makes an ADP-signed request to the Audible *login* host (not the API host).
 ///
 /// # Reference
-/// Endpoint may be one of:
-/// - /1.0/content/license/licenseForCustomerToken
-/// - /1.0/customer/information
+/// AudibleApi/Api.Activation.cs (GetActivationBytesAsync). Since 09af399 the host is
+/// always `https://www.audible.com`, whatever the account's marketplace (Libation#1468):
+/// the localized hosts don't answer this request correctly. `player_manuf` stays
+/// `Audible,iPhone` because we register as the iPhone app (upstream moved to Android with
+/// its Android registration in 99f00d3).
 ///
 /// # Arguments
-/// * `locale` - The Audible market/region
-/// * `access_token` - Valid OAuth access token
+/// * `_locale` - Unused since 09af399; kept so callers don't change
+/// * `adp_token` / `device_private_key` - from the identity, to sign the request
 ///
 /// # Returns
 /// Activation bytes as 4-byte hex string (e.g., "1a2b3c4d")
@@ -2007,14 +2502,11 @@ pub async fn register_device(
 /// # Errors
 /// Returns error if API call fails or activation bytes not found
 pub async fn get_activation_bytes(
-    locale: &Locale,
+    _locale: &Locale,
     adp_token: &str,
     device_private_key: &str,
 ) -> Result<String> {
-    // AudibleApi uses the Audible login URI, not API URI
-    const ACTIVATION_PATH: &str =
-        "/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone";
-    let api_url = format!("https://www.{}{}", locale.domain, ACTIVATION_PATH);
+    let api_url = format!("{}{}", activation_host(), ACTIVATION_PATH);
 
     // Signed, not bearer: this endpoint rejects the access token outright.
     // Reference: AudibleApi/Api.Activation.cs:21 (AdHocAuthenticatedGetAsync).
@@ -2027,7 +2519,10 @@ pub async fn get_activation_bytes(
         chrono::Utc::now(),
     )?;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TOKEN_REFRESH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| LibationError::InternalError(format!("HTTP client: {e}")))?;
     let mut request = client.get(&api_url);
     for (name, value) in signature.headers() {
         request = request.header(name, value);
@@ -2040,15 +2535,19 @@ pub async fn get_activation_bytes(
             is_transient: true,
         })?;
 
+    let status = response.status().as_u16();
     if !response.status().is_success() {
-        let status = response.status();
         let error_body = response.text().await.unwrap_or_default();
+        if let Some(page) = crate::api::client::html_page_error(&error_body, status, "/license/token") {
+            return Err(page);
+        }
+        let snippet: String = error_body.chars().take(300).collect();
         return Err(LibationError::ApiRequestFailed {
             message: format!(
                 "Failed to retrieve activation bytes (status {}): {}",
-                status, error_body
+                status, snippet
             ),
-            status_code: Some(status.as_u16()),
+            status_code: Some(status),
             endpoint: Some("/license/token".to_string()),
         });
     }
@@ -2057,25 +2556,51 @@ pub async fn get_activation_bytes(
     let device_license = response
         .bytes()
         .await
-        .map_err(|e| LibationError::InvalidApiResponse {
+        .map_err(|e| LibationError::NetworkError {
             message: format!("Failed to read activation blob: {}", e),
-            response_body: None,
+            is_transient: true,
         })?;
 
-    const ACTIVATION_BLOB_SZ: usize = 0x238;
+    activation_bytes_from_blob(&device_license, status)
+}
+
+/// The activation request, signed as-is (path plus query).
+const ACTIVATION_PATH: &str =
+    "/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone";
+
+/// Size of the activation blob at the end of the device licence.
+const ACTIVATION_BLOB_SZ: usize = 0x238;
+
+/// Always the US login host: see [`get_activation_bytes`].
+fn activation_host() -> &'static str {
+    "https://www.audible.com"
+}
+
+/// Pull the activation bytes out of a device licence.
+///
+/// The bytes are the first four (little-endian) of the trailing activation blob. A body
+/// shorter than the blob is an error that says what came back (status and length, as
+/// upstream 99f00d3 logs), and a web page is reported as one: an HTML page is longer than
+/// the blob and would otherwise yield four bytes of markup as "activation bytes".
+fn activation_bytes_from_blob(device_license: &[u8], status: u16) -> Result<String> {
+    if let Ok(text) = std::str::from_utf8(device_license) {
+        if let Some(page) = crate::api::client::html_page_error(text, status, "/license/token") {
+            return Err(page);
+        }
+    }
 
     if device_license.len() < ACTIVATION_BLOB_SZ {
         return Err(LibationError::InvalidApiResponse {
             message: format!(
-                "Unexpected activation response size: {} bytes",
-                device_license.len()
+                "Unexpected activation response: HTTP {} with {} bytes (expected at least {})",
+                status,
+                device_license.len(),
+                ACTIVATION_BLOB_SZ
             ),
             response_body: None,
         });
     }
 
-    // Activation bytes are at beginning of activation blob (last ACTIVATION_BLOB_SZ bytes)
-    // Extract 4-byte uint from offset: device_license.len() - ACTIVATION_BLOB_SZ
     let offset = device_license.len() - ACTIVATION_BLOB_SZ;
     let act_bytes = u32::from_le_bytes([
         device_license[offset],
@@ -2088,17 +2613,46 @@ pub async fn get_activation_bytes(
     Ok(format!("{:08x}", act_bytes))
 }
 
-/// Deregister a device from Audible
+/// Deregister this account's device registration (the one its access token belongs to)
+/// from the Amazon account, so it stops counting as a registered device.
 ///
-/// This removes the device registration from the user's Audible account.
-/// The device will no longer be able to make authenticated API calls.
+/// `POST https://api.amazon.{tld}/auth/deregister` with the access token as bearer, the
+/// identity's cookies, and `x-amzn-identity-auth-domain` naming the registration host.
+/// Port of AudibleApi `Authorize.DeregisterAsync` / `buildDeregisterRequest`
+/// (`Authorization/Authorize.cs:91-95`), with one deliberate difference: the body sends
+/// `deregister_all_existing_accounts: false`. Upstream sends `true`, which signs out
+/// **every** device on the Amazon account (the user's phones and Kindles included);
+/// LibriSync only ever means to drop its own registration.
 ///
-/// # Arguments
-/// * `account` - The account to deregister
+/// **Best-effort, and unverified live:** the request shape follows the reference, but
+/// this endpoint has not been exercised against Amazon with `false` yet (2026-12-11).
+/// The previous implementation (`DELETE https://api.audible.{tld}/1.0/devices/{serial}`)
+/// was used by no reference client. Sign-out must not depend on it: a failure here
+/// leaves the registration on the Amazon account, nothing worse.
+///
+/// It sends the access token exactly as stored and never refreshes it, so an expired
+/// token is simply refused. A caller that wants it to succeed should refresh the token
+/// first (`ensure_stored_account_token` / `ensure_valid_token`).
 ///
 /// # Errors
-/// Returns error if deregistration fails
+/// `AuthenticationFailed` without an identity; `InvalidInput` for an unknown
+/// marketplace; `NetworkError` when Amazon can't be reached; `ApiRequestFailed` when it
+/// answers anything but 200 (the reference treats only 200 as success).
 pub async fn deregister_device(account: &Account) -> Result<()> {
+    let locale = &account
+        .identity
+        .as_ref()
+        .ok_or_else(|| LibationError::AuthenticationFailed {
+            message: "No identity tokens for deregistration".to_string(),
+            account_id: Some(account.account_id.clone()),
+        })?
+        .locale;
+    let base = format!("https://api.{}", locale.amazon_domain()?);
+    deregister_device_at(&base, account).await
+}
+
+/// [`deregister_device`] against `api_base` (tests point it at a local server).
+async fn deregister_device_at(api_base: &str, account: &Account) -> Result<()> {
     let identity =
         account
             .identity
@@ -2107,36 +2661,57 @@ pub async fn deregister_device(account: &Account) -> Result<()> {
                 message: "No identity tokens for deregistration".to_string(),
                 account_id: Some(account.account_id.clone()),
             })?;
+    let auth_domain = format!("api.{}", identity.locale.amazon_domain()?);
 
-    let api_url = format!(
-        "https://api.{}/1.0/devices/{}",
-        identity.locale.domain, identity.device_serial_number
-    );
-
-    let client = reqwest::Client::new();
-    let response = client
-        .delete(&api_url)
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TOKEN_REFRESH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| LibationError::InternalError(format!("HTTP client: {e}")))?;
+    let mut request = client
+        .post(format!("{api_base}/auth/deregister"))
+        .header("Accept", "application/json")
+        .header("Accept-Charset", "utf-8")
+        .header("Accept-Language", "en_US")
+        .header("x-amzn-identity-auth-domain", &auth_domain)
+        .header(
+            "User-Agent",
+            crate::client_profiles::current().audible_api_user_agent,
+        )
         .header(
             "Authorization",
             format!("Bearer {}", identity.access_token.token),
         )
+        .json(&serde_json::json!({ "deregister_all_existing_accounts": false }));
+    if !identity.cookies.is_empty() {
+        let mut cookies: Vec<_> = identity.cookies.iter().collect();
+        cookies.sort();
+        let header = cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        request = request.header("Cookie", header);
+    }
+
+    let response = request
         .send()
         .await
         .map_err(|e| LibationError::NetworkError {
-            message: format!("Device deregistration request failed: {}", e),
-            is_transient: false,
+            message: format!("Device deregistration request failed: {}", e.without_url()),
+            is_transient: true,
         })?;
 
-    if !response.status().is_success() {
-        let status = response.status();
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
         let error_body = response.text().await.unwrap_or_default();
         return Err(LibationError::ApiRequestFailed {
             message: format!(
-                "Device deregistration failed (status {}): {}",
-                status, error_body
+                "Device deregistration failed (HTTP {}): {}",
+                status,
+                error_body.chars().take(300).collect::<String>()
             ),
             status_code: Some(status.as_u16()),
-            endpoint: Some("/1.0/devices/...".to_string()),
+            endpoint: Some("/auth/deregister".to_string()),
         });
     }
 
@@ -2241,6 +2816,60 @@ mod tests {
         let locale = Locale::from_country_code("uk").unwrap();
         assert_eq!(locale.country_code, "uk");
         assert_eq!(locale.domain, "audible.co.uk");
+    }
+
+    #[test]
+    fn a_marketplace_has_one_canonical_code_whatever_it_is_called() {
+        for name in ["de", " DE ", "germany", "Germany"] {
+            assert_eq!(Locale::canonical_code(name), Some("de"), "{name:?}");
+        }
+        assert_eq!(Locale::canonical_code("United Kingdom"), Some("uk"));
+        assert_eq!(Locale::canonical_code("gb"), Some("uk"));
+        assert_eq!(Locale::canonical_code("australia"), Some("au"));
+        for unknown in ["", "xx", "narnia", "audible.de"] {
+            assert_eq!(Locale::canonical_code(unknown), None, "{unknown:?}");
+        }
+        for locale in Locale::all() {
+            assert_eq!(Locale::canonical_code(&locale.country_code), Some(locale.country_code.as_str()));
+            assert_eq!(Locale::canonical_code(&locale.name), Some(locale.country_code.as_str()));
+        }
+    }
+
+    #[test]
+    fn scan_marketplaces_lead_with_home_and_drop_repeats_unknowns_and_home() {
+        let mut account = Account::new("amzn1.account.X:us".into()).unwrap();
+        account.identity = Some(Identity::new(
+            AccessToken { token: "Atna|x".into(), expires_at: Utc::now() },
+            String::new(),
+            String::new(),
+            String::new(),
+            Locale::us(),
+        ));
+        account.additional_marketplaces =
+            ["UK", "united kingdom", "us", "narnia", "germany"].map(String::from).to_vec();
+        let codes: Vec<String> =
+            account.scan_marketplaces().into_iter().map(|l| l.country_code).collect();
+        assert_eq!(codes, ["us", "uk", "de"]);
+        assert!(account.has_marketplace("US"));
+        assert!(account.has_marketplace("Germany"));
+        assert!(!account.has_marketplace("fr"));
+        assert!(!account.has_marketplace("narnia"));
+    }
+
+    #[test]
+    fn extra_marketplaces_are_left_out_of_the_json_when_there_are_none() {
+        let account = Account::new("someone".into()).unwrap();
+        let json = serde_json::to_value(&account).unwrap();
+        assert!(json.get("additional_marketplaces").is_none(), "{json}");
+
+        // Older stored accounts lack the key.
+        let back: Account = serde_json::from_value(json).unwrap();
+        assert!(back.additional_marketplaces.is_empty());
+
+        let mut extra = account.clone();
+        extra.additional_marketplaces = vec!["uk".into()];
+        let json = serde_json::to_value(&extra).unwrap();
+        assert_eq!(json["additional_marketplaces"], serde_json::json!(["uk"]));
     }
 
     #[test]
@@ -2455,7 +3084,7 @@ mod tests {
 
     #[test]
     fn amazon_domain_covers_every_locale() {
-        let domains: Vec<_> = Locale::all().iter().map(|l| l.amazon_domain()).collect();
+        let domains: Vec<_> = Locale::all().iter().map(|l| l.amazon_domain().unwrap()).collect();
         assert_eq!(
             domains,
             [
@@ -2472,8 +3101,34 @@ mod tests {
                 "amazon.com.br"
             ]
         );
+        // Fail closed: an unknown marketplace is an error, never the US store.
         let unknown = Locale::new("xx".into(), "audible.xx".into(), "X".into(), true);
-        assert_eq!(unknown.amazon_domain(), "amazon.com");
+        assert!(unknown.amazon_domain().is_err());
+        assert!(unknown.amazon_marketplace_id().is_err());
+    }
+
+    /// Accounts stored with an upper-case code, the marketplace's name or `gb` still
+    /// resolve — they used to fall to the US store (lower-case match only).
+    #[test]
+    fn stored_locales_in_any_spelling_resolve_to_their_own_store() {
+        let spelled = |code: &str| Locale::new(code.into(), "audible.co.uk".into(), "UK".into(), true);
+        for code in ["uk", "UK", "gb", "United Kingdom", " uk "] {
+            assert_eq!(spelled(code).amazon_domain().unwrap(), "amazon.co.uk", "{code:?}");
+            assert_eq!(spelled(code).amazon_marketplace_id().unwrap(), "A2I9A3Q2GNFNGQ", "{code:?}");
+        }
+        for locale in Locale::all() {
+            assert!(locale.amazon_marketplace_id().is_ok(), "{}", locale.country_code);
+        }
+        assert_eq!(Locale::us().amazon_marketplace_id().unwrap(), "AF2M0KC94RCEA");
+    }
+
+    #[tokio::test]
+    async fn token_refresh_for_an_unknown_marketplace_sends_nothing() {
+        let unknown = Locale::new("xx".into(), "audible.xx".into(), "X".into(), true);
+        let error = refresh_access_token(&unknown, "Atnr|x", "serial-unknown-locale")
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), "invalid_input", "{error:?}");
     }
 
     /// The browser flow's registration body, unchanged by the move into the shared
@@ -2885,6 +3540,7 @@ mod tests {
                     given_name: "Test".to_string(),
                 },
             }),
+            additional_marketplaces: Vec::new(),
         };
 
         let mut account_json_value: serde_json::Value = serde_json::to_value(&account).unwrap();
@@ -2951,6 +3607,7 @@ mod tests {
                     given_name: "Test".to_string(),
                 },
             }),
+            additional_marketplaces: Vec::new(),
         };
 
         let mut account_json_value: serde_json::Value = serde_json::to_value(&account).unwrap();
@@ -2969,5 +3626,399 @@ mod tests {
 
         // Would fail with invalid credentials, which is expected
         assert!(result.is_err());
+    }
+
+    // ----- Single-flight refresh (AudibleApi a17c263) -----
+
+    use crate::api::client::test_support;
+
+    /// An expired account as the app stores it: with `provider` and a top-level `locale`,
+    /// which `Account` doesn't model, and saved with a decrypt key the caller's copy lacks.
+    async fn stored_expired_account(
+        db: &crate::storage::Database,
+        id: &str,
+        base_url: &str,
+    ) -> String {
+        let account = test_support::account(id, "Atna|expired", -60);
+        test_support::route_refreshes(&account, base_url);
+
+        let mut stored = account.clone();
+        stored.decrypt_key = "cafebabe".to_string();
+        crate::storage::accounts::save_account(
+            db.pool(),
+            id,
+            &serde_json::to_string(&stored).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut caller = serde_json::to_value(&account).unwrap();
+        caller["provider"] = serde_json::json!("audible");
+        caller["locale"] = serde_json::json!({"country_code": "us"});
+        caller.to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_refreshes_of_one_account_make_one_request() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|request| {
+            // Slow enough that every caller is waiting while the first one refreshes.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(test_support::path(request).starts_with("/auth/token"));
+            test_support::token_reply("Atna|fresh-flight")
+        })
+        .await;
+        let json = stored_expired_account(&db, "flight", &url).await;
+
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = db.pool().clone();
+                let json = json.clone();
+                tokio::spawn(async move { ensure_valid_token(&pool, &json, 30).await })
+            })
+            .collect();
+        for task in tasks {
+            let refreshed: serde_json::Value =
+                serde_json::from_str(&task.await.unwrap().unwrap()).unwrap();
+            assert_eq!(refreshed["identity"]["access_token"]["token"], "Atna|fresh-flight");
+            // Fields `Account` doesn't model survive.
+            assert_eq!(refreshed["provider"], "audible");
+            assert_eq!(refreshed["locale"]["country_code"], "us");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "one /auth/token request in all");
+
+        // The row got the tokens and kept the decrypt key the caller didn't have.
+        let row = crate::storage::accounts::get_account(db.pool(), "flight")
+            .await
+            .unwrap()
+            .unwrap();
+        let row: Account = serde_json::from_str(&row).unwrap();
+        assert_eq!(row.identity.unwrap().access_token.token, "Atna|fresh-flight");
+        assert_eq!(row.decrypt_key, "cafebabe");
+
+        // A stale copy handed in later adopts the refreshed token instead of refreshing.
+        let again = ensure_valid_token(db.pool(), &json, 30).await.unwrap();
+        assert!(again.contains("Atna|fresh-flight"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_failures_keep_their_classification() {
+        let cases: [(&str, test_support::Reply, &str); 4] = [
+            ("cls-refused", test_support::json(400, r#"{"error":"invalid_grant"}"#), "auth_expired"),
+            ("cls-busy", test_support::json(503, r#"{"message":"busy"}"#), "network"),
+            ("cls-limited", test_support::json(429, r#"{"message":"slow down"}"#), "network"),
+            // A captcha is neither a refused credential nor fixed by retrying.
+            (
+                "cls-captcha",
+                test_support::html(200, "<html><head><title>Robot Check</title></head></html>"),
+                "internal",
+            ),
+        ];
+        for (id, reply, expected) in cases {
+            let db = crate::storage::Database::new_in_memory().await.unwrap();
+            let reply = std::sync::Mutex::new(Some(reply));
+            let (url, _) = test_support::serve(move |_| {
+                reply.lock().unwrap().take().expect("one request only")
+            })
+            .await;
+            let json = stored_expired_account(&db, id, &url).await;
+
+            let error = ensure_valid_token(db.pool(), &json, 30).await.unwrap_err();
+            assert_eq!(error.error_code(), expected, "{id}: {error:?}");
+            if expected == "auth_expired" {
+                assert!(
+                    matches!(&error, LibationError::AuthenticationFailed { account_id: Some(a), .. } if a == id),
+                    "{error:?}"
+                );
+            }
+            if id == "cls-captcha" {
+                assert!(error.to_string().contains("Robot Check"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_signed_in_again_elsewhere_keeps_its_own_tokens() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, _) = test_support::serve(|_| test_support::token_reply("Atna|old-device")).await;
+        let json = stored_expired_account(&db, "resigned", &url).await;
+
+        // Meanwhile the user signed in again: a new device, new tokens.
+        let mut newer = test_support::account("resigned", "Atna|new-device", 3600);
+        newer.identity.as_mut().unwrap().device_serial_number = "serial-new".to_string();
+        crate::storage::accounts::save_account(
+            db.pool(),
+            "resigned",
+            &serde_json::to_string(&newer).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        ensure_valid_token(db.pool(), &json, 30).await.unwrap();
+
+        let row = crate::storage::accounts::get_account(db.pool(), "resigned")
+            .await
+            .unwrap()
+            .unwrap();
+        let row: Account = serde_json::from_str(&row).unwrap();
+        assert_eq!(row.identity.unwrap().access_token.token, "Atna|new-device");
+    }
+
+    /// The bridges' `refreshAccessToken` (token worker, sync worker, the app) and the
+    /// sync path's `ensure_valid_token` refreshing one device at once: one request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bridge_refreshes_share_the_flight_with_everything_else() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            test_support::token_reply("Atna|fresh-bridge")
+        })
+        .await;
+        let json = stored_expired_account(&db, "bridge-flight", &url).await;
+        let serial = "serial-bridge-flight";
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            tasks.push(tokio::spawn(async move {
+                refresh_access_token_shared(&Locale::us(), "Atnr|refresh", serial)
+                    .await
+                    .map(|t| t.access_token)
+            }));
+        }
+        let pool = db.pool().clone();
+        let sync_json = json.clone();
+        tasks.push(tokio::spawn(async move {
+            let json = ensure_valid_token(&pool, &sync_json, 30).await?;
+            let account: Account = serde_json::from_str(&json).unwrap();
+            Ok(account.identity.unwrap().access_token.token)
+        }));
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap(), "Atna|fresh-bridge");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "one /auth/token request in all");
+
+        let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(
+            request.contains("x-amzn-identity-auth-domain: api.amazon.com"),
+            "{request}"
+        );
+
+        // A later bridge call gets the shared token, part-used, and the refresh token.
+        let shared = refresh_access_token_shared(&Locale::us(), "Atnr|refresh", serial)
+            .await
+            .unwrap();
+        assert_eq!(shared.access_token, "Atna|fresh-bridge");
+        assert_eq!(shared.refresh_token.as_deref(), Some("Atnr|refresh"));
+        assert!((7000..=7200).contains(&shared.expires_in), "{}", shared.expires_in);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A shared token about to run out is not handed out again: the caller asked
+    /// because its token was nearly spent.
+    #[tokio::test]
+    async fn a_bridge_refresh_does_not_reuse_a_nearly_spent_token() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (url, seen) = test_support::serve(move |_| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The first token lives 10 minutes, under the 30-minute reuse floor.
+            let expires_in = if n == 0 { 600 } else { 3600 };
+            test_support::json(
+                200,
+                &format!(r#"{{"access_token":"Atna|bridge-{n}","expires_in":{expires_in},"token_type":"bearer"}}"#),
+            )
+        })
+        .await;
+        let account = test_support::account("bridge-short", "Atna|old", -60);
+        test_support::route_refreshes(&account, &url);
+        let serial = "serial-bridge-short";
+
+        let first = refresh_access_token_shared(&Locale::us(), "Atnr|refresh", serial)
+            .await
+            .unwrap();
+        assert_eq!(first.access_token, "Atna|bridge-0");
+        let second = refresh_access_token_shared(&Locale::us(), "Atnr|refresh", serial)
+            .await
+            .unwrap();
+        assert_eq!(second.access_token, "Atna|bridge-1");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_refresh_token_is_refused_without_a_request() {
+        let error = refresh_access_token(&Locale::us(), "  ", "serial-none")
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), "auth_expired");
+    }
+
+    // ----- Activation bytes (AudibleApi 09af399, 99f00d3) -----
+
+    #[test]
+    fn activation_bytes_always_use_the_us_login_host() {
+        assert_eq!(activation_host(), "https://www.audible.com");
+        assert!(ACTIVATION_PATH.contains("player_manuf=Audible,iPhone"));
+    }
+
+    #[test]
+    fn activation_bytes_come_from_the_start_of_the_trailing_blob() {
+        let mut licence = vec![0xAAu8; 16];
+        let mut blob = vec![0u8; ACTIVATION_BLOB_SZ];
+        blob[..4].copy_from_slice(&0x1a2b3c4du32.to_le_bytes());
+        licence.extend(blob);
+        assert_eq!(activation_bytes_from_blob(&licence, 200).unwrap(), "1a2b3c4d");
+    }
+
+    #[test]
+    fn a_short_activation_response_says_what_came_back() {
+        let error = activation_bytes_from_blob(b"not a licence", 200).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("HTTP 200"), "{message}");
+        assert!(message.contains("13 bytes"), "{message}");
+    }
+
+    #[test]
+    fn a_web_page_is_not_read_as_activation_bytes() {
+        let page = format!(
+            "<!DOCTYPE html><html><head><title>Amazon Sign-In</title></head><body>{}</body></html>",
+            "x".repeat(ACTIVATION_BLOB_SZ)
+        );
+        let error = activation_bytes_from_blob(page.as_bytes(), 200).unwrap_err();
+        assert!(
+            matches!(&error, LibationError::HtmlResponse { title: Some(t), .. } if t == "Amazon Sign-In"),
+            "{error:?}"
+        );
+    }
+
+    // ----- ensure_stored_account_token (bridges' ensureValidToken) -----
+
+    #[tokio::test]
+    async fn the_stored_account_is_refreshed_patched_and_returned() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|_| test_support::token_reply("Atna|stored-fresh")).await;
+        stored_expired_account(&db, "Stored-Ensure", &url).await;
+
+        // Any case of the id finds the row.
+        let json = ensure_stored_account_token(db.pool(), "stored-ensure", 300).await.unwrap();
+        let account: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(account["account_id"], "Stored-Ensure", "the row keeps its spelling");
+        assert_eq!(account["identity"]["access_token"]["token"], "Atna|stored-fresh");
+        assert_eq!(account["decrypt_key"], "cafebabe", "the rest of the row is untouched");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Fresh enough now: no second request, same stored account.
+        let again = ensure_stored_account_token(db.pool(), "Stored-Ensure", 300).await.unwrap();
+        assert!(again.contains("Atna|stored-fresh"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ids: Vec<String> = sqlx::query_scalar("SELECT account_id FROM Accounts")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, ["Stored-Ensure"]);
+    }
+
+    #[tokio::test]
+    async fn a_token_with_enough_time_left_is_not_refreshed() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, seen) = test_support::serve(|_| test_support::token_reply("Atna|never")).await;
+        let account = test_support::account("stored-valid", "Atna|valid", 3600);
+        test_support::route_refreshes(&account, &url);
+        crate::storage::accounts::save_account(
+            db.pool(),
+            "stored-valid",
+            &serde_json::to_string(&account).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let json = ensure_stored_account_token(db.pool(), "stored-valid", 600).await.unwrap();
+        assert!(json.contains("Atna|valid"));
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Asking for more than the token has left refreshes.
+        let json = ensure_stored_account_token(db.pool(), "stored-valid", 7200).await.unwrap();
+        assert!(json.contains("Atna|never"));
+    }
+
+    #[tokio::test]
+    async fn ensuring_an_unknown_or_non_audible_account_is_refused() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let missing = ensure_stored_account_token(db.pool(), "nobody", 60).await.unwrap_err();
+        assert_eq!(missing.error_code(), "not_found");
+
+        crate::storage::accounts::save_account(
+            db.pool(),
+            "l@example.com",
+            r#"{"account_id":"l@example.com","provider":"librofm","identity":{"access_token":"t"}}"#,
+        )
+        .await
+        .unwrap();
+        let other = ensure_stored_account_token(db.pool(), "l@example.com", 60).await.unwrap_err();
+        assert_eq!(other.error_code(), "invalid_input");
+        assert!(!other.to_string().contains("l@example.com"), "{other}");
+        let unknown = ensure_stored_account_token(db.pool(), "nobody@example.com", 60)
+            .await
+            .unwrap_err();
+        assert!(!unknown.to_string().contains("nobody@example.com"), "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_of_the_stored_account_is_auth_expired() {
+        let db = crate::storage::Database::new_in_memory().await.unwrap();
+        let (url, _) =
+            test_support::serve(|_| test_support::json(400, r#"{"error":"invalid_grant"}"#)).await;
+        stored_expired_account(&db, "stored-refused", &url).await;
+        let error = ensure_stored_account_token(db.pool(), "stored-refused", 60).await.unwrap_err();
+        assert_eq!(error.error_code(), "auth_expired");
+    }
+
+    #[test]
+    fn logged_account_ids_do_not_show_the_email() {
+        let masked = crate::text::mask_account_id("someone@example.com");
+        assert!(!masked.contains("someone") && !masked.contains("example"), "{masked}");
+        assert_eq!(masked, "s***@e***.com");
+        assert_eq!(crate::text::mask_account_id(""), "[empty]");
+    }
+
+    /// The reference's request (`Authorize.buildDeregisterRequest`), except that only
+    /// this registration is dropped: `deregister_all_existing_accounts` is false.
+    #[tokio::test]
+    async fn deregister_posts_the_reference_request_for_this_device_only() {
+        use crate::api::client::test_support::{account, json, path, serve};
+        let (url, seen) = serve(|_| json(200, "{}")).await;
+        let mut acct = account("dereg", "Atna|dereg", 3600);
+        acct.identity
+            .as_mut()
+            .unwrap()
+            .cookies
+            .insert("session-id".into(), "123".into());
+
+        deregister_device_at(&url, &acct).await.unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.starts_with("POST "), "{request}");
+        assert_eq!(path(request), "/auth/deregister");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer atna|dereg"), "{request}");
+        assert!(lower.contains("x-amzn-identity-auth-domain: api.amazon.com"), "{request}");
+        assert!(lower.contains("cookie: session-id=123"), "{request}");
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, serde_json::json!({ "deregister_all_existing_accounts": false }));
+    }
+
+    #[tokio::test]
+    async fn deregister_fails_on_anything_but_200() {
+        use crate::api::client::test_support::{account, json, serve};
+        let (url, _seen) = serve(|_| json(204, "")).await;
+        let error = deregister_device_at(&url, &account("dereg-204", "Atna|x", 3600))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, LibationError::ApiRequestFailed { status_code: Some(204), .. }),
+            "{error:?}"
+        );
     }
 }

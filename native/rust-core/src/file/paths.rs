@@ -117,25 +117,27 @@ impl PathTemplate {
 
     /// Render template with metadata
     ///
-    /// # Reference: `FileManager/NamingTemplate/NamingTemplate.cs` Evaluate()
+    /// Each tag value has its filename characters replaced before it is inserted, so a
+    /// `/` inside a value ("AC/DC") becomes `∕` and only the template's own `/` separate
+    /// folders.
+    ///
+    /// # Reference: `FileManager/NamingTemplate/NamingTemplate.cs` Evaluate(), and
+    /// `LibationFileManager/Templates/Templates.cs` GetTemplatePartsStrings(), which runs
+    /// every tag value through `ReplaceFilenameChars` before the path is split.
     pub fn render(&self, metadata: &AudioMetadata) -> Result<String> {
         let tags = Self::extract_tags(metadata);
-        let mut result = self.template.clone();
 
-        // Replace all tags in template
-        for (tag, value) in tags.iter() {
-            let placeholder = format!("{{{}}}", tag);
-            result = result.replace(&placeholder, value);
-        }
-
-        // Remove any remaining unreplaced tags
-        let tag_regex = Regex::new(r"\{[a-z_]+\}").unwrap();
-        result = tag_regex.replace_all(&result, "").to_string();
+        // One pass over the template, so a value that itself looks like a tag ("{author}"
+        // in a title) is never substituted again. Unknown or empty tags render as "".
+        let tag_regex = Regex::new(r"\{([a-z_]+)\}").unwrap();
+        let result = tag_regex.replace_all(&self.template, |caps: &regex::Captures| {
+            tags.get(&caps[1])
+                .map(|value| replace_chars(value, true))
+                .unwrap_or_default()
+        });
 
         // Clean up multiple slashes and whitespace
-        result = Self::clean_path_string(&result);
-
-        Ok(result)
+        Ok(Self::clean_path_string(&result))
     }
 
     /// Extract tags from metadata
@@ -175,11 +177,15 @@ impl PathTemplate {
 
             // Strip series name from title for {title_no_series} tag
             // Remove patterns like "Bobiverse 3 - " or "Cradle: " or "(Cradle Book 3)"
-            let series_lower = series.name.to_lowercase();
-            let title_lower = title_no_series.to_lowercase();
+            // Compare the title's own prefix (same byte length as the series name), not
+            // lowercased copies: lowercasing can change byte lengths, so slicing the
+            // original at an offset found in a lowercased copy could split a character.
+            let prefix_matches = title_no_series
+                .get(..series.name.len())
+                .map_or(false, |prefix| prefix.to_lowercase() == series.name.to_lowercase());
 
             // Try to remove series name from beginning
-            if title_lower.starts_with(&series_lower) {
+            if prefix_matches {
                 let after_series = &title_no_series[series.name.len()..];
                 // Remove common separators: " - ", ": ", " ", "#X - "
                 title_no_series = after_series
@@ -272,45 +278,12 @@ impl PathBuilder {
     ///
     /// # Reference: `LibationFileManager/Configuration.cs` and `FileManager/FileUtility.cs`
     pub fn build_path(&self, metadata: &AudioMetadata, extension: &str) -> Result<PathBuf> {
-        // Render template
         let relative_path = self.template.render(metadata)?;
 
-        // Split into directory and filename
-        let parts: Vec<&str> = relative_path.split('/').collect();
-        let (dir_parts, filename) = if parts.len() > 1 {
-            (&parts[..parts.len() - 1], parts[parts.len() - 1])
-        } else {
-            (&[][..], parts[0])
-        };
-
-        // Sanitize each directory component
-        let mut sanitized_dirs = Vec::new();
-        for part in dir_parts {
-            let sanitized = sanitize_path_component(part);
-            let truncated = truncate_component(&sanitized, MAX_COMPONENT_LENGTH);
-            sanitized_dirs.push(truncated);
-        }
-
-        // Sanitize filename
-        let sanitized_filename = sanitize_filename(filename);
-        let ext = if extension.starts_with('.') {
-            extension.to_string()
-        } else {
-            format!(".{}", extension)
-        };
-
-        // Reserve space for extension and potential collision suffix " (999)"
-        let max_filename_len = MAX_COMPONENT_LENGTH - ext.len() - 6;
-        let truncated_filename = truncate_component(&sanitized_filename, max_filename_len);
-
-        // Build full path
         let mut path = self.base_directory.clone();
-        for dir in sanitized_dirs {
-            path.push(dir);
+        for component in sanitize_relative_path(&relative_path, extension) {
+            path.push(component);
         }
-
-        let final_filename = format!("{}{}", truncated_filename, ext);
-        path.push(&final_filename);
 
         // Ensure total path doesn't exceed limits
         let path_str = path.to_string_lossy();
@@ -411,123 +384,114 @@ pub fn get_default_library_path() -> PathBuf {
 
 /// Sanitize filename (removes/replaces invalid characters for filenames)
 ///
-/// # Reference: `FileManager/ReplacementCharacters.cs` ReplaceFilenameChars()
+/// Commas are dropped (a LibriSync choice since the naming presets were added; upstream
+/// keeps them), invalid characters are replaced as in [`replace_chars`], and no leading
+/// whitespace or trailing whitespace/dots remain.
+///
+/// # Reference: `FileManager/ReplacementCharacters.cs` ReplaceFilenameChars(), and the
+/// trailing `[\s\.]*` rule of `FileManager/FileUtility.cs` removeInvalidWhitespace()
 pub fn sanitize_filename(name: &str) -> String {
-    // First, strip commas entirely
-    let without_commas = name.replace(',', "");
-
-    let mut result = String::with_capacity(without_commas.len());
-
-    for (i, c) in without_commas.chars().enumerate() {
-        let is_last = i == without_commas.len() - 1;
-        let next_char = if !is_last {
-            without_commas.chars().nth(i + 1)
-        } else {
-            None
-        };
-        let prev_char = if i > 0 { without_commas.chars().nth(i - 1) } else { None };
-
-        result.push(replace_char(c, prev_char, next_char, true));
-    }
-
-    // Trim leading/trailing whitespace and dots
-    result = result.trim().trim_end_matches('.').to_string();
-
-    // Handle reserved names on Windows
-    if cfg!(target_os = "windows") {
-        result = handle_windows_reserved_names(&result);
-    }
-
-    // Ensure not empty
-    if result.is_empty() {
-        result = "file".to_string();
-    }
-
-    result
+    finish_component(replace_chars(name, true), "file")
 }
 
 /// Sanitize path component (directory name)
 ///
+/// Like [`sanitize_filename`], except that `/` and `\` are dropped rather than replaced.
+///
 /// # Reference: `FileManager/FileUtility.cs` GetSafePath()
 pub fn sanitize_path_component(name: &str) -> String {
-    // First, strip commas entirely
-    let without_commas = name.replace(',', "");
+    finish_component(replace_chars(name, false), "folder")
+}
 
-    let mut result = String::with_capacity(without_commas.len());
+/// Trim, guard Windows reserved names, and fall back when nothing is left.
+fn finish_component(replaced: String, fallback: &str) -> String {
+    let mut result = trim_component(&replaced).to_string();
 
-    for (i, c) in without_commas.chars().enumerate() {
-        let is_last = i == without_commas.len() - 1;
-        let next_char = if !is_last {
-            without_commas.chars().nth(i + 1)
-        } else {
-            None
-        };
-        let prev_char = if i > 0 { without_commas.chars().nth(i - 1) } else { None };
-
-        // For path components, we don't replace slashes
-        if c == '/' || c == '\\' {
-            continue;
-        }
-
-        result.push(replace_char(c, prev_char, next_char, false));
-    }
-
-    // Trim leading/trailing whitespace and dots
-    result = result.trim().trim_end_matches('.').to_string();
-
-    // Handle reserved names on Windows
     if cfg!(target_os = "windows") {
         result = handle_windows_reserved_names(&result);
     }
 
-    // Ensure not empty
     if result.is_empty() {
-        result = "folder".to_string();
+        result = fallback.to_string();
     }
 
     result
 }
 
-/// Replace invalid character with safe alternative
+/// No leading whitespace; no trailing whitespace or dots, in any mix ("Vol. 1. " → "Vol. 1").
+/// Leading dots are kept, as upstream keeps them.
 ///
-/// # Reference: `FileManager/ReplacementCharacters.cs` GetFilenameCharReplacement()
+/// # Reference: `FileManager/FileUtility.cs` removeInvalidWhitespace() — `[\s\.]*` before
+/// each separator, `\s*` after it.
+fn trim_component(name: &str) -> &str {
+    name.trim_start()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+}
+
+/// Strip commas and replace every character that can't appear in a file name.
+///
+/// `is_filename`: a `/` becomes `∕` and a `\` is removed (upstream's filename-only
+/// replacements). Otherwise both are dropped, since the caller has already split the
+/// path on them.
+///
+/// # Reference: `FileManager/ReplacementCharacters.cs` ReplaceFilenameChars() /
+/// ReplacePathChars()
+fn replace_chars(name: &str, is_filename: bool) -> String {
+    let chars: Vec<char> = name.chars().filter(|&c| c != ',').collect();
+    let mut result = String::with_capacity(name.len());
+
+    for (i, &c) in chars.iter().enumerate() {
+        let prev_char = i.checked_sub(1).map(|p| chars[p]);
+        let next_char = chars.get(i + 1).copied();
+
+        if let Some(replacement) = replace_char(c, prev_char, next_char, is_filename) {
+            result.push(replacement);
+        }
+    }
+
+    result
+}
+
+/// Replacement for one character, `None` when it is removed. These are upstream's
+/// `HiFi_NTFS` defaults (`ReplacementCharacters.Default(ntfs: true)`): Android's shared
+/// storage and SAF reject the same characters NTFS does.
+///
+/// # Reference: `FileManager/ReplacementCharacters.cs` GetFilenameCharReplacement() /
+/// GetPathCharReplacement()
 fn replace_char(
     c: char,
     prev_char: Option<char>,
     next_char: Option<char>,
     is_filename: bool,
-) -> char {
+) -> Option<char> {
+    // char.IsLetter(c) || char.IsNumber(c)
+    let is_word = |c: Option<char>| c.map_or(false, |c| c.is_alphanumeric());
+
     // Smart quote handling
     if c == '"' {
-        // Opening quote: at start or after non-alphanumeric
-        if prev_char.is_none()
-            || prev_char.map_or(false, |p| !p.is_alphanumeric() && next_char.map_or(false, |n| n.is_alphanumeric()))
-        {
-            return '"'; // U+201C left double quotation mark
+        // Opening: at the start, or after a non-word character and before a word character
+        if prev_char.is_none() || (!is_word(prev_char) && is_word(next_char)) {
+            return Some('\u{201C}'); // “ left double quotation mark
         }
-        // Closing quote: at end or before non-alphanumeric
-        else if next_char.is_none()
-            || next_char.map_or(false, |n| !n.is_alphanumeric() && prev_char.map_or(false, |p| p.is_alphanumeric()))
-        {
-            return '"'; // U+201D right double quotation mark
+        // Closing: at the end, or after a word character and before a non-word character
+        if next_char.is_none() || (!is_word(next_char) && is_word(prev_char)) {
+            return Some('\u{201D}'); // ” right double quotation mark
         }
-        // Other quote
-        return '＂'; // U+FF02 fullwidth quotation mark
+        return Some('\u{FF02}'); // ＂ fullwidth quotation mark
     }
 
-    // Platform-specific invalid characters
     match c {
-        '<' => '＜', // U+FF1C fullwidth less-than sign
-        '>' => '＞', // U+FF1E fullwidth greater-than sign
-        ':' => '_',  // Colon is problematic on many systems
-        '|' => '⏐', // U+23D0 vertical line extension
-        '?' => '？', // U+FF1F fullwidth question mark
-        '*' => '✱', // U+2731 heavy asterisk
-        '/' if is_filename => '∕', // U+2215 division slash (only for filenames)
-        '\\' if is_filename => '_', // Backslash in filename
-        '\0' => '_', // Null byte
-        c if c.is_control() => '_', // Control characters
-        c => c,      // Valid character
+        '/' | '\\' if !is_filename => None,
+        '/' => Some('\u{2215}'),  // ∕ division slash
+        '\\' => None,             // FilenameBackSlash("")
+        '<' => Some('\u{FF1C}'),  // ＜ fullwidth less-than sign
+        '>' => Some('\u{FF1E}'),  // ＞ fullwidth greater-than sign
+        ':' => Some('_'),
+        '|' => Some('\u{23D0}'),  // ⏐ vertical line extension
+        '?' => Some('\u{FF1F}'),  // ？ fullwidth question mark
+        '*' => Some('\u{2731}'),  // ✱ heavy asterisk
+        c if c.is_control() => Some('_'), // OtherInvalid("_"), NUL included
+        c => Some(c),
     }
 }
 
@@ -552,28 +516,125 @@ fn handle_windows_reserved_names(name: &str) -> String {
 
 /// Truncate path component to fit within byte limit
 ///
-/// # Reference: `FileManager/FileUtility.cs` TruncateFilename()
+/// Cuts at a character boundary with no ellipsis, then drops whatever trailing whitespace
+/// or dots the cut exposed (upstream re-runs removeInvalidWhitespace after truncating).
+///
+/// # Reference: `FileManager/FileUtility.cs` TruncateFilename() (bytes on non-Windows)
 pub fn truncate_component(text: &str, max_bytes: usize) -> String {
-    let bytes = text.as_bytes();
-    if bytes.len() <= max_bytes {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
 
-    // Find valid UTF-8 boundary
     let mut index = max_bytes;
     while index > 0 && !text.is_char_boundary(index) {
         index -= 1;
     }
 
-    // Leave room for ellipsis if we truncated significantly
-    if index < max_bytes - 3 {
-        format!("{}...", &text[..index.saturating_sub(3)])
+    text[..index]
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string()
+}
+
+/// Room left in a file name for the " (n)" a collision appends, so that a book's first
+/// 99 duplicates keep its whole name. A later suffix still fits: [`avoid_collision`]
+/// shortens the stem for it, as upstream's GetValidFilename does.
+///
+/// # Reference: `LibationFileManager/Templates/Templates.cs` GetFilename()
+/// ("reduce allowable filename length by 5 chars, allowing for up to 99 duplicates")
+const COLLISION_SUFFIX_RESERVE: usize = 5;
+
+/// The highest " (n)" [`avoid_collision`] tries.
+const MAX_COLLISION_COUNTER: u32 = 9999;
+
+/// Cap a sanitised component at `max_bytes`, falling back to `fallback` when nothing is
+/// left: a name of only dots and spaces trims to nothing once truncated, and an empty
+/// component would silently drop its folder from a `PathBuf` (or leave `//` in a path).
+fn fit_component(sanitized: &str, max_bytes: usize, fallback: &str) -> String {
+    let fitted = truncate_component(sanitized, max_bytes);
+    if fitted.is_empty() {
+        fallback.to_string()
     } else {
-        text[..index].to_string()
+        fitted
     }
 }
 
-/// Avoid filename collision by appending (1), (2), etc.
+/// "m4b" / ".m4b" → ".m4b"; blank → "".
+///
+/// # Reference: `FileManager/FileUtility.cs` GetStandardizedExtension()
+fn standardized_extension(extension: &str) -> String {
+    let trimmed = extension.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", trimmed)
+    }
+}
+
+/// Sanitise a rendered relative path (`/`-separated) into its components: every folder
+/// sanitised and capped at [`MAX_COMPONENT_LENGTH`] bytes, then the file name with the
+/// extension. The extension is never sanitised, and the stem is capped so that stem,
+/// extension and a collision suffix fit in one component.
+///
+/// # Reference: `LibationFileManager/Templates/Templates.cs` GetFilename() and
+/// `FileManager/FileUtility.cs` GetValidFilename() (a7e9479e: the extension is left
+/// out of sanitising)
+fn sanitize_relative_path(rendered: &str, extension: &str) -> Vec<String> {
+    let parts: Vec<&str> = rendered.split('/').collect();
+    let (file_part, dir_parts) = parts.split_last().expect("split yields at least one part");
+    sanitize_components(dir_parts, file_part, extension)
+}
+
+/// A relative path (`/`-joined) from folder names and a file name that are each *one*
+/// component, whatever they contain: a `/` in a title is sanitised, never a separator.
+/// Same sanitising and length caps as a rendered naming template (every folder capped at
+/// [`MAX_COMPONENT_LENGTH`] bytes, the file name's stem leaving room for the extension
+/// and a collision suffix).
+pub fn sanitize_relative_components(folders: &[&str], file_name: &str, extension: &str) -> String {
+    sanitize_components(folders, file_name, extension).join("/")
+}
+
+fn sanitize_components(dir_parts: &[&str], file_part: &str, extension: &str) -> Vec<String> {
+    let ext = standardized_extension(extension);
+
+    let mut components: Vec<String> = dir_parts
+        .iter()
+        .map(|part| fit_component(&sanitize_path_component(part), MAX_COMPONENT_LENGTH, "folder"))
+        .collect();
+
+    // A rendered name that already ends in the extension isn't given it twice.
+    let stem = if !ext.is_empty()
+        && file_part.len() >= ext.len()
+        && file_part.is_char_boundary(file_part.len() - ext.len())
+        && file_part[file_part.len() - ext.len()..].eq_ignore_ascii_case(&ext)
+    {
+        &file_part[..file_part.len() - ext.len()]
+    } else {
+        file_part
+    };
+
+    let max_stem = MAX_COMPONENT_LENGTH
+        .saturating_sub(ext.len())
+        .saturating_sub(COLLISION_SUFFIX_RESERVE);
+    let stem = fit_component(&sanitize_filename(stem), max_stem, "file");
+    components.push(format!("{}{}", stem, ext));
+
+    components
+}
+
+/// The file name for collision `counter`: `stem (n).ext`, the stem shortened so the whole
+/// name stays within [`MAX_COMPONENT_LENGTH`] bytes.
+///
+/// # Reference: `FileManager/FileUtility.cs` GetValidFilename() (the stem is truncated
+/// by the increment's length)
+fn collision_name(stem: &str, extension: &str, counter: u32) -> String {
+    let suffix = format!(" ({counter})");
+    let ext = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+    let max_stem = MAX_COMPONENT_LENGTH.saturating_sub(suffix.len() + ext.len());
+    format!("{}{suffix}{ext}", fit_component(stem, max_stem, "file"))
+}
+
+/// Avoid filename collision by appending (1), (2), etc. Gives up after
+/// [`MAX_COLLISION_COUNTER`] and returns that (existing) name.
 ///
 /// # Reference: `FileManager/FileUtility.cs` GetValidFilename()
 pub fn avoid_collision(path: &Path) -> PathBuf {
@@ -590,22 +651,11 @@ pub fn avoid_collision(path: &Path) -> PathBuf {
 
     let mut counter = 1;
     loop {
-        let new_name = if extension.is_empty() {
-            format!("{} ({})", stem, counter)
-        } else {
-            format!("{} ({}).{}", stem, counter, extension)
-        };
-
-        let new_path = parent.join(new_name);
-        if !new_path.exists() {
+        let new_path = parent.join(collision_name(stem, extension, counter));
+        if !new_path.exists() || counter >= MAX_COLLISION_COUNTER {
             return new_path;
         }
-
         counter += 1;
-        if counter > 9999 {
-            // Safety limit
-            return new_path;
-        }
     }
 }
 
@@ -654,39 +704,8 @@ pub fn build_file_path(
     pattern: NamingPattern,
     extension: &str,
 ) -> Result<String> {
-    let template = pattern.to_template();
-    let rendered = template.render(metadata)?;
-
-    // Split into path components and sanitize each
-    let parts: Vec<&str> = rendered.split('/').collect();
-    let mut sanitized_parts = Vec::new();
-
-    for (i, part) in parts.iter().enumerate() {
-        let is_last = i == parts.len() - 1;
-
-        if is_last {
-            // Last part is the filename
-            let sanitized = sanitize_filename(part);
-            sanitized_parts.push(sanitized);
-        } else {
-            // Directory component
-            let sanitized = sanitize_path_component(part);
-            if !sanitized.is_empty() {
-                sanitized_parts.push(sanitized);
-            }
-        }
-    }
-
-    let result = sanitized_parts.join("/");
-
-    // Add extension if needed
-    let with_ext = if extension.is_empty() || result.ends_with(extension) {
-        result
-    } else {
-        format!("{}.{}", result, extension.trim_start_matches('.'))
-    };
-
-    Ok(with_ext)
+    let rendered = pattern.to_template().render(metadata)?;
+    Ok(sanitize_relative_path(&rendered, extension).join("/"))
 }
 
 /// Get a safe, unique filename
@@ -783,6 +802,241 @@ mod tests {
         assert_eq!(sanitize_filename("  test  "), "test");
         assert_eq!(sanitize_filename("test..."), "test");
         assert_eq!(sanitize_filename("  test...  "), "test");
+        // Mixed trailing dots and spaces (upstream's `[\s\.]*`), leading dots kept.
+        assert_eq!(sanitize_filename("Vol. 1. . "), "Vol. 1");
+        assert_eq!(sanitize_path_component("Jr. . "), "Jr");
+        assert_eq!(sanitize_filename(".hidden"), ".hidden");
+    }
+
+    fn metadata_with(title: &str, author: &str, series: Option<(&str, &str)>) -> AudioMetadata {
+        AudioMetadata {
+            title: title.to_string(),
+            authors: vec![author.to_string()],
+            series: series.map(|(name, position)| SeriesInfo {
+                name: name.to_string(),
+                position: Some(position.to_string()),
+            }),
+            ..test_metadata()
+        }
+    }
+
+    #[test]
+    fn test_quotes_become_typographic_quotes() {
+        // ReplacementCharacters HiFi_NTFS: OpenQuote “, CloseQuote ”, OtherQuote ＂.
+        assert_eq!(sanitize_filename("\"Hello\" World"), "\u{201C}Hello\u{201D} World");
+        assert_eq!(sanitize_filename("The \"Best\" Book"), "The \u{201C}Best\u{201D} Book");
+        assert_eq!(sanitize_filename("a\"b"), "a\u{FF02}b");
+        assert_eq!(sanitize_filename("x \" y"), "x \u{FF02} y");
+        // Non-ASCII neighbours: the quote's position is in characters, not bytes.
+        assert_eq!(sanitize_filename("Ægir \"Öl\""), "Ægir \u{201C}Öl\u{201D}");
+        assert_eq!(sanitize_path_component("\"Ö\""), "\u{201C}Ö\u{201D}");
+    }
+
+    #[test]
+    fn test_backslash_is_removed_from_filenames() {
+        // FilenameBackSlash("") in the NTFS defaults.
+        assert_eq!(sanitize_filename("This\\That"), "ThisThat");
+        assert_eq!(sanitize_path_component("This\\That"), "ThisThat");
+    }
+
+    #[test]
+    fn test_control_characters_and_commas() {
+        assert_eq!(sanitize_filename("a\0b\tc"), "a_b_c");
+        // Commas are dropped (LibriSync's choice, kept so existing names don't change).
+        assert_eq!(sanitize_filename("Hello, World"), "Hello World");
+    }
+
+    #[test]
+    fn test_long_non_ascii_name_is_linear_and_correct() {
+        let name = format!("{}\"", "é".repeat(20_000));
+        let out = sanitize_filename(&name);
+        assert!(out.ends_with('\u{201D}'));
+        assert_eq!(out.chars().count(), 20_001);
+    }
+
+    #[test]
+    fn test_slash_in_a_value_does_not_create_a_folder() {
+        let metadata = metadata_with("Back in Black", "AC/DC", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap(),
+            "AC\u{2215}DC/Back in Black/Back in Black.m4b"
+        );
+        let metadata = metadata_with("Either/Or", "Søren Kierkegaard", Some(("Works", "2")));
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorSeriesBook, "m4b").unwrap(),
+            "Søren Kierkegaard/Works 2 - Either\u{2215}Or/Works 2 - Either\u{2215}Or.m4b"
+        );
+    }
+
+    #[test]
+    fn test_presets_are_unchanged_for_ordinary_metadata() {
+        let metadata = metadata_with("All These Worlds", "Dennis E. Taylor", Some(("Bobiverse", "3")));
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::FlatFile, "m4b").unwrap(),
+            "All These Worlds.m4b"
+        );
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap(),
+            "Dennis E. Taylor/All These Worlds/All These Worlds.m4b"
+        );
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorSeriesBook, ".m4b").unwrap(),
+            "Dennis E. Taylor/Bobiverse 3 - All These Worlds/Bobiverse 3 - All These Worlds.m4b"
+        );
+        let metadata = metadata_with("Dune: Messiah?", "Frank Herbert", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap(),
+            "Frank Herbert/Dune_ Messiah\u{FF1F}/Dune_ Messiah\u{FF1F}.m4b"
+        );
+    }
+
+    #[test]
+    fn test_a_value_that_looks_like_a_tag_is_not_substituted() {
+        let metadata = metadata_with("{author}", "Someone", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::FlatFile, "m4b").unwrap(),
+            "{author}.m4b"
+        );
+    }
+
+    #[test]
+    fn test_extension_is_added_once_and_never_sanitised() {
+        // A title that merely ends in the letters still gets the extension.
+        let metadata = metadata_with("Learning m4b", "A", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::FlatFile, "m4b").unwrap(),
+            "Learning m4b.m4b"
+        );
+        // One that ends in the extension itself isn't given it twice.
+        let metadata = metadata_with("Notes.M4B", "A", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::FlatFile, "m4b").unwrap(),
+            "Notes.m4b"
+        );
+        // No extension asked for → none added.
+        let metadata = metadata_with("Plain", "A", None);
+        assert_eq!(build_file_path(&metadata, NamingPattern::FlatFile, "").unwrap(), "Plain");
+    }
+
+    #[test]
+    fn test_long_names_are_truncated_per_component() {
+        let title = "a".repeat(300);
+        let metadata = metadata_with(&title, &"b".repeat(300), None);
+        let path = build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap();
+        let parts: Vec<&str> = path.split('/').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].len(), MAX_COMPONENT_LENGTH);
+        assert_eq!(parts[1].len(), MAX_COMPONENT_LENGTH);
+        // Stem + ".m4b" + room for " (n)".
+        assert_eq!(parts[2].len(), MAX_COMPONENT_LENGTH - COLLISION_SUFFIX_RESERVE);
+        assert!(parts[2].ends_with(".m4b"));
+    }
+
+    /// The naming change, pinned case by case: what the old code produced for each input
+    /// (in the comment) and what it produces now. Books downloaded before the change keep
+    /// their old names on disk; these are the inputs where a re-download names differently.
+    #[test]
+    fn test_file_names_that_changed_from_the_old_naming() {
+        let flat = |title: &str| build_file_path(&metadata_with(title, "A", None), NamingPattern::FlatFile, "m4b").unwrap();
+        let by_author = |author: &str| {
+            build_file_path(&metadata_with("T", author, None), NamingPattern::AuthorBookFolder, "m4b").unwrap()
+        };
+
+        // `/` in a value: was "AC/DC/Back in Black/Back in Black.m4b" (an extra folder).
+        let metadata = metadata_with("Back in Black", "AC/DC", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap(),
+            "AC\u{2215}DC/Back in Black/Back in Black.m4b"
+        );
+        // was "Either/Or.m4b" (a folder "Either" holding "Or.m4b").
+        assert_eq!(flat("Either/Or"), "Either\u{2215}Or.m4b");
+
+        // `\` in a file name: was "This_That.m4b". In a folder it was, and is, dropped.
+        assert_eq!(flat("This\\That"), "ThisThat.m4b");
+        assert_eq!(by_author("This\\That"), "ThisThat/T/T.m4b");
+
+        // Over 255 bytes: was untruncated (304 bytes, ENAMETOOLONG on write).
+        let long = flat(&"a".repeat(300));
+        assert_eq!(long, format!("{}.m4b", "a".repeat(MAX_COMPONENT_LENGTH - COLLISION_SUFFIX_RESERVE - 4)));
+        assert_eq!(long.len(), 250);
+
+        // Trailing dots and spaces: was "Vol. 1. .m4b" and folder "Jr. ".
+        assert_eq!(flat("Vol. 1. . "), "Vol. 1.m4b");
+        assert_eq!(by_author("Jr. . "), "Jr/T/T.m4b");
+
+        // A title ending in the extension: "Notes.M4B" was "Notes.M4B.m4b"; "Notes.m4b"
+        // was, and is, "Notes.m4b". A title merely ending in the letters ("Learning m4b")
+        // got no extension at all; now it gets one.
+        assert_eq!(flat("Notes.M4B"), "Notes.m4b");
+        assert_eq!(flat("Notes.m4b"), "Notes.m4b");
+        assert_eq!(flat("Learning m4b"), "Learning m4b.m4b");
+    }
+
+    #[test]
+    fn test_a_component_that_truncates_to_nothing_gets_a_placeholder() {
+        // 300 leading dots: kept by sanitising (leading dots are allowed), truncated to
+        // 255 dots, which the trailing-dot rule then removes entirely. Without a
+        // placeholder the folder vanished ("A//file.m4b").
+        let dots = format!("{}x", ".".repeat(300));
+        let metadata = metadata_with(&dots, "A", None);
+        assert_eq!(
+            build_file_path(&metadata, NamingPattern::AuthorBookFolder, "m4b").unwrap(),
+            "A/folder/file.m4b"
+        );
+        let builder = PathBuilder::new(PathBuf::from("/base"), PathTemplate::author_book_folder());
+        assert_eq!(builder.build_path(&metadata, "m4b").unwrap(), PathBuf::from("/base/A/folder/file.m4b"));
+        // Only dots and spaces: nothing survives sanitising either.
+        assert_eq!(sanitize_path_component(". . ."), "folder");
+        assert_eq!(sanitize_filename(" .. "), "file");
+    }
+
+    #[test]
+    fn test_collision_names_never_exceed_the_component_limit() {
+        let stem = "a".repeat(MAX_COMPONENT_LENGTH - COLLISION_SUFFIX_RESERVE - 4);
+        // Up to (99) the reserve is enough and the stem is untouched.
+        assert_eq!(collision_name(&stem, "m4b", 99), format!("{stem} (99).m4b"));
+        assert_eq!(collision_name(&stem, "m4b", 99).len(), MAX_COMPONENT_LENGTH);
+        // Beyond it the stem gives way, as upstream's GetValidFilename does.
+        for counter in [100, MAX_COLLISION_COUNTER] {
+            let name = collision_name(&stem, "m4b", counter);
+            assert_eq!(name.len(), MAX_COMPONENT_LENGTH, "{counter}");
+            assert!(name.ends_with(&format!(" ({counter}).m4b")));
+        }
+        // Multi-byte stems are cut at a character boundary.
+        let name = collision_name(&"é".repeat(200), "", 1000);
+        assert!(name.len() <= MAX_COMPONENT_LENGTH && name.ends_with(" (1000)"));
+
+        // And on disk: a full-length name with (1)..(99) taken gets (100) within the limit.
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join(format!("{stem}.m4b"));
+        std::fs::write(&first, b"").unwrap();
+        for counter in 1..=99 {
+            std::fs::write(dir.path().join(collision_name(&stem, "m4b", counter)), b"").unwrap();
+        }
+        let next = avoid_collision(&first);
+        let name = next.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with(" (100).m4b") && name.len() <= MAX_COMPONENT_LENGTH, "{name}");
+    }
+
+    #[test]
+    fn test_truncation_respects_char_boundaries_and_trailing_rules() {
+        // "é" is two bytes: cutting at an odd byte count backs off a whole character.
+        let out = truncate_component(&"é".repeat(10), 5);
+        assert_eq!(out, "éé");
+        // A cut that ends on a space or dot doesn't leave it trailing.
+        assert_eq!(truncate_component("abc. def", 5), "abc");
+        assert_eq!(truncate_component("short", 10), "short");
+    }
+
+    #[test]
+    fn test_title_no_series_does_not_split_a_character() {
+        // 'ẞ' (3 bytes) lowercases to 'ß' (2 bytes): the old byte offset split it and panicked.
+        let template = PathTemplate::new("{title_no_series}".to_string());
+        let metadata = metadata_with("ẞig Tale", "A", Some(("ß", "1")));
+        assert_eq!(template.render(&metadata).unwrap(), "ẞig Tale");
+
+        let metadata = metadata_with("Cradle: Unsouled", "A", Some(("cradle", "1")));
+        assert_eq!(template.render(&metadata).unwrap(), "Unsouled");
     }
 
     #[cfg(target_os = "windows")]

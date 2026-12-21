@@ -159,6 +159,9 @@ RUN if [ "$BUILD_TYPE" = "release" ] && [ -n "$KEYSTORE_FILE" ]; then \
 # on GitHub runners :app:packageRelease failed once and hung until the 6 h job limit the
 # next time. It gets 6 GB (runners have 16), a stack trace, and a 1 h limit so a stall
 # fails the job instead of hanging it. The AAB build is fine at the default.
+# The leading newline matters: the generated gradle.properties has none at its end, so a
+# plain append glued this onto `android.enableMinifyInReleaseBuilds=true`. That lost the
+# heap setting *and* turned R8 off in the GitHub APKs (v0.0.37; v0.0.38 ran out of memory).
 ARG BUNDLE_TYPE=apk
 RUN if [ "$BUILD_TYPE" = "release" ] && [ "$BUNDLE_TYPE" = "aab" ]; then \
         echo "Building release AAB..."; \
@@ -166,7 +169,7 @@ RUN if [ "$BUILD_TYPE" = "release" ] && [ "$BUNDLE_TYPE" = "aab" ]; then \
     elif [ "$BUILD_TYPE" = "release" ]; then \
         echo "Building release APKs (per ABI + universal)..."; \
         cd android && \
-        echo 'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g' >> gradle.properties && \
+        printf '\norg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g\n' >> gradle.properties && \
         timeout 3600 ./gradlew assembleRelease -PabiSplits=true --stacktrace; \
     else \
         echo "Building debug APK..."; \

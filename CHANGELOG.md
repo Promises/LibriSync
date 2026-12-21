@@ -4,6 +4,33 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## v0.0.38
+
+- New: Audible marketplaces. Audible keeps a separate library for each country, so a title
+  bought while your Amazon address was set to another country can be missing. Accounts →
+  your Audible account → Check other marketplaces finds them; tick a store to sync it with
+  the same sign-in. Its books download from the store they belong to.
+- New: Sign In Again on an Audible account replaces its device registration if Audible
+  stops accepting it, and keeps your library, downloads and marketplaces.
+- New: Settings → Import Audible Plus Titles, to sync only the books you own.
+- New: Settings → Daily Auto-Download Limit, so a large backlog doesn't run into Audible's
+  download throttle.
+- Audible Plus titles show how long they stay available, and titles you can't download
+  any more (an expired Plus title, a pre-order) are marked Unavailable instead of failing.
+  Plus titles can be removed from your Audible library from the book's menu.
+- Books that left your Audible library are noticed after a complete sync.
+- Downloads are sturdier: a dropped connection resumes instead of saving a damaged book,
+  a stalled download times out, and the download folder and free space are checked before
+  a download starts. A full phone stops the queue with one clear message.
+- Background sync, token refresh and auto-download now cover every Audible account, not
+  just the first, and tell you when an account needs to sign in again.
+- A book Audible refuses is retried later instead of on every auto-download run, and
+  Audible's download throttle is respected for auto-downloads.
+- Downloaded books carry the book's own copyright line, a plain-text description and more
+  tags. Very short chapters are merged when splitting into MP3s.
+- Fixed: a quote or a slash in a title or author name gave wrong file or folder names.
+- Sync reports hide your account name and email, so they're safe to share.
+
 ## v0.0.37
 
 - New: Audiobooks.com. Sign in with your Audiobooks.com email and password to sync and

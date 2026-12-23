@@ -26,6 +26,11 @@ const STDERR_TAIL_LINES: usize = 20;
 const MAX_DECODE_ERRORS: usize = 50;
 /// Timeout for the quick capability checks in [`MediaTools::check`].
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// ffmpeg's `-max_alloc`: the largest single allocation it may make (default 2 GB). The
+/// MP4 muxer indexes every audio frame in one array, so at the default, writing an M4B
+/// fails with "Cannot allocate memory" at about 192 hours of 44.1 kHz AAC. A ceiling, not
+/// a reservation: memory use only grows with the book (3.3 GB for 265 hours).
+const MAX_ALLOC_BYTES: &str = "8589934592";
 
 pub(crate) fn cancelled() -> PipelineError {
     PipelineError::new(FailureKind::Cancelled, "Cancelled")
@@ -345,8 +350,8 @@ pub(crate) fn is_decode_error_line(line: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Run ffmpeg with `-nostdin -hide_banner -nostats -loglevel error -progress pipe:1 -y`
-/// before `job.args`. Cancellation kills the child and returns `Cancelled`.
+/// Run ffmpeg with `-nostdin -hide_banner -nostats -loglevel error -progress pipe:1 -y
+/// -max_alloc` ([`MAX_ALLOC_BYTES`]) before `job.args`. Cancellation kills the child and returns `Cancelled`.
 pub(crate) async fn run_ffmpeg(
     tools: &MediaTools,
     job: FfmpegJob,
@@ -359,6 +364,7 @@ pub(crate) async fn run_ffmpeg(
     let mut cmd = Command::new(&tools.ffmpeg);
     cmd.args([
         "-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-y",
+        "-max_alloc", MAX_ALLOC_BYTES,
     ])
     .args(&job.args)
     .stdin(Stdio::null())

@@ -34,8 +34,9 @@ use std::path::Path;
 /// through a retag that can't add them.
 pub const TAG_FORMAT_VERSION: u32 = 1;
 
-/// A `moov` larger than this isn't edited (real ones are well under 20 MB, cover included).
-const MAX_MOOV: u64 = 128 * 1024 * 1024;
+/// A `moov` larger than this isn't edited. Most are well under 20 MB, cover included, but
+/// its sample tables grow with length: a 265-hour box set has a 164 MB one.
+const MAX_MOOV: u64 = 512 * 1024 * 1024;
 
 /// What identifies a book in its file. `id` is the product id LibriSync stores it under.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -711,6 +712,23 @@ mod tests {
             assert_eq!(read(&path).id.as_deref(), Some("B00I2VWW5U"));
             assert!(std::fs::read_dir(dir.path()).unwrap().count() == 1, "no temp file left");
         }
+    }
+
+    /// A very long book's sample tables make its `moov` far bigger than usual; a 265-hour
+    /// one (164 MB) was left without identity tags.
+    #[test]
+    fn a_very_long_books_moov_is_still_tagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.m4b");
+        // Padding stands in for the sample tables.
+        let padding = atom(b"free", &vec![0; 170 * 1024 * 1024]);
+        let ftyp = atom(b"ftyp", b"M4B \0\0\0\0M4B mp42isom");
+        let moov = atom(b"moov", &[atom(b"mvhd", &[1; 100]), padding].concat());
+        std::fs::write(&path, [ftyp, moov, atom(b"mdat", &[0x55; 16])].concat()).unwrap();
+
+        rewrite_m4b(&path, &tags(), true).unwrap();
+
+        assert_eq!(read(&path).id.as_deref(), Some("B00I2VWW5U"));
     }
 
     /// Review finding 1: appending after a box that runs to the end of the file, or after

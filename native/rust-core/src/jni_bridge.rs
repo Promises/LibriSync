@@ -246,7 +246,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeLogFro
 /// ```json
 /// {
 ///   "locale_code": "us",
-///   "device_serial": "1234-5678-9012"
+///   "device_serial": "0123456789abcdefabcd"
 /// }
 /// ```
 ///
@@ -257,6 +257,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeLogFro
 ///   "data": {
 ///     "authorization_url": "https://...",
 ///     "pkce_verifier": "...",
+///     "device_serial": "0123456789abcdefabcd",
 ///     "state": "..."
 ///   }
 /// }
@@ -336,6 +337,39 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
         .into_raw()
 }
 
+/// Build the cookies for this WebView session. Kotlin installs them on the
+/// returned domain without ever passing their values through JavaScript.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSignInCookies(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    #[derive(Deserialize)]
+    struct Params {
+        locale_code: String,
+        device_serial: String,
+        device_profile: crate::api::auth::DeviceProfile,
+    }
+
+    let params = jstring_to_string(&mut env, params_json);
+    let response = catch_panic(move || {
+        result_to_json(params.and_then(|json| {
+            let params: Params = serde_json::from_str(&json)?;
+            let locale = crate::api::auth::Locale::from_country_code(&params.locale_code)
+                .ok_or_else(|| crate::LibationError::InvalidInput("Invalid locale".into()))?;
+            crate::api::signin_cookies::build(
+                &locale,
+                &params.device_serial,
+                &params.device_profile,
+            )
+        }))
+    });
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Parse OAuth callback URL to extract authorization code
 ///
 /// # Arguments (JSON string)
@@ -398,7 +432,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeParseO
 /// {
 ///   "locale_code": "us",
 ///   "authorization_code": "ABC123...",
-///   "device_serial": "1234-5678-9012",
+///   "device_serial": "0123456789abcdefabcd",
 ///   "pkce_verifier": "..."
 /// }
 /// ```
@@ -439,9 +473,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
             authorization_code: String,
             device_serial: String,
             pkce_verifier: String,
-            /// Real values from `android.os.Build`, so registration describes the handset
-            /// this is actually running on rather than an emulator. Optional: an older
-            /// caller that omits it falls back to the default profile.
+            /// Handset details from `android.os.Build`, also used for sign-in cookies.
+            /// Older callers may omit them and use the default Android profile.
             #[serde(default)]
             device_profile: Option<crate::api::auth::DeviceProfile>,
         }
@@ -496,7 +529,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
 /// {
 ///   "locale_code": "us",
 ///   "refresh_token": "...",
-///   "device_serial": "1234-5678-9012"
+///   "device_serial": "0123456789abcdefabcd"
 /// }
 /// ```
 ///

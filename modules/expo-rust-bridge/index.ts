@@ -58,7 +58,7 @@ export interface TokenResponse {
 export interface BearerTokenInfo {
   access_token: string;
   refresh_token: string;
-  expires_in: string; // String because API returns "3600" as string
+  expires_in: string; // Seconds, normalized to a string by the registration parser.
 }
 
 /**
@@ -78,8 +78,8 @@ export interface Cookie {
   Path: string;
   Domain: string;
   Expires: string;
-  IsSecure: boolean;
-  IsHttpOnly: boolean;
+  Secure: string;
+  HttpOnly: string;
 }
 
 /**
@@ -730,14 +730,16 @@ export interface ExpoRustBridgeModule {
    *
    * @example
    * ```typescript
-   * const result = ExpoRustBridge.generateOAuthUrl('us', deviceSerial);
-   * if (result.success) {
-   *   const { url, pkce_verifier } = result.data;
-   *   // Open URL in WebView
-   * }
+   * const flow = unwrapResult(ExpoRustBridge.generateOAuthUrl('us', ''));
+   * // After the blank incognito WebView loads, prepare it before navigation.
+   * await prepareSignIn('us', flow.device_serial);
+   * // Navigate to flow.authorization_url. Keep flow.pkce_verifier in memory.
    * ```
    */
   generateOAuthUrl(localeCode: string, deviceSerial: string): RustResponse<OAuthUrlData>;
+
+  /** Install this Android registration's cookies in the WebView cookie store. */
+  prepareSignIn(localeCode: string, deviceSerial: string): Promise<RustResponse<boolean>>;
 
   /**
    * Parse OAuth callback URL to extract authorization code.
@@ -1695,8 +1697,10 @@ interface OAuthFlowData {
  *
  * @example
  * ```typescript
- * const flowData = await initiateOAuth('us');
- * // Open flowData.url in WebView
+ * const flowData = initiateOAuth('us');
+ * // Once the incognito WebView has loaded a blank page:
+ * await prepareSignIn('us', flowData.deviceSerial);
+ * // Navigate the same WebView to flowData.url
  * // Store flowData.pkceVerifier and flowData.deviceSerial for callback
  * ```
  */
@@ -1704,12 +1708,8 @@ function initiateOAuth(
   localeCode: string,
   deviceSerial?: string
 ): OAuthFlowData {
-  console.log('[ExpoRustBridge] initiateOAuth called with locale:', localeCode);
-  console.log('[ExpoRustBridge] Calling NativeModule.generateOAuthUrl...');
   const response = NativeModule!.generateOAuthUrl(localeCode, deviceSerial ?? '');
-
   const data = unwrapResult(response);
-  console.log('[ExpoRustBridge] OAuth data unwrapped successfully');
 
   return {
     url: data.authorization_url,
@@ -1720,13 +1720,29 @@ function initiateOAuth(
 }
 
 /**
- * Complete OAuth authentication flow after receiving callback.
+ * Install the Android sign-in cookies after clearing any previous WebView session
+ * and before navigating to the URL from initiateOAuth. Cookie values stay native.
+ */
+async function prepareSignIn(localeCode: string, deviceSerial: string): Promise<void> {
+  unwrapResult(await NativeModule!.prepareSignIn(localeCode, deviceSerial));
+}
+
+/** Match only the selected marketplace's HTTPS redirect and its top-level query. */
+function isAudibleSignInCallback(url: string, domain: string): boolean {
+  const callback = `https://www.${domain}/ap/maplanding?`;
+  if (!url.startsWith(callback)) return false;
+  const query = url.slice(callback.length).split('#', 1)[0];
+  return /(^|&)(openid\.oa2\.authorization_code|code|error)=/.test(query);
+}
+
+/**
+ * Complete OAuth authentication after isAudibleSignInCallback matches a navigation.
  *
  * @param callbackUrl - Callback URL from OAuth redirect
  * @param localeCode - Audible locale
  * @param deviceSerial - Device serial from initiateOAuth
  * @param pkceVerifier - PKCE verifier from initiateOAuth
- * @returns Access and refresh tokens
+ * @returns The registered device, customer details, cookies and credentials
  * @throws {RustBridgeError} If authentication fails
  *
  * @example
@@ -1737,7 +1753,7 @@ function initiateOAuth(
  *   flowData.deviceSerial,
  *   flowData.pkceVerifier
  * );
- * // Store tokens.access_token and tokens.refresh_token
+ * // Store tokens.bearer and tokens.device_info with the account
  * ```
  */
 async function completeOAuthFlow(
@@ -1746,16 +1762,9 @@ async function completeOAuthFlow(
   deviceSerial: string,
   pkceVerifier: string
 ): Promise<RegistrationResponse> {
-  console.log('[ExpoRustBridge] completeOAuthFlow called');
-
-  // Parse callback URL
-  console.log('[ExpoRustBridge] Parsing callback URL...');
   const parseResponse = NativeModule!.parseOAuthCallback(callbackUrl);
-
   const { authorization_code } = unwrapResult(parseResponse);
-  console.log('[ExpoRustBridge] Authorization code parsed');
 
-  // Exchange authorization code for tokens
   const tokenResponse = await NativeModule!.exchangeAuthCode(
     localeCode,
     authorization_code,
@@ -1763,10 +1772,41 @@ async function completeOAuthFlow(
     pkceVerifier
   );
 
-  const tokens = unwrapResult(tokenResponse);
-  console.log('[ExpoRustBridge] Token exchange completed');
+  return unwrapResult(tokenResponse);
+}
 
-  return tokens;
+/**
+ * Build a new Audible account from the device and credentials Amazon returned.
+ * Keep this in sync with api::device_code::account_from_registration in Rust.
+ */
+function audibleAccountFromRegistration(tokens: RegistrationResponse, locale: Locale): Account {
+  const { bearer, mac_dms, customer_info, device_info } = tokens;
+  const customerName = customer_info.name?.trim()
+    || customer_info.given_name?.trim()
+    || 'Audible Account';
+  const expiresAt = new Date(Date.now() + parseInt(bearer.expires_in, 10) * 1000);
+
+  return {
+    account_id: `${customer_info.user_id}:${locale.country_code}`,
+    account_name: `${customerName} (${locale.country_code.toUpperCase()})`,
+    library_scan: true,
+    decrypt_key: '',
+    locale,
+    identity: {
+      access_token: { token: bearer.access_token, expires_at: expiresAt.toISOString() },
+      refresh_token: bearer.refresh_token,
+      device_private_key: mac_dms.device_private_key,
+      adp_token: mac_dms.adp_token,
+      cookies: Object.fromEntries(tokens.website_cookies.map(cookie => [cookie.Name, cookie.Value])),
+      device_serial_number: device_info.device_serial_number,
+      device_type: device_info.device_type,
+      device_name: device_info.device_name,
+      amazon_account_id: customer_info.user_id,
+      store_authentication_cookie: tokens.store_authentication_cookie.cookie,
+      locale,
+      customer_info,
+    },
+  };
 }
 
 /**
@@ -3710,7 +3750,10 @@ export type { OAuthFlowData };
 export {
   ExpoRustBridge,
   initiateOAuth,
+  prepareSignIn,
+  isAudibleSignInCallback,
   completeOAuthFlow,
+  audibleAccountFromRegistration,
   refreshToken,
   getActivationBytes,
   initializeDatabase,

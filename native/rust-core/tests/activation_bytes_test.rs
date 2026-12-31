@@ -21,13 +21,13 @@ fn test_activation_bytes_endpoint_url() {
 
     // Construct expected endpoint URL
     let expected_url = format!(
-        "https://www.{}/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone",
+        "https://www.{}/license/token?action=register&player_manuf=Audible,Android&player_model=Android",
         locale.domain
     );
 
     assert_eq!(
         expected_url,
-        "https://www.audible.com/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone"
+        "https://www.audible.com/license/token?action=register&player_manuf=Audible,Android&player_model=Android"
     );
 
     println!("✅ Activation bytes endpoint URL: {}", expected_url);
@@ -44,7 +44,7 @@ fn test_activation_bytes_for_different_locales() {
 
     for (locale, expected_domain) in locales {
         let url = format!(
-            "https://www.{}/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone",
+            "https://www.{}/license/token?action=register&player_manuf=Audible,Android&player_model=Android",
             locale.domain
         );
         assert!(url.contains(expected_domain));
@@ -165,7 +165,7 @@ fn test_activation_bytes_flow_preparation() {
 
     // Build request details
     let endpoint_url = format!(
-        "https://www.{}/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone",
+        "https://www.{}/license/token?action=register&player_manuf=Audible,Android&player_model=Android",
         identity.locale.domain
     );
     println!("Endpoint: {}", endpoint_url);
@@ -270,7 +270,7 @@ fn test_complete_activation_bytes_workflow() {
     // Step 5: Prepare activation bytes request
     println!("📡 Step 5: Prepare activation bytes request");
     let endpoint = format!(
-        "https://www.{}/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone",
+        "https://www.{}/license/token?action=register&player_manuf=Audible,Android&player_model=Android",
         identity.locale.domain
     );
     println!("   Endpoint: {}", endpoint);

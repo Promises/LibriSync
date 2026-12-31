@@ -1,14 +1,6 @@
 /**
- * Warns that one or more Audible accounts are registered with a device profile
- * Audible no longer grants download licences to (see isLegacyAudibleRegistration).
- * Their downloads fall back to the legacy AAX path where Audible allows it — far
- * larger files, so slower — and fail where it doesn't. Shown on the Library list,
- * dismissible permanently. The Accounts tab
- * instead marks each affected account with a warning icon that opens the same
- * explanation (showLegacyAccountInfo).
- *
- * Visibility is decided by the parent (via hasLegacyAudibleAccounts); this
- * component only renders the banner.
+ * The Library offers a dismissible reminder to update older Audible registrations.
+ * Accounts uses the same explanation for each affected account.
  */
 import React from 'react';
 import { View, Text, TouchableOpacity, Alert } from 'react-native';
@@ -23,20 +15,14 @@ interface Props {
   onDismiss?: () => void;
 }
 
-const INFO_TITLE = 'Why to sign in again';
+const INFO_TITLE = 'Update your Audible sign-in';
 const INFO_BODY =
-  "One or more of your Audible accounts were signed in before an app update that " +
-  "changed how the app registers with Audible.\n\n" +
-  "Audible now refuses downloads to the old registration. Where it can, the app " +
-  "falls back to a slower legacy method, but some books can't be downloaded that " +
-  "way at all.\n\n" +
-  "To fix it: open the Accounts tab, select the affected Audible account, tap Sign In " +
-  "Again, and sign in with the same Amazon login. The account keeps its library, " +
-  "downloaded books, and the other marketplaces it reads; only the registration is " +
-  "replaced. The old registration stays listed on your Amazon account; you can remove " +
-  "it on your store's Amazon site (e.g. amazon.com) under Devices.\n\n" +
-  "Don't sign out and back in instead: signing out removes the account, so its other " +
-  "marketplaces would have to be checked and ticked again.";
+  "LibriSync now registers with Audible as an Android phone. Your existing accounts " +
+  "keep their original registration until you sign in again.\n\n" +
+  "In Accounts, select each marked Audible account, tap Sign In Again and use the " +
+  "same Amazon login. This keeps your library, downloads and selected marketplaces. " +
+  "Signing out first would remove the account and its settings.\n\n" +
+  "The old registration stays on your Amazon account. You can remove it under Devices.";
 
 /**
  * The shared explanation, used by this banner and the per-account warning badge.
@@ -64,12 +50,12 @@ export default function LegacyAccountBanner({ dismissible = false, onDismiss }: 
     <View style={styles.container}>
       <Ionicons name="warning" size={20} color={colors.warning} style={styles.leadIcon} />
       <Text style={styles.message}>
-        Some Audible accounts need to be signed in again for downloads to work.
+        Sign in again to register your Audible accounts as Android phones.
       </Text>
       <TouchableOpacity
         onPress={() => showLegacyAccountInfo()}
         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-        accessibilityLabel="Why to sign in again"
+        accessibilityLabel={INFO_TITLE}
         style={styles.iconButton}
       >
         <Ionicons name="information-circle-outline" size={22} color={colors.accent} />

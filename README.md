@@ -73,6 +73,13 @@ if unsure. GitHub builds check for updates themselves.
 
 LibriSync is and always will be free and open source here on GitHub.
 
+### Updating an Audible account
+
+New sign-ins register LibriSync as an Android phone. To update an existing account,
+open **Accounts**, select the marked account and tap **Sign In Again**. Use the same
+Amazon login to keep your library, downloads and selected marketplaces.
+[How device registration works](AUDIBLE_DEVICE_REGISTRATION.md)
+
 ---
 
 ## LibriSync Server

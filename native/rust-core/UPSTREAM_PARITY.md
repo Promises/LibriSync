@@ -20,6 +20,10 @@ say "server: pending pin bump" are done here and on the server's uncommitted bra
 Next time: `git -C references/Libation log --no-merges 449fcc0a..origin/master` (and the
 same from `33be801` in AudibleApi) is the new range. Triage only that.
 
+**Later change** — The registration entries below describe the December 11 audit.
+The core now uses [Android registration](../../AUDIBLE_DEVICE_REGISTRATION.md)
+for both browser and device-code sign-in.
+
 ## Status meanings
 
 - **N/A** — doesn't apply to our architecture: desktop UI, .NET/EF/Serilog plumbing,

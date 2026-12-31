@@ -23,43 +23,20 @@ import { isDemoAccount } from '../demo/demoMode';
 import { runReconcile } from '../reconcile';
 import { pickDirectoryUri } from '../../utils/pickDirectory';
 
-/**
- * The iPhone device type the app registers as since v0.0.30. Audible throttles
- * licence requests from the old Android device type, so downloads for accounts
- * registered before the fix fall back to the slower legacy AAX path.
- *
- * Must match OAuthConfig::default().device_type in native/rust-core/src/api/auth.rs.
- * If registration ever switches device type, change this too — otherwise every
- * fresh sign-in is flagged as a legacy registration.
- */
-export const AUDIBLE_IPHONE_DEVICE_TYPE = 'A2CZJZGLK2JJVM';
+// Keep these in sync with ANDROID_DEVICE_TYPE and generate_device_serial in auth.rs.
+// The old Android profile used a different serial format but the same device type.
+const AUDIBLE_ANDROID_DEVICE_TYPE = 'A10KISP2GWF0E4';
+const CURRENT_PROFILE_SERIAL = /^[0-9a-fA-F]{20}$/;
 
 /**
- * The serial format of the current iPhone registration profile: 40 ASCII letters
- * and digits. Registrations from before it used 32 uppercase hex characters, and
- * since ~2026-10-21 Audible denies them download licences.
- *
- * Must match DEVICE_SERIAL_LEN / generate_device_serial in
- * native/rust-core/src/api/auth.rs, for the same reason as the device type above.
- */
-const CURRENT_PROFILE_SERIAL = /^[A-Za-z0-9]{40}$/;
-
-/**
- * True for an Audible account registered with a profile Audible no longer grants
- * licences to, so it needs signing out and back in:
- *
- * - the Android device type, or no device_type at all (before v0.0.30);
- * - the iPhone device type with the old serial and version profile (before the
- *   2026-10 profile update). Only the serial is stored, so it stands in for the
- *   whole profile; both changed in the same release.
- *
- * Non-Audible and demo accounts are never flagged.
+ * A sign-in replaces the device registration. Never relabel a stored identity
+ * in place, as its keys and tokens belong to the original device.
  */
 export function isLegacyAudibleRegistration(account: Account): boolean {
   if (accountProvider(account) !== 'audible') return false;
   const deviceType = account.identity?.device_type;
   if (deviceType === 'DEMO') return false;
-  if (deviceType !== AUDIBLE_IPHONE_DEVICE_TYPE) return true;
+  if (deviceType !== AUDIBLE_ANDROID_DEVICE_TYPE) return true;
   return !CURRENT_PROFILE_SERIAL.test(account.identity?.device_serial_number ?? '');
 }
 

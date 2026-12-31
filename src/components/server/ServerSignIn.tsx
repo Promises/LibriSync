@@ -373,7 +373,7 @@ function ExternalBrowserFlow({ provider, defaultLocale, onAdded }: ServerSignInP
         style={[styles.input, styles.multiline]}
         value={responseUrl}
         onChangeText={setResponseUrl}
-        placeholder="https://www.amazon…/ap/maplanding?openid.oa2.authorization_code=…"
+        placeholder="https://www.audible…/ap/maplanding?openid.oa2.authorization_code=…"
         placeholderTextColor={colors.textSecondary}
         autoCapitalize="none"
         autoCorrect={false}

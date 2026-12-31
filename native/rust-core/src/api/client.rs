@@ -92,7 +92,7 @@
 //!                                   "ca", "fr", "de", "in", "it", "co.jp", "es"];
 //! ```
 
-use crate::api::auth::{Account, Locale};
+use crate::api::auth::{Account, Locale, ANDROID_APP_VERSION, ANDROID_DEVICE_TYPE};
 use crate::error::{LibationError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
@@ -222,17 +222,6 @@ pub struct ClientConfig {
     pub user_agent: String,
     pub enable_cookies: bool,
 }
-
-/// `x-device-type-id`: the *Android* device type (`A10KISP2GWF0E4`). This is **not** the
-/// device type LibriSync registers as: registration is the iPhone type `A2CZJZGLK2JJVM`
-/// (app 4.60, see api::auth). The header was added when we registered as Android and was
-/// never updated when registration moved to iPhone — the known inconsistency described in
-/// CLAUDE.md ("Known Audible inconsistency"). Licences were verified working in this state,
-/// so it is left alone rather than changed blind.
-const DEVICE_TYPE_ID: &str = "A10KISP2GWF0E4";
-
-/// `x-adp-sw`: the app build number the official client reports.
-const APP_BUILD_NUMBER: &str = "2090263407";
 
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -1213,10 +1202,12 @@ impl AudibleClient {
                 );
             }
 
-            // Device identity. We register as this device type and then, until now,
-            // never presented it on a single request.
-            headers.insert("x-device-type-id", HeaderValue::from_static(DEVICE_TYPE_ID));
-            headers.insert("x-adp-sw", HeaderValue::from_static(APP_BUILD_NUMBER));
+            // Keep the Android device type and app build consistent with registration.
+            headers.insert(
+                "x-device-type-id",
+                HeaderValue::from_static(ANDROID_DEVICE_TYPE),
+            );
+            headers.insert("x-adp-sw", HeaderValue::from_static(ANDROID_APP_VERSION));
 
             // `session-id` ties the request to the Amazon session the account was
             // registered through. The official app sends it on every API call; we are

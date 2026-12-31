@@ -27,6 +27,8 @@ The Expo Rust Bridge enables React Native to call Rust functions for:
 import ExpoRustBridge from '../modules/expo-rust-bridge';
 import {
   initiateOAuth,
+  prepareSignIn,
+  isAudibleSignInCallback,
   completeOAuthFlow,
   RustBridgeError,
 } from '../modules/expo-rust-bridge';
@@ -42,18 +44,24 @@ console.log('Bridge status:', result);
 ### Authenticate with Audible
 
 ```typescript
-// Start OAuth flow
+// Run once after the blank incognito WebView has loaded.
 const flowData = initiateOAuth('us');
-// Open flowData.url in WebView
+await prepareSignIn('us', flowData.deviceSerial);
+// Navigate the same WebView to flowData.url.
 
-// Complete OAuth after callback
-const tokens = await completeOAuthFlow(
-  callbackUrl,
-  'us',
-  flowData.deviceSerial,
-  flowData.pkceVerifier
-);
+// On the first matching redirect, stop navigation and exchange the code.
+if (isAudibleSignInCallback(callbackUrl, 'audible.com')) {
+  const registration = await completeOAuthFlow(
+    callbackUrl,
+    'us',
+    flowData.deviceSerial,
+    flowData.pkceVerifier
+  );
+}
 ```
+
+See [LoginScreen](../../src/screens/LoginScreen.tsx) for cancellation and duplicate
+callbacks, and [the usage guide](USAGE.md#authentication-flow) for account storage.
 
 ## Type Definitions
 
@@ -94,8 +102,11 @@ try {
 
 High-level helper functions for common operations:
 
-- `initiateOAuth()`: Start OAuth flow
-- `completeOAuthFlow()`: Complete OAuth authentication
+- `initiateOAuth()` creates the Android serial, verifier and sign-in URL
+- `prepareSignIn()` installs the WebView cookies for the selected marketplace
+- `isAudibleSignInCallback()` checks the redirect before exchanging the code
+- `completeOAuthFlow()` registers the Android device
+- `audibleAccountFromRegistration()` builds an account from the registration
 - `refreshToken()`: Refresh expired access token
 - `getActivationBytes()`: Get DRM decryption key
 - `initializeDatabase()`: Set up SQLite database

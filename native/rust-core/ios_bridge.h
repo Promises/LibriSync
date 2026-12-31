@@ -42,11 +42,18 @@ extern "C" {
  * Generate OAuth authorization URL for Audible login
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
- * @param device_serial 32-character hex device serial
- * @return JSON string with authorization_url, pkce_verifier, and state
+ * @param device_serial 20-character hex Android serial or "" to generate one
+ * @return JSON string with authorization_url, pkce_verifier, state, and device_serial
  *         Caller must free with rust_free_string()
  */
 char* rust_generate_oauth_url(const char* locale_code, const char* device_serial);
+
+/**
+ * Prepare the Android sign-in cookies for the serial from rust_generate_oauth_url.
+ * Set frc and map-md (map_md) on /ap and sid on / of the returned Amazon domain.
+ * Caller must free the JSON with rust_free_string().
+ */
+char* rust_sign_in_cookies(const char* locale_code, const char* device_serial);
 
 /**
  * Parse OAuth callback URL to extract authorization code
@@ -62,9 +69,9 @@ char* rust_parse_oauth_callback(const char* callback_url);
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
  * @param auth_code Authorization code from OAuth callback
- * @param device_serial 32-character hex device serial
+ * @param device_serial Serial returned by rust_generate_oauth_url
  * @param pkce_verifier PKCE verifier string from initial auth request
- * @return JSON string with access_token, refresh_token, expires_in, token_type
+ * @return JSON string with bearer tokens, device credentials, cookies and customer info
  *         Caller must free with rust_free_string()
  */
 char* rust_exchange_auth_code(
@@ -79,7 +86,7 @@ char* rust_exchange_auth_code(
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
  * @param refresh_token Refresh token from previous authentication
- * @param device_serial 32-character hex device serial
+ * @param device_serial Original serial for this registration
  * @return JSON string with access_token, refresh_token, expires_in, token_type
  *         Caller must free with rust_free_string()
  */

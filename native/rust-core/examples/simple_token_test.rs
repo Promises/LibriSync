@@ -1,30 +1,30 @@
-//! Simple token exchange test using /auth/token instead of /auth/register
+//! Test an Android token refresh with a local account saved by the API probe.
+//!
+//! Run `cargo run --example simple_token_test -- account.json`. This checks the
+//! response without printing tokens or modifying the account file. Use the
+//! `oauth_test` example for the initial browser sign-in.
 
-use std::collections::HashMap;
+use rust_core::api::auth::{refresh_access_token, Account};
 
 #[tokio::main]
-async fn main() {
-    let auth_code = "ANuhgzTLXnxSgnGjpAOhTieN";
-    let device_serial = "test123";
-    let code_verifier = "test_verifier";
-
-    let client_id = format!("device:{}#A2CZJZGLK2JJVM", device_serial);
-
-    let mut form_data = HashMap::new();
-    form_data.insert("grant_type", "authorization_code");
-    form_data.insert("code", auth_code);
-    form_data.insert("client_id", &client_id);
-    form_data.insert("code_verifier", code_verifier);
-    form_data.insert("redirect_uri", "https://www.amazon.com/ap/maplanding");
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post("https://api.amazon.com/auth/token")
-        .form(&form_data)
-        .send()
-        .await
-        .unwrap();
-
-    println!("Status: {}", response.status());
-    println!("Response: {}", response.text().await.unwrap());
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args_os()
+        .nth(1)
+        .ok_or("expected an account path")?;
+    let account: Account = serde_json::from_slice(&std::fs::read(path)?)?;
+    let identity = account.identity.ok_or("account is missing its identity")?;
+    let token = refresh_access_token(
+        &identity.locale,
+        &identity.refresh_token,
+        &identity.device_serial_number,
+    )
+    .await?;
+    if token.access_token.is_empty() {
+        return Err("Amazon returned an empty access token".into());
+    }
+    println!(
+        "Access token received, valid for {} seconds.",
+        token.expires_in
+    );
+    Ok(())
 }

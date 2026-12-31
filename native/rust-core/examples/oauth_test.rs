@@ -11,8 +11,8 @@
 //! ```
 
 use rust_core::api::auth::{
-    exchange_authorization_code, generate_authorization_url, parse_authorization_callback, Locale,
-    OAuthState, PkceChallenge,
+    exchange_authorization_code, generate_authorization_url, generate_device_serial,
+    parse_authorization_callback, Locale, OAuthState, PkceChallenge,
 };
 use std::io::{self, Write};
 
@@ -21,11 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n🔐 Audible OAuth Authentication Test Tool\n");
 
     // Step 1: Generate device serial
-    let device_serial = uuid::Uuid::new_v4()
-        .to_string()
-        .replace("-", "")
-        .to_uppercase();
-
+    let device_serial = generate_device_serial();
     println!("📱 Generated device serial\n");
 
     // Step 2: Select locale
@@ -119,12 +115,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     println!("Expires In: {} seconds", tokens.bearer.expires_in);
                     println!("{}", "=".repeat(80));
-                    println!("\n✨ You can now use these tokens to access your Audible library!");
+                    println!("Registered device type: {}", tokens.device_info.device_type);
                 }
                 Err(e) => {
                     println!("\n❌ Token Exchange Failed!");
                     println!("Error: {:?}\n", e);
-                    println!("This is the issue we need to fix.");
                 }
             }
         }
@@ -133,7 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Error: {:?}\n", e);
             println!("Expected format:");
             println!(
-                "  https://www.amazon.com/ap/maplanding?...&openid.oa2.authorization_code=XXXXX"
+                "  https://www.{}/ap/maplanding?...&openid.oa2.authorization_code=XXXXX",
+                locale.domain
             );
         }
     }

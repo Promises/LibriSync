@@ -43,14 +43,14 @@ Generate OAuth authorization URL with PKCE for Audible login.
 
 **JNI Signature:**
 ```kotlin
-external fun generateOAuthUrl(paramsJson: String): String
+external fun nativeGenerateOAuthUrl(paramsJson: String): String
 ```
 
 **Input JSON:**
 ```json
 {
   "locale_code": "us",
-  "device_serial": "1234-5678-9012"
+  "device_serial": ""
 }
 ```
 
@@ -60,13 +60,24 @@ external fun generateOAuthUrl(paramsJson: String): String
   "success": true,
   "data": {
     "authorization_url": "https://www.amazon.com/ap/signin?...",
+    "device_serial": "0123456789abcdefabcd",
     "pkce_verifier": "base64_encoded_verifier",
     "state": "uuid_state_value"
   }
 }
 ```
 
-**Supported Locales:** `us`, `uk`, `de`, `fr`, `ca`, `au`, `it`, `es`, `in`, `jp`
+An empty `device_serial` generates a fresh Android installation serial.
+Use the returned value for the following calls. Supported locales are `us`,
+`uk`, `de`, `fr`, `ca`, `au`, `it`, `es`, `in`, `jp` and `br`.
+
+#### Preparing the WebView
+
+After the blank incognito WebView loads, Expo's `prepareSignIn` passes
+`locale_code`, `device_serial` and `device_profile` to `nativeSignInCookies`.
+Kotlin installs the returned `frc`, `map_md` (as `map-md`) and `sid` cookies on
+the returned `domain`. Wait for `prepareSignIn` to finish before opening
+`authorization_url` in that WebView.
 
 ---
 
@@ -75,13 +86,13 @@ Parse OAuth callback URL to extract authorization code.
 
 **JNI Signature:**
 ```kotlin
-external fun parseOAuthCallback(paramsJson: String): String
+external fun nativeParseOAuthCallback(paramsJson: String): String
 ```
 
 **Input JSON:**
 ```json
 {
-  "callback_url": "https://localhost/callback?openid.oa2.authorization_code=ABC123..."
+  "callback_url": "https://www.audible.com/ap/maplanding?openid.oa2.authorization_code=ABC123..."
 }
 ```
 
@@ -98,11 +109,13 @@ external fun parseOAuthCallback(paramsJson: String): String
 ---
 
 #### 3. `exchangeAuthCode`
-Exchange authorization code for access and refresh tokens.
+Register the same Android device that opened the login page. The Expo module
+supplies the same `device_profile` here as for cookie preparation. Omitting it
+uses the Rust default profile.
 
 **JNI Signature:**
 ```kotlin
-external fun exchangeAuthCode(paramsJson: String): String
+external fun nativeExchangeAuthCode(paramsJson: String): String
 ```
 
 **Input JSON:**
@@ -110,7 +123,7 @@ external fun exchangeAuthCode(paramsJson: String): String
 {
   "locale_code": "us",
   "authorization_code": "ABC123...",
-  "device_serial": "1234-5678-9012",
+  "device_serial": "0123456789abcdefabcd",
   "pkce_verifier": "base64_encoded_verifier"
 }
 ```
@@ -120,10 +133,19 @@ external fun exchangeAuthCode(paramsJson: String): String
 {
   "success": true,
   "data": {
-    "access_token": "...",
-    "refresh_token": "...",
-    "expires_in": 3600,
-    "token_type": "Bearer"
+    "bearer": {"access_token": "...", "refresh_token": "...", "expires_in": "3600"},
+    "mac_dms": {"device_private_key": "...", "adp_token": "..."},
+    "device_info": {
+      "device_serial_number": "0123456789abcdefabcd",
+      "device_type": "A10KISP2GWF0E4",
+      "device_name": "Audible for Android"
+    },
+    "customer_info": {
+      "user_id": "...", "account_pool": "Amazon", "name": "...",
+      "given_name": "...", "home_region": "NA"
+    },
+    "website_cookies": [],
+    "store_authentication_cookie": {"cookie": ""}
   }
 }
 ```
@@ -135,7 +157,7 @@ Refresh expired access token using refresh token.
 
 **JNI Signature:**
 ```kotlin
-external fun refreshAccessToken(paramsJson: String): String
+external fun nativeRefreshAccessToken(paramsJson: String): String
 ```
 
 **Input JSON:**
@@ -143,7 +165,7 @@ external fun refreshAccessToken(paramsJson: String): String
 {
   "locale_code": "us",
   "refresh_token": "...",
-  "device_serial": "1234-5678-9012"
+  "device_serial": "0123456789abcdefabcd"
 }
 ```
 
@@ -484,92 +506,14 @@ All I/O operations (network, database, file system) are handled asynchronously u
 - Rust async operations run on Tokio's thread pool
 - Long-running operations should be called from background threads in Kotlin
 
-## Example Kotlin Implementation
+## Kotlin and React Native integration
 
-```kotlin
-package expo.modules.rustbridge
-
-import expo.modules.kotlin.modules.Module
-import expo.modules.kotlin.modules.ModuleDefinition
-import org.json.JSONObject
-
-class ExpoRustBridgeModule : Module() {
-  override fun definition() = ModuleDefinition {
-    Name("ExpoRustBridge")
-
-    Function("generateOAuthUrl") { localeCode: String, deviceSerial: String ->
-      val params = JSONObject()
-        .put("locale_code", localeCode)
-        .put("device_serial", deviceSerial)
-
-      val result = generateOAuthUrl(params.toString())
-      return@Function JSONObject(result)
-    }
-
-    Function("exchangeAuthCode") {
-      localeCode: String,
-      authCode: String,
-      deviceSerial: String,
-      pkceVerifier: String
-    ->
-      val params = JSONObject()
-        .put("locale_code", localeCode)
-        .put("authorization_code", authCode)
-        .put("device_serial", deviceSerial)
-        .put("pkce_verifier", pkceVerifier)
-
-      val result = exchangeAuthCode(params.toString())
-      return@Function JSONObject(result)
-    }
-
-    // ... more functions
-  }
-
-  companion object {
-    init {
-      System.loadLibrary("rust_core")
-    }
-  }
-
-  // Native method declarations
-  private external fun generateOAuthUrl(paramsJson: String): String
-  private external fun exchangeAuthCode(paramsJson: String): String
-  // ... more declarations
-}
-```
-
-## Example React Native Usage
-
-```typescript
-import ExpoRustBridge from './modules/expo-rust-bridge';
-
-// Generate OAuth URL
-const { data } = await ExpoRustBridge.generateOAuthUrl('us', '1234-5678-9012');
-console.log('Auth URL:', data.authorization_url);
-console.log('PKCE Verifier:', data.pkce_verifier);
-
-// Exchange auth code for tokens
-const tokenResponse = await ExpoRustBridge.exchangeAuthCode(
-  'us',
-  authCode,
-  deviceSerial,
-  pkceVerifier
-);
-console.log('Access Token:', tokenResponse.data.access_token);
-
-// Sync library
-const syncResult = await ExpoRustBridge.syncLibrary(
-  dbPath,
-  JSON.stringify(account)
-);
-console.log('Books added:', syncResult.data.books_added);
-console.log('Books updated:', syncResult.data.books_updated);
-
-// Get books with pagination
-const booksResult = await ExpoRustBridge.getBooks(dbPath, 0, 50);
-console.log('Total books:', booksResult.data.total_count);
-console.log('Books:', booksResult.data.books);
-```
+See [ExpoRustBridgeModule.kt](../../modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/ExpoRustBridgeModule.kt)
+for the JNI calls and the Android cookie store. The
+[bridge examples](../../modules/expo-rust-bridge/USAGE.md#authentication-flow)
+use `initiateOAuth`, `prepareSignIn`, `completeOAuthFlow` and
+`audibleAccountFromRegistration` in order. [LoginScreen](../../src/screens/LoginScreen.tsx)
+checks the redirect against the selected marketplace and handles retries.
 
 ## Testing
 

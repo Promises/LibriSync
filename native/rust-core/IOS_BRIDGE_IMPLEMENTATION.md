@@ -20,7 +20,8 @@ Main C FFI bridge implementation with all exported functions.
 **Functions Implemented:**
 
 #### Authentication Functions
-- `rust_generate_oauth_url()` - Generate OAuth authorization URL with PKCE
+- `rust_generate_oauth_url()` - Generate an authorization URL with PKCE and an Android serial
+- `rust_sign_in_cookies()` - Prepare the Android sign-in cookies for this store and serial
 - `rust_parse_oauth_callback()` - Parse OAuth callback URL for auth code
 - `rust_exchange_auth_code()` - Exchange auth code for access/refresh tokens
 - `rust_refresh_access_token()` - Refresh expired access token
@@ -288,10 +289,11 @@ func testRustBridge() {
     do {
         let result = try RustBridge.generateOAuthUrl(
             localeCode: "us",
-            deviceSerial: "1234567890abcdef1234567890abcdef"
+            deviceSerial: ""
         )
         XCTAssertFalse(result.authorizationUrl.isEmpty)
         XCTAssertFalse(result.pkceVerifier.isEmpty)
+        XCTAssertEqual(result.deviceSerial.count, 20)
     } catch {
         XCTFail("Failed to generate OAuth URL: \(error)")
     }
@@ -300,7 +302,7 @@ func testRustBridge() {
     XCTAssertThrowsError(
         try RustBridge.generateOAuthUrl(
             localeCode: "invalid",
-            deviceSerial: "test"
+            deviceSerial: ""
         )
     )
 }

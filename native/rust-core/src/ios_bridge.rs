@@ -228,6 +228,27 @@ pub extern "C" fn rust_generate_oauth_url(
     string_to_c_str(response)
 }
 
+/// Sign-in cookies for the same default Android profile used by `rust_exchange_auth_code`.
+///
+/// # Safety
+/// Pass null-terminated strings and free the returned JSON with `rust_free_string()`.
+#[no_mangle]
+pub extern "C" fn rust_sign_in_cookies(
+    locale_code: *const c_char,
+    device_serial: *const c_char,
+) -> *mut c_char {
+    let response = catch_panic(|| {
+        let code = c_str_to_string(locale_code)?;
+        let serial = c_str_to_string(device_serial)?;
+        let locale = crate::api::auth::Locale::from_country_code(&code)
+            .ok_or_else(|| crate::LibationError::InvalidInput("Invalid locale".into()))?;
+        let profile = crate::api::auth::DeviceProfile::default();
+        let cookies = crate::api::signin_cookies::build(&locale, &serial, &profile)?;
+        Ok(success_response(cookies))
+    });
+    string_to_c_str(response)
+}
+
 /// Parse OAuth callback URL to extract authorization code
 ///
 /// # Arguments
@@ -440,7 +461,7 @@ pub extern "C" fn rust_ensure_valid_token(
 
             let was_refreshed = original_expiry != new_expiry;
 
-            Ok(serde_json::json!({
+            Ok::<_, crate::LibationError>(serde_json::json!({
                 "account_json": updated_account_json,
                 "was_refreshed": was_refreshed,
                 "new_expiry": new_expiry.map(|e| e.to_rfc3339()),

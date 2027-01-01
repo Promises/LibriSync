@@ -98,7 +98,8 @@ The device must report Widevine security level L1 and have the passthrough compo
 MP3 output format (a re-encode the rendition would not survive), or any failure before
 the download keeps the Standard (AAC-LC) download. The decrypt step is checked: E-AC-3
 frames must carry their syncword, and an xHE-AAC file, which the bundled FFmpeg cannot
-decode, is held to the length its licence announced.
+decode, is checked against the length its licence announced and by parsing every audio
+packet.
 
 Port of the technique in audible-cli's `spatial-l1-adb` branch, which does the same
 through adb for a desktop client.

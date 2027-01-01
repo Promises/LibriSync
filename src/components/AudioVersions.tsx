@@ -74,7 +74,7 @@ export default function AudioVersions({ book, onSpatialChange }: AudioVersionsPr
         </View>
       ))}
       {rows.some(row => row.spatial) && (
-        <Text style={styles.note}>LibriSync plays this title in stereo.</Text>
+        <Text style={styles.note}>Spatial downloads keep every channel.</Text>
       )}
       {status === 'error' ? (
         <Text style={styles.error} accessibilityLiveRegion="polite">

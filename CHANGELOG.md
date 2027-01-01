@@ -19,6 +19,9 @@ history (no changelog was kept before v0.0.24), so wording is approximate.
 - Improved: xHE-AAC downloads are checked by parsing every audio packet, since the
   bundled FFmpeg can demux but not decode that codec. A truncated or wrongly rebuilt file
   is now caught before it is saved.
+- Fixed: converting an xHE-AAC book no longer crashes FFmpegKit after a long-running
+  download, and an interrupted conversion reuses the already-decrypted file instead of
+  asking for another licence and decrypting the whole book again.
 - Fixed: a download folder on RSAF stays usable after an app update. Android kept the
   folder grant but hid the RSAF provider from the updated app, so it looked as though the
   folder had been deleted and had to be chosen again.

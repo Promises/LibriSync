@@ -2392,14 +2392,14 @@ export default function LibraryScreen() {
                                 style={[styles.filterOption, spatialOnly && styles.filterOptionSelected]}
                                 accessibilityRole="checkbox"
                                 accessibilityLabel="Spatial Audio only"
-                                accessibilityHint="LibriSync plays these titles in stereo."
+                                accessibilityHint="Downloads keep every channel."
                                 accessibilityState={{checked: spatialOnly}}
                                 onPress={() => setSpatialOnly(previous => !previous)}
                             >
                                 <View style={styles.modalOptionTextContainer}>
                                     <Text style={styles.filterOptionText}>Spatial Audio only</Text>
                                     <Text style={styles.modalOptionDescription}>
-                                        LibriSync plays these titles in stereo.
+                                        Downloads keep every channel.
                                     </Text>
                                 </View>
                                 <Ionicons

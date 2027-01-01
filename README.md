@@ -25,7 +25,8 @@ store or account. Audible podcasts are included.
 
 Tap an Audible book to see **Available versions** from your last sync. **Check Audible**
 refreshes that title from the catalog. To find titles offered in spatial audio, open
-**Search → Filter → Spatial Audio only** in the library. Playback stays in stereo.
+**Search → Filter → Spatial Audio only** in the library. Spatial downloads keep every
+channel; playback depends on your audio player.
 
 **Browse & download free audiobooks**
 Discover thousands of free public domain audiobooks from LibriVox. No account needed:

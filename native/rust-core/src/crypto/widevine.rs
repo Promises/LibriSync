@@ -173,12 +173,6 @@ impl CencMp4 {
     }
 }
 
-/// 16-byte blocks an AES-CTR encryption of `len` bytes consumes: a partial last block
-/// still advances the counter once.
-fn blocks(len: u64) -> u128 {
-    ((len + 15) / 16) as u128
-}
-
 /// What [`rebuild_clear`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rebuilt {
@@ -1198,7 +1192,7 @@ mod tests {
                 IvPolicy::RestartBefore(_) => {}
             }
             ivs.push(counter);
-            counter = counter.wrapping_add(blocks(u64::from(size)));
+            counter = counter.wrapping_add(((u64::from(size) + 15) / 16) as u128);
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         }
 

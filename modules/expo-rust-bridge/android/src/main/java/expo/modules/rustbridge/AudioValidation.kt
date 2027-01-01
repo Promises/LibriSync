@@ -60,17 +60,17 @@ suspend fun validateAudioFile(
         // xHE-AAC has no decoder in this FFmpeg. Read its duration with Android's metadata
         // reader instead of FFprobe, which keeps the FFmpegKit JNI session count low; a
         // long-lived download process otherwise exhausts FFmpegKit's weak-global table.
-        val duration = if (!decode && expectedDurationSec != null && expectedDurationSec > 0) {
+        val duration = if (!decode) {
             val retriever = android.media.MediaMetadataRetriever()
             try {
                 retriever.setDataSource(filePath)
                 retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull()?.div(1000.0) ?: expectedDurationSec
+                    ?.toLongOrNull()?.div(1000.0) ?: expectedDurationSec ?: 0.0
             } catch (e: Exception) {
                 Log.w(TAG, "Could not read the container duration; using the licence's", e)
-                expectedDurationSec
+                expectedDurationSec ?: 0.0
             } finally {
-                retriever.release()
+                runCatching { retriever.release() }
             }
         } else {
             val probeSession = com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(filePath)
@@ -81,6 +81,14 @@ suspend fun validateAudioFile(
             return@withContext AudioValidationResult(false, -1, "Could not determine file duration", 0.0)
         }
         Log.d(TAG, "File duration: ${duration}s (${duration / 3600}h)")
+
+        val validationLevel = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+            .getString("validation_level", "full") ?: "full"
+        if (validationLevel == "off") {
+            Log.d(TAG, "Validation skipped (setting=off)")
+            onProgress(100, 0)
+            return@withContext AudioValidationResult(true, 0, "Validation skipped by setting", duration)
+        }
 
         if (!decode) {
             val expected = expectedDurationSec
@@ -113,14 +121,6 @@ suspend fun validateAudioFile(
             return@withContext AudioValidationResult(
                 true, 0, "Validated on container, length and audio packet index", duration
             )
-        }
-
-        val validationLevel = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
-            .getString("validation_level", "full") ?: "full"
-        if (validationLevel == "off") {
-            Log.d(TAG, "Validation skipped (setting=off)")
-            onProgress(100, 0)
-            return@withContext AudioValidationResult(true, 0, "Validation skipped by setting", duration)
         }
 
         // Single full-decode pass — NOT per-point seeking. On FFmpegKit's ffmpeg build an

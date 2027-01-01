@@ -357,7 +357,8 @@ pub fn player_headers() -> Headers {
 impl AudibleClient {
     /// The licence for `asin`, asking first for its Widevine rendition `rendition`.
     ///
-    /// One licence request, as often as one is enough:
+    /// One Widevine licence request; when Audible answers with another scheme or the
+    /// manifest is unusable, the standard path may add its own request:
     ///
     /// - granted as Widevine: the manifest is fetched and this is
     ///   [`LicensedDownload::Widevine`];
@@ -745,10 +746,6 @@ mod tests {
             manifest_request.contains(&format!("user-agent: {}", crate::client_profiles::current().audible_widevine_player_user_agent)),
             "{manifest_request}"
         );
-    }
-
-    fn url_of(request: &str) -> String {
-        request.split_whitespace().nth(1).unwrap_or_default().to_string()
     }
 
     #[tokio::test]

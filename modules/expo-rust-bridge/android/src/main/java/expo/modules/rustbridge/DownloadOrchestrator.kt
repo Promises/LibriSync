@@ -2041,6 +2041,7 @@ class DownloadOrchestrator(
         val plaintextPath = File(cacheDir, "$asin.wv-plain").absolutePath
         val planPath = File(cacheDir, "$asin.wv-plan").absolutePath
         val clearPath = File(cacheDir, "$asin.clear.mp4").absolutePath
+        val clearMarkerPath = File(cacheDir, "$asin.clear.ok").absolutePath
         var lastReportedPct = -1
 
         // Fresh conversion: clear any stale cancel flag from a previous attempt.
@@ -2060,11 +2061,22 @@ class DownloadOrchestrator(
             // A previous attempt can leave the rebuilt clear file behind when the process
             // dies during muxing or validation (for example, an FFmpegKit JNI failure). The
             // expensive part — the CDM decrypt — is already complete, so convert that file
-            // instead of licensing and decrypting the whole book again. Validation still
-            // checks the result; a bad leftover is deleted on failure and decrypted afresh.
+            // instead of licensing and decrypting the whole book again. The marker proves
+            // the clear file is whole and belongs to this exact licence, so changing the
+            // audio quality or the title's edition cannot reuse the wrong rendition.
             val clearFile = File(clearPath)
-            if (clearFile.exists() && clearFile.length() > MIN_DOWNLOAD_BYTES) {
+            val clearMarker = File(clearMarkerPath)
+            val reusable = runCatching {
+                val marker = JSONObject(clearMarker.readText())
+                clearFile.length() > MIN_DOWNLOAD_BYTES &&
+                    marker.optString("pssh") == book.pssh &&
+                    marker.optString("codec") == book.codec &&
+                    kotlin.math.abs(marker.optDouble("duration_s", 0.0) - book.durationSec) < 1.0 &&
+                    marker.optLong("bytes") == clearFile.length()
+            }.getOrDefault(false)
+            if (reusable) {
                 Log.d(TAG, "Reusing rebuilt Widevine file for $asin (${clearFile.length()} bytes)")
+                requireFreeSpace(clearFile.parentFile ?: context.cacheDir, clearFile.length())
                 triggerConversion(
                     asin, title, clearPath, decryptedCachePath, outputDirectory, "", "", resolvedTaskId,
                     clearInput = true,
@@ -2074,13 +2086,19 @@ class DownloadOrchestrator(
                 )
                 File(encryptedPath).delete()
                 clearFile.delete()
+                clearMarker.delete()
                 return@withContext
             }
+            clearFile.delete()
+            clearMarker.delete()
 
             // The decrypted samples and the clear file are written beside the encrypted one.
-            requireFreeSpace(encFile.parentFile ?: context.cacheDir, encFile.length() * 2)
+            // Before the remux the encrypted file, its decrypted samples and the clear file
+            // all exist at once, so this needs three copies, not two.
+            requireFreeSpace(encFile.parentFile ?: context.cacheDir, encFile.length() * 3)
             File(plaintextPath).delete()
             File(clearPath).delete()
+            clearMarker.delete()
 
             resolvedTaskId?.let { updateTaskStatusInDb(it, "decrypting") }
             progressCallback?.invoke(asin, "decrypting", 0.0, 0, 0, 0L)
@@ -2158,6 +2176,13 @@ class DownloadOrchestrator(
                 throw Exception("$badFrames of ${rebuilt.optLong("samples")} audio frames did not decrypt correctly")
             }
             Log.d(TAG, "Widevine $asin decrypted and rebuilt (${rebuilt.optLong("bytes")} bytes)")
+            runCatching {
+                clearMarker.writeText(
+                    JSONObject().put("pssh", book.pssh).put("codec", book.codec)
+                        .put("duration_s", book.durationSec).put("bytes", clearFile.length())
+                        .toString()
+                )
+            }.onFailure { Log.w(TAG, "Could not record the rebuilt Widevine file for $asin", it) }
 
             // From here on the decrypted samples are not needed.
             File(plaintextPath).delete()
@@ -2165,7 +2190,7 @@ class DownloadOrchestrator(
 
             // The clear file is muxed, tagged, validated and copied as any book's.
             // E-AC-3 needs the mp4 muxer; xHE-AAC cannot be decoded by this FFmpeg, so its
-            // file is held to the length the licence announced instead.
+            // file is checked against the licence's length and parsed packet by packet.
             triggerConversion(
                 asin, title, clearPath, decryptedCachePath, outputDirectory, "", "", resolvedTaskId,
                 clearInput = true,
@@ -2177,6 +2202,7 @@ class DownloadOrchestrator(
             // (A cancelled or failed conversion keeps it, for a retry from the cache.)
             File(encryptedPath).delete()
             File(clearPath).delete()
+            File(clearMarkerPath).delete()
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException || asin in cancelledConversions) {
                 Log.d(TAG, "Widevine conversion cancelled for $asin")
@@ -2187,6 +2213,7 @@ class DownloadOrchestrator(
             // A clear file that could not be converted or validated may be a partial
             // leftover; drop it so the next attempt decrypts a whole one.
             runCatching { File(clearPath).delete() }
+            runCatching { File(clearMarkerPath).delete() }
             // Every step here writes to the cache; the copy to the download folder is
             // `triggerConversion`'s, and reports its own volume.
             val message = explainFailure(e, "Conversion failed", Volume.CACHE, outputDirectory)
@@ -2239,7 +2266,8 @@ class DownloadOrchestrator(
         // (ipod), which has no tag for E-AC-3 and refuses the stream.
         forceMp4Muxer: Boolean = false,
         // Validate the finished file by decoding all of it. Off for a codec FFmpeg here
-        // has no decoder for (xHE-AAC): the file is then held to its announced length.
+        // has no decoder for (xHE-AAC): the file is then held to its announced length and
+        // every audio packet is demuxed.
         decodeValidation: Boolean = true,
         // The length the licence announced for the audio, to hold a file that cannot be
         // decoded to.

@@ -86,9 +86,9 @@
 //! Reference: DownloadOptions.Factory.cs:100 - api.WidevineDrmLicense()
 
 use crate::api::client::AudibleClient;
-use crate::api::content::{ChapterTitlesType, Codec, ContentMetadata, DownloadQuality, DrmType};
+use crate::api::content::{ChapterTitlesType, ContentMetadata, DownloadQuality, DrmType};
 use crate::error::{LibationError, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================

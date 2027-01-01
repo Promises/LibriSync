@@ -47,12 +47,11 @@ export default {
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_DATA_SYNC"
       ],
-      // expo-camera's library manifest always declares CAMERA and RECORD_AUDIO. The camera
-      // only scans the server's pairing QR code, so audio is never needed, and builds that
-      // didn't ask for server mode don't get the camera either. Keyed on the explicit
-      // request, like the cleartext plugin: prebuild sets NODE_ENV=development itself.
+      // The QR scanner's library manifest declares CAMERA. It only scans the server's
+      // pairing code, so builds that didn't ask for server mode don't get the camera. Keyed
+      // on the explicit request, like the cleartext plugin: prebuild sets
+      // NODE_ENV=development itself.
       blockedPermissions: [
-        "android.permission.RECORD_AUDIO",
         ...(serverModeRequested ? [] : ["android.permission.CAMERA"])
       ]
     },
@@ -90,12 +89,6 @@ export default {
         }
       ],
       "expo-secure-store",
-      ...(serverModeRequested
-        ? [["expo-camera", {
-            cameraPermission: "LibriSync uses the camera to scan your LibriSync Server's pairing code.",
-            recordAudioAndroid: false
-          }]]
-        : []),
       "./plugins/withDebugApplicationId",
       "./plugins/withDownloadService",
       "./plugins/withFFmpegKit",

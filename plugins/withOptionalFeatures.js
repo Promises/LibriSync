@@ -14,7 +14,7 @@ const { withAndroidManifest } = require('expo/config-plugins');
  *   that can't do portrait (some Chromebooks, desktops, XR) run the app letterboxed
  *   instead of being unable to install it.
  * - `android.hardware.camera` and `android.hardware.camera.autofocus` — inferred from
- *   the CAMERA permission that expo-camera adds for connected mode. The camera only
+ *   the CAMERA permission that the QR scanner adds for connected mode. The camera only
  *   scans the server's pairing QR code, which can also be typed in, so a device without
  *   a (rear) camera must still get the app. `android.hardware.camera.any` is declared
  *   optional too, so a front-camera-only device isn't excluded either.

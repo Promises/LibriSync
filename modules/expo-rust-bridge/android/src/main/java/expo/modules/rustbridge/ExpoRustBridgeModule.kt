@@ -27,6 +27,8 @@ import expo.modules.rustbridge.reconcile.DownloadReconciler
 import expo.modules.rustbridge.reconcile.TagUpdater
 import expo.modules.rustbridge.reconcile.UserClearedBooks
 import expo.modules.rustbridge.workers.WorkerScheduler
+import com.journeyapps.barcodescanner.ScanIntentResult
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -37,6 +39,9 @@ import kotlin.math.max
 import kotlin.math.min
 
 class ExpoRustBridgeModule : Module() {
+  /** The JS call waiting on [SCAN_QR_REQUEST]'s result (`scanQrCode`). */
+  private var pendingQrScan: Promise? = null
+
   /** The JS call waiting on [PICK_DIRECTORY_REQUEST]'s result (`pickDirectoryNative`). */
   private var pendingDirectoryPick: Promise? = null
 
@@ -635,7 +640,44 @@ class ExpoRustBridgeModule : Module() {
       }
     }.runOnQueue(Queues.MAIN)
 
+    /**
+     * Full-screen QR scanner (ZXing, no Google libraries). Resolves with the code's text,
+     * or null when the user backs out. The caller asks for the camera permission first.
+     */
+    AsyncFunction("scanQrCode") { prompt: String, promise: Promise ->
+      val activity = appContext.currentActivity
+      if (activity == null) {
+        promise.reject("ERR_NO_ACTIVITY", "There is no screen to show the scanner on.", null)
+        return@AsyncFunction
+      }
+      if (pendingQrScan != null) {
+        promise.reject("ERR_SCANNER_OPEN", "The scanner is already open.", null)
+        return@AsyncFunction
+      }
+      val options = ScanOptions()
+        .setCaptureActivity(QrScannerActivity::class.java)
+        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+        .setPrompt(prompt)
+        .setBeepEnabled(false)
+        .setOrientationLocked(false) // the manifest pins the screen to portrait
+      pendingQrScan = promise
+      try {
+        activity.startActivityForResult(options.createScanIntent(activity), SCAN_QR_REQUEST)
+      } catch (e: Exception) {
+        pendingQrScan = null
+        promise.reject("ERR_SCANNER", e.message ?: "Could not open the scanner.", e)
+      }
+    }.runOnQueue(Queues.MAIN)
+
     OnActivityResult { _, payload ->
+      if (payload.requestCode == SCAN_QR_REQUEST) {
+        val promise = pendingQrScan ?: return@OnActivityResult
+        pendingQrScan = null
+        // Null when the user backed out; typed so the nullable `resolve` is chosen.
+        val text: String? = ScanIntentResult.parseActivityResult(payload.resultCode, payload.data).contents
+        promise.resolve(text)
+        return@OnActivityResult
+      }
       if (payload.requestCode != PICK_DIRECTORY_REQUEST) return@OnActivityResult
       val promise = pendingDirectoryPick ?: return@OnActivityResult
       pendingDirectoryPick = null
@@ -3117,6 +3159,7 @@ class ExpoRustBridgeModule : Module() {
   companion object {
     /** Request code for `pickDirectoryNative`'s ACTION_OPEN_DOCUMENT_TREE. */
     private const val PICK_DIRECTORY_REQUEST = 0x5AF7
+    private const val SCAN_QR_REQUEST = 0x5AF8
 
     init {
       try {

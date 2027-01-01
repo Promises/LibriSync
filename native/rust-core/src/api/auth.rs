@@ -3159,6 +3159,38 @@ mod tests {
         );
     }
 
+    /// A profile published while a sign-in is under way changes none of its steps.
+    #[test]
+    fn a_sign_in_uses_its_first_profile_to_the_end() {
+        let published = registration_profiles::AudibleRegistration::parse(&serde_json::json!({
+            "format": 1,
+            "default_family": "iphone",
+            "profiles": {"iphone": {
+                "id": "iphone-4.61", "app_version": "4.61", "os_version": "26.3",
+                "software_version": "46100000"
+            }}
+        }))
+        .unwrap();
+        let serial = registration_profiles::begin_sign_in_with(&published, "");
+        // `current()` is the compiled profile throughout, standing in for the later file.
+        let locale = Locale::us();
+        let pkce = PkceChallenge::generate().unwrap();
+        generate_authorization_url(&locale, &serial, &pkce, &OAuthState::generate()).unwrap();
+        let profile = registration_profiles::for_sign_in(&serial).unwrap();
+        let auth = RegistrationAuth::CodePair { public_code: "P", private_code: "S" };
+        let body = registration_request_body(
+            &locale,
+            &serial,
+            &profile,
+            &DeviceProfile::default(),
+            &auth,
+        )
+        .unwrap();
+        assert_eq!(body["registration_data"]["app_version"], "4.61");
+        assert_eq!(body["registration_data"]["os_version"], "26.3");
+        assert_eq!(body["registration_data"]["software_version"], "46100000");
+    }
+
     #[test]
     fn android_sign_in_uses_the_selected_marketplace() {
         for locale in Locale::all() {

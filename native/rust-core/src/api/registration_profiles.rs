@@ -11,10 +11,12 @@
 //! There are two *families*, Audible for iPhone and Audible for Android. Everything that
 //! makes a family what it is (device type, serial format, sign-in surface, domains, the
 //! shape of the registration body) is compiled in. A *profile* is one family plus the
-//! version values it registers with, under an id.
+//! version values it registers with, under an id, and those can also come from
+//! `client-profiles.json` (see [`crate::client_profiles`]).
 //!
 //! Amazon has blocked each family once: Android registrations with an over-long serial
-//! (2026-09) and the previous iPhone profile (2026-10).
+//! (2026-09) and the previous iPhone profile (2026-10). Keeping both means a blocked one
+//! can be replaced by editing that file.
 //!
 //! A registration is fixed when it is made, so an account carries its profile
 //! ([`Identity::registration`]) and every request for it follows that, never the profile
@@ -83,6 +85,7 @@ impl RegistrationFamily {
 
 /// Audible for iPhone: the values `/auth/register` is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IphoneProfile {
     pub id: String,
     pub app_version: String,
@@ -93,6 +96,7 @@ pub struct IphoneProfile {
 /// Audible for Android: the app's values. The handset supplies the OS version
 /// ([`super::auth::DeviceProfile`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidProfile {
     pub id: String,
     /// The version code, e.g. `2090263407`.
@@ -223,6 +227,114 @@ impl AudibleRegistration {
     fn is_retired(&self, profile: &RegistrationProfile) -> bool {
         self.sign_in_again.iter().any(|id| id == profile.id())
     }
+
+    /// Read the `audible_registration` section of `client-profiles.json`, filling a
+    /// missing profile from the compiled one. `Err` says why the section can't be used.
+    pub(crate) fn parse(section: &Value) -> std::result::Result<Self, String> {
+        // Look at the format before anything else: another one may have any shape.
+        if section["format"].as_u64() != Some(SECTION_FORMAT) {
+            return Err(format!("format {} is not supported", section["format"]));
+        }
+        let file = RemoteSection::deserialize(section).map_err(|e| e.to_string())?;
+
+        let compiled = Self::compiled();
+        let mut parsed = Self {
+            default_family: file.default_family,
+            iphone: file.profiles.iphone.unwrap_or(compiled.iphone),
+            android: file.profiles.android.unwrap_or(compiled.android),
+            // What is known to be refused stays so, whatever the file says.
+            sign_in_again: compiled.sign_in_again,
+        };
+        for id in file.sign_in_again {
+            check_id(&id)?;
+            if !parsed.sign_in_again.contains(&id) {
+                parsed.sign_in_again.push(id);
+            }
+        }
+        check_profile(&parsed.profile(RegistrationFamily::Iphone))?;
+        check_profile(&parsed.profile(RegistrationFamily::Android))?;
+        let default = parsed.profile(parsed.default_family);
+        if parsed.is_retired(&default) {
+            // Every new sign-in would be asked to sign in again at once.
+            return Err(format!("the default profile `{}` is in sign_in_again", default.id()));
+        }
+        Ok(parsed)
+    }
+}
+
+// ── The published section ───────────────────────────────────────────────────────────
+//
+// Strict where the rest of the file is lenient: an unknown key (a device type, a host) or
+// family fails the section. A newer layout gets a new `format` instead.
+
+const SECTION_FORMAT: u64 = 1;
+const MAX_ID_LEN: usize = 40;
+const MAX_VERSION_LEN: usize = 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteSection {
+    #[allow(dead_code)] // Checked by `parse` before the rest is read.
+    format: u64,
+    default_family: RegistrationFamily,
+    #[serde(default)]
+    profiles: RemoteProfiles,
+    #[serde(default)]
+    sign_in_again: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RemoteProfiles {
+    iphone: Option<IphoneProfile>,
+    android: Option<AndroidProfile>,
+}
+
+fn check_id(id: &str) -> std::result::Result<(), String> {
+    let ok = id.len() <= MAX_ID_LEN
+        && (id.starts_with("iphone-") || id.starts_with("android-"))
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b));
+    ok.then_some(()).ok_or_else(|| format!("`{id}` is not a valid profile id"))
+}
+
+/// Digits and dots, starting and ending with a digit.
+fn check_version(version: &str) -> std::result::Result<(), String> {
+    let digit_at = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
+    let bytes = version.as_bytes();
+    let ok = version.len() <= MAX_VERSION_LEN
+        && digit_at(bytes.first())
+        && digit_at(bytes.last())
+        && bytes.iter().all(|b| b.is_ascii_digit() || *b == b'.');
+    ok.then_some(()).ok_or_else(|| format!("`{version}` is not a valid version"))
+}
+
+fn check_profile(profile: &RegistrationProfile) -> std::result::Result<(), String> {
+    check_id(profile.id())?;
+    let (prefix, versions) = match profile {
+        RegistrationProfile::Iphone(p) => {
+            ("iphone-", [&p.app_version, &p.os_version, &p.software_version])
+        }
+        RegistrationProfile::Android(p) => {
+            ("android-", [&p.app_version, &p.app_version_name, &p.software_version])
+        }
+    };
+    if !profile.id().starts_with(prefix) {
+        return Err(format!("`{}` names another family", profile.id()));
+    }
+    for version in versions {
+        check_version(version)?;
+    }
+    // Accounts are told apart by id, so an id must keep meaning the same values.
+    let known = [
+        RegistrationProfile::Iphone(iphone_current()),
+        RegistrationProfile::Iphone(iphone_retired()),
+        RegistrationProfile::Android(android_current()),
+        RegistrationProfile::Android(android_retired()),
+    ];
+    if known.iter().any(|k| k.id() == profile.id() && k != profile) {
+        return Err(format!("`{}` is already used for other values", profile.id()));
+    }
+    Ok(())
 }
 
 // ── Sign-ins in progress ────────────────────────────────────────────────────────────
@@ -252,7 +364,7 @@ pub fn begin_sign_in(audible_quality: &str) -> String {
     begin_sign_in_with(&crate::client_profiles::current().audible_registration, audible_quality)
 }
 
-fn begin_sign_in_with(from: &AudibleRegistration, audible_quality: &str) -> String {
+pub(super) fn begin_sign_in_with(from: &AudibleRegistration, audible_quality: &str) -> String {
     let profile = from.for_new_sign_in(audible_quality);
     let serial = profile.family().generate_serial();
     remember(&serial, profile);
@@ -337,6 +449,80 @@ pub(super) fn for_serial_only(serial: &str) -> RegistrationProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn newer() -> Value {
+        json!({
+            "format": 1,
+            "default_family": "android",
+            "profiles": {
+                "iphone": {"id": "iphone-5.0", "app_version": "5.0", "os_version": "27.0",
+                           "software_version": "50000000"},
+                "android": {"id": "android-27.01.00", "app_version": "2090270100",
+                            "app_version_name": "27.01.00", "software_version": "130050003"}
+            },
+            "sign_in_again": ["iphone-4.60"]
+        })
+    }
+
+    #[test]
+    fn a_section_replaces_profiles_and_adds_to_the_retired_ones() {
+        let parsed = AudibleRegistration::parse(&newer()).unwrap();
+        assert_eq!(parsed.default_family, RegistrationFamily::Android);
+        assert_eq!(parsed.iphone.app_version, "5.0");
+        assert_eq!(parsed.android.app_version_name, "27.01.00");
+        assert_eq!(parsed.sign_in_again, ["android-serial32", "iphone-3.56.2", "iphone-4.60"]);
+
+        // Profiles and the list are optional.
+        let parsed =
+            AudibleRegistration::parse(&json!({"format": 1, "default_family": "iphone"})).unwrap();
+        assert_eq!(parsed, AudibleRegistration::compiled());
+    }
+
+    #[test]
+    fn a_section_is_refused_when_anything_in_it_is_off() {
+        let with = |pointer: &str, value: Value| {
+            let mut section = newer();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            section.pointer_mut(parent).unwrap()[key] = value;
+            section
+        };
+        let bad = [
+            json!(null),
+            json!("x"),
+            json!([]),
+            json!({}),
+            with("/format", json!(2)),
+            with("/format", json!("1")),
+            with("/default_family", json!("windows")),
+            with("/default_family", json!(null)),
+            // Nothing outside the allowlist, wherever it is put.
+            with("/host", json!("evil.example")),
+            with("/profiles/windows", json!({})),
+            with("/profiles/iphone/device_type", json!("A1")),
+            with("/profiles/iphone/domain", json!("Device")),
+            with("/profiles/android/url", json!("https://evil.example")),
+            // A profile is a complete set.
+            with("/profiles/iphone", json!({"id": "iphone-5.0", "app_version": "5.0"})),
+            with("/profiles/iphone/app_version", json!(5.0)),
+            with("/profiles/iphone/app_version", json!("")),
+            with("/profiles/iphone/app_version", json!("5.0\r\nX: 1")),
+            with("/profiles/iphone/app_version", json!("5.0-beta")),
+            with("/profiles/iphone/app_version", json!(".5")),
+            with("/profiles/android/software_version", json!("1".repeat(21))),
+            with("/profiles/iphone/id", json!("android-5.0")),
+            with("/profiles/iphone/id", json!("iphone-5.0 ")),
+            with("/profiles/iphone/id", json!(format!("iphone-{}", "1".repeat(40)))),
+            // An id that already stands for other values.
+            with("/profiles/iphone/id", json!("iphone-4.60")),
+            with("/sign_in_again", json!(["windows-1"])),
+            with("/sign_in_again", json!("iphone-4.60")),
+            with("/sign_in_again", json!(["android-27.01.00"])),
+        ];
+        for section in bad {
+            assert!(AudibleRegistration::parse(&section).is_err(), "accepted {section}");
+        }
+    }
 
     #[test]
     fn new_sign_ins_are_iphone_unless_the_audio_quality_needs_android() {
@@ -349,6 +535,13 @@ mod tests {
         ] {
             assert_eq!(compiled.for_new_sign_in(quality).family(), family, "{quality:?}");
         }
+
+        // Android blocked with nothing to replace it: nobody is sent there.
+        let blocked = AudibleRegistration::parse(&json!({
+            "format": 1, "default_family": "iphone", "sign_in_again": ["android-26.34.07"]
+        }))
+        .unwrap();
+        assert_eq!(blocked.for_new_sign_in("xhe").family(), RegistrationFamily::Iphone);
     }
 
     #[test]
@@ -362,6 +555,23 @@ mod tests {
             }
         }
         assert_eq!(RegistrationFamily::of_serial(&"A".repeat(32)), None);
+    }
+
+    #[test]
+    fn a_sign_in_keeps_the_profile_it_started_with() {
+        // Started under a published profile that is no longer the one in effect.
+        let started = AudibleRegistration::parse(&newer()).unwrap();
+        let serial = begin_sign_in_with(&started, "");
+        assert_ne!(
+            crate::client_profiles::current().audible_registration.android,
+            started.android
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                for_sign_in(&serial).unwrap(),
+                RegistrationProfile::Android(started.android.clone())
+            );
+        }
     }
 
     #[test]

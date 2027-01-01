@@ -17,6 +17,7 @@ import {
   cancelTokenRefresh,
   cancelLibrarySync,
   exportDatabase,
+  getAllAccounts,
   enableAutoDownload,
   disableAutoDownload,
   isAutoDownloadEnabled,
@@ -34,6 +35,7 @@ import type { DownloadScanSummary, TagUpdateSummary } from '../../modules/expo-r
 import { getDatabaseFiles, getDatabasePath } from '../utils/appPaths';
 import { useProviders } from '../contexts/ProvidersContext';
 import { BOOK_SOURCES } from '../services/providers/registry';
+import { formatAudibleAccountName, needsAndroidRegistration } from '../services/providers/audible';
 import { useActiveDownloadCount } from '../hooks/useActiveDownloadCount';
 import { getLastSyncReport } from '../services/diagnostics';
 import { checkForUpdate, isGithubReleaseBuild, type UpdateInfo } from '../utils/versionCheck';
@@ -743,6 +745,30 @@ export default function SettingsScreen({ navigation }: any) {
     } catch (error: any) {
       console.error('[Settings] Failed to save Audible audio quality:', error);
       Alert.alert('Error', error?.message || 'Failed to update Audible audio quality');
+      return;
+    }
+    if (value !== 'standard' && widevineCapable !== false) await offerAndroidSignIn(value);
+  };
+
+  /** Audible gives xHE-AAC and Spatial to Android registrations only: say so to an iPhone one. */
+  const offerAndroidSignIn = async (value: AudibleQuality) => {
+    try {
+      const accounts = (await getAllAccounts(getDatabasePath(), 'audible')).filter(needsAndroidRegistration);
+      if (accounts.length === 0) return;
+      const names = accounts.map(formatAudibleAccountName).join(', ');
+      Alert.alert(
+        'Sign In Again as Android',
+        `Audible offers ${getAudibleQualityLabel(value)} only to accounts registered as an Android phone, `
+          + `and this is registered as an iPhone: ${names}.\n\n`
+          + 'In Accounts, select it and tap Sign In Again with the same Amazon login. It is then registered '
+          + 'as Android, and your library and downloads are kept. Until then its books download in Standard quality.',
+        [
+          { text: 'Not Now', style: 'cancel' },
+          { text: 'Open Accounts', onPress: () => navigation.navigate('Accounts') },
+        ],
+      );
+    } catch (error) {
+      console.warn('[Settings] Could not check the Audible registrations:', error);
     }
   };
 

@@ -13,36 +13,47 @@ import {
   cancelAllBackgroundTasks,
   clearLicenseThrottle,
   deleteAccount,
+  getAudibleRegistrationStatus,
   saveAccount,
   scheduleLibrarySync,
   scheduleTokenRefresh,
   setDownloadDirectory,
 } from '../../../modules/expo-rust-bridge';
-import type { Account } from '../../../modules/expo-rust-bridge';
+import type { Account, AudibleRegistrationStatus } from '../../../modules/expo-rust-bridge';
 import { isDemoAccount } from '../demo/demoMode';
 import { runReconcile } from '../reconcile';
 import { pickDirectoryUri } from '../../utils/pickDirectory';
 
-// Keep these in sync with ANDROID_DEVICE_TYPE and generate_device_serial in auth.rs.
-// The old Android profile used a different serial format but the same device type.
-const AUDIBLE_ANDROID_DEVICE_TYPE = 'A10KISP2GWF0E4';
-const CURRENT_PROFILE_SERIAL = /^[0-9a-fA-F]{20}$/;
-
-/**
- * A sign-in replaces the device registration. Never relabel a stored identity
- * in place, as its keys and tokens belong to the original device.
- */
-export function isLegacyAudibleRegistration(account: Account): boolean {
-  if (accountProvider(account) !== 'audible') return false;
-  const deviceType = account.identity?.device_type;
-  if (deviceType === 'DEMO') return false;
-  if (deviceType !== AUDIBLE_ANDROID_DEVICE_TYPE) return true;
-  return !CURRENT_PROFILE_SERIAL.test(account.identity?.device_serial_number ?? '');
+/** Judged by the Rust core (`registration_profiles.rs`), which knows every profile. */
+function registrationStatus(account: Account): AudibleRegistrationStatus | null {
+  if (accountProvider(account) !== 'audible' || isDemoAccount(account)) return null;
+  return getAudibleRegistrationStatus(account);
 }
 
-/** Whether any account in the list is an outdated Audible registration. */
-export function hasLegacyAudibleAccounts(accounts: Account[]): boolean {
-  return accounts.some(isLegacyAudibleRegistration);
+/**
+ * Whether Audible refuses downloads to this account's registration, so that it should
+ * sign in again. A sign-in replaces the device registration. Never relabel a stored
+ * identity in place, as its keys and tokens belong to the original device.
+ */
+export function isLegacyAudibleRegistration(account: Account): boolean {
+  return registrationStatus(account)?.sign_in_again ?? false;
+}
+
+/** The refused registration profiles among these accounts, by id. */
+export function legacyAudibleProfiles(accounts: Account[]): string[] {
+  const ids = accounts
+    .map(registrationStatus)
+    .filter((status) => status?.sign_in_again)
+    .map((status) => status?.profile_id ?? '');
+  return [...new Set(ids)];
+}
+
+/**
+ * Whether the chosen audio quality (xHE-AAC or Spatial) needs this account to sign in
+ * again as Android. Until it does, its downloads are Standard.
+ */
+export function needsAndroidRegistration(account: Account): boolean {
+  return registrationStatus(account)?.needs_android ?? false;
 }
 
 /**

@@ -132,6 +132,16 @@ export interface RegistrationResponse {
  */
 export type RegistrationProfile = { family: 'iphone' | 'android'; id: string } & Record<string, string>;
 
+/** What an Audible account is registered as, judged by Rust (`RegistrationStatus`). */
+export interface AudibleRegistrationStatus {
+  /** Null when the registration isn't one Rust knows. */
+  profile_id: string | null;
+  /** Audible refuses this registration: the account should sign in again. */
+  sign_in_again: boolean;
+  /** The chosen audio quality needs an Android registration and this is an iPhone one. */
+  needs_android: boolean;
+}
+
 /**
  * Audible marketplace locale configuration.
  */
@@ -801,6 +811,12 @@ export interface ExpoRustBridgeModule {
    * ```
    */
   generateOAuthUrl(localeCode: string, deviceSerial: string): RustResponse<OAuthUrlData>;
+
+  /**
+   * What an Audible account with this stored identity (JSON) is registered as.
+   * Optional: absent on native builds that predate registration profiles.
+   */
+  getAudibleRegistrationStatus?(identityJson: string): RustResponse<AudibleRegistrationStatus>;
 
   /** Install the sign-in's cookies, if it uses any, in the WebView cookie store. */
   prepareSignIn(localeCode: string, deviceSerial: string): Promise<RustResponse<boolean>>;
@@ -1859,6 +1875,13 @@ async function completeOAuthFlow(
   );
 
   return unwrapResult(tokenResponse);
+}
+
+/** What an Audible account is registered as, or null when this build can't say. */
+function getAudibleRegistrationStatus(account: Account): AudibleRegistrationStatus | null {
+  if (typeof NativeModule!.getAudibleRegistrationStatus !== 'function') return null;
+  const response = NativeModule!.getAudibleRegistrationStatus(JSON.stringify(account.identity ?? {}));
+  return response.success && response.data ? response.data : null;
 }
 
 /**
@@ -3878,6 +3901,7 @@ export {
   initiateOAuth,
   prepareSignIn,
   isAudibleSignInCallback,
+  getAudibleRegistrationStatus,
   completeOAuthFlow,
   audibleAccountFromRegistration,
   refreshToken,

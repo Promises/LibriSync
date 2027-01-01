@@ -529,7 +529,7 @@ export default function AccountsScreen({ navigation }: any) {
                   isLegacyAudibleRegistration(acc)
                     ? {
                         color: colors.warning,
-                        accessibilityLabel: 'Sign in again to register as an Android phone',
+                        accessibilityLabel: 'Needs signing in again for downloads to work',
                         onPress: () => showLegacyAccountInfo(signInAgainFor(acc)),
                       }
                     : null

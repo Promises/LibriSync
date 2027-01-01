@@ -16,6 +16,7 @@ import {
   getAdditionalMarketplaces,
   getLocaleCode,
   isLegacyAudibleRegistration,
+  needsAndroidRegistration,
 } from '../services/providers/audible';
 import { isDemoAccount } from '../services/demo/demoMode';
 
@@ -155,6 +156,7 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
   };
 
   const legacyRegistration = isLegacyAudibleRegistration(account);
+  const needsAndroid = needsAndroidRegistration(account);
   const hasExtraMarketplaces = getAdditionalMarketplaces(account).length > 0;
 
   const statusColor = connectionStatus === 'connected'
@@ -227,8 +229,11 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
           <Text style={styles.label}>Sign-in</Text>
           <Text style={styles.caption}>
             {legacyRegistration
-              ? 'Sign in again to register this account as an Android phone. '
-              : 'Replace this account\'s registration if Audible stops accepting it. '}
+              ? 'This account uses an old registration that Audible refuses downloads to. '
+              : needsAndroid
+                ? 'xHE-AAC and Spatial need this account registered as an Android phone. '
+                  + 'Until you sign in again, its books download in Standard quality. '
+                : 'Replace this account\'s registration if Audible stops accepting it. '}
             {hasExtraMarketplaces
               ? 'Use the same Amazon login to keep your library, downloads and the '
                 + 'other marketplaces this account reads. Signing out and back in '
@@ -240,7 +245,7 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
           <Button
             title="Sign In Again"
             onPress={onSignInAgain}
-            variant={legacyRegistration ? 'filled' : 'outlined'}
+            variant={legacyRegistration || needsAndroid ? 'filled' : 'outlined'}
             state="primary"
             style={styles.cardButton}
           />

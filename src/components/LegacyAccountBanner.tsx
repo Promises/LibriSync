@@ -17,8 +17,9 @@ interface Props {
 
 const INFO_TITLE = 'Update your Audible sign-in';
 const INFO_BODY =
-  "LibriSync now registers with Audible as an Android phone. Your existing accounts " +
-  "keep their original registration until you sign in again.\n\n" +
+  "Each sign-in registers LibriSync with Audible as a device. Audible now refuses " +
+  "downloads to the kind the marked accounts were registered as, and they keep it until " +
+  "you sign in again.\n\n" +
   "In Accounts, select each marked Audible account, tap Sign In Again and use the " +
   "same Amazon login. This keeps your library, downloads and selected marketplaces. " +
   "Signing out first would remove the account and its settings.\n\n" +
@@ -50,7 +51,7 @@ export default function LegacyAccountBanner({ dismissible = false, onDismiss }: 
     <View style={styles.container}>
       <Ionicons name="warning" size={20} color={colors.warning} style={styles.leadIcon} />
       <Text style={styles.message}>
-        Sign in again to register your Audible accounts as Android phones.
+        Audible no longer accepts an older sign-in. Sign in again to keep downloading.
       </Text>
       <TouchableOpacity
         onPress={() => showLegacyAccountInfo()}

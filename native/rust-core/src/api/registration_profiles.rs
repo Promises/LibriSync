@@ -446,10 +446,59 @@ pub(super) fn for_serial_only(serial: &str) -> RegistrationProfile {
     compiled.profile(family)
 }
 
+/// What the app shows about an account's registration.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct RegistrationStatus {
+    /// `None` when the registration isn't one we know.
+    pub profile_id: Option<String>,
+    /// Audible refuses this profile: the account should sign in again.
+    pub sign_in_again: bool,
+    /// The chosen audio quality needs an Android registration and this is an iPhone one.
+    pub needs_android: bool,
+}
+
+/// The status of the account with this stored `identity`, for the app's audio quality
+/// setting. Takes the JSON because the oldest identities don't parse as [`Identity`].
+pub fn registration_status(identity: &Value, audible_quality: &str) -> RegistrationStatus {
+    status_with(
+        &crate::client_profiles::current().audible_registration,
+        identity,
+        audible_quality,
+    )
+}
+
+fn status_with(
+    current: &AudibleRegistration,
+    identity: &Value,
+    audible_quality: &str,
+) -> RegistrationStatus {
+    let text = |key: &str| identity[key].as_str().unwrap_or_default();
+    let (device_type, serial) = (text("device_type"), text("device_serial_number"));
+    // The oldest accounts kept only a token. The app registered as Android then.
+    let token_only =
+        device_type.is_empty() && serial.is_empty() && !identity["access_token"].is_null();
+    let profile = if token_only {
+        Some(RegistrationProfile::Android(android_retired()))
+    } else {
+        registered_profile(device_type, serial, identity.get("registration"))
+    };
+    let iphone = RegistrationFamily::from_device_type(device_type) == Some(RegistrationFamily::Iphone);
+    RegistrationStatus {
+        sign_in_again: profile.as_ref().is_some_and(|p| current.is_retired(p)),
+        needs_android: iphone
+            && WidevineRendition::parse(audible_quality).is_some()
+            && current.for_new_sign_in(audible_quality).family() == RegistrationFamily::Android,
+        profile_id: profile.map(|p| p.id().to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const IPHONE: &str = "A2CZJZGLK2JJVM";
+    const ANDROID: &str = "A10KISP2GWF0E4";
 
     fn newer() -> Value {
         json!({
@@ -463,6 +512,11 @@ mod tests {
             },
             "sign_in_again": ["iphone-4.60"]
         })
+    }
+
+    fn identity(device_type: &str, serial: &str) -> Value {
+        json!({"device_type": device_type, "device_serial_number": serial,
+               "access_token": {"token": "t"}})
     }
 
     #[test]
@@ -542,6 +596,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(blocked.for_new_sign_in("xhe").family(), RegistrationFamily::Iphone);
+        let account = identity(IPHONE, &"a".repeat(40));
+        assert!(!status_with(&blocked, &account, "xhe").needs_android);
     }
 
     #[test]
@@ -580,6 +636,84 @@ mod tests {
         assert_eq!(for_sign_in(&"b".repeat(20)).unwrap().family(), RegistrationFamily::Android);
         for serial in ["", "0123456789abcdefabcg", &"A".repeat(32), &"-".repeat(40)] {
             assert!(for_sign_in(serial).is_err(), "{serial:?}");
+        }
+    }
+
+    /// Every shape LibriSync, its server and the Android fork have stored.
+    #[test]
+    fn existing_accounts_are_recognised_by_device_type_and_serial() {
+        let current = AudibleRegistration::compiled();
+        let alnum40 = "abcdefghijABCDEFGHIJ0123456789abcdefghij";
+        let cases = [
+            // v0.0.32 to v0.0.39, and the server.
+            (identity(IPHONE, alnum40), Some("iphone-4.60"), false),
+            // v0.0.30 and v0.0.31.
+            (identity(IPHONE, &"0A".repeat(16)), Some("iphone-3.56.2"), true),
+            // Up to v0.0.29.
+            (identity(ANDROID, &"0A".repeat(16)), Some("android-serial32"), true),
+            (json!({"access_token": "t", "username": "u"}), Some("android-serial32"), true),
+            // The Android fork.
+            (identity(ANDROID, "0123456789abcdefabcd"), Some("android-26.34.07"), false),
+            // Not ones we know, so not reported as refused.
+            (identity(IPHONE, "0123456789abcdefabcd"), None, false),
+            (identity(ANDROID, alnum40), None, false),
+            (identity(ANDROID, ""), None, false),
+            (identity("A1NEWTYPE", alnum40), None, false),
+            (identity("DEMO", &"0".repeat(32)), None, false),
+            (identity("", alnum40), None, false),
+            (json!({}), None, false),
+            (json!(null), None, false),
+        ];
+        for (account, id, sign_in_again) in cases {
+            let status = status_with(&current, &account, "");
+            assert_eq!(status.profile_id.as_deref(), id, "{account}");
+            assert_eq!(status.sign_in_again, sign_in_again, "{account}");
+            assert!(!status.needs_android);
+        }
+    }
+
+    #[test]
+    fn a_stored_profile_decides_over_the_serial_format() {
+        let parsed = AudibleRegistration::parse(&newer()).unwrap();
+        let mut account = identity(IPHONE, &"a".repeat(40));
+        assert!(status_with(&parsed, &account, "").sign_in_again, "iphone-4.60 is retired here");
+
+        account["registration"] = json!(parsed.profile(RegistrationFamily::Iphone));
+        assert_eq!(
+            status_with(&parsed, &account, ""),
+            RegistrationStatus {
+                profile_id: Some("iphone-5.0".into()),
+                sign_in_again: false,
+                needs_android: false
+            }
+        );
+
+        // From a newer version, or for another device: not guessed at from the serial.
+        for stored in [
+            json!({"family": "iphone", "id": "iphone-6", "something": "new"}),
+            json!({"family": "windows", "id": "windows-1"}),
+            json!(parsed.profile(RegistrationFamily::Android)),
+        ] {
+            account["registration"] = stored;
+            let status = status_with(&parsed, &account, "");
+            assert_eq!((status.profile_id, status.sign_in_again), (None, false));
+        }
+    }
+
+    #[test]
+    fn only_an_iphone_account_needs_android_for_the_better_qualities() {
+        let current = AudibleRegistration::compiled();
+        let iphone = identity(IPHONE, &"a".repeat(40));
+        let android = identity(ANDROID, &"a".repeat(20));
+        for (account, quality, needs) in [
+            (&iphone, "standard", false),
+            (&iphone, "xhe", true),
+            (&iphone, "spatial", true),
+            (&android, "xhe", false),
+        ] {
+            let status = status_with(&current, account, quality);
+            assert_eq!(status.needs_android, needs, "{quality}");
+            assert!(!status.sign_in_again);
         }
     }
 }

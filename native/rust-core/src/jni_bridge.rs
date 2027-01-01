@@ -360,6 +360,40 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
         .into_raw()
 }
 
+/// What an Audible account is registered as, and whether it should sign in again
+/// (`registration_profiles::RegistrationStatus`).
+///
+/// # Arguments (JSON string)
+/// ```json
+/// { "identity": { ...the account's stored identity... }, "audible_quality": "standard" }
+/// ```
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeAudibleRegistrationStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    #[derive(Deserialize)]
+    struct Params {
+        identity: serde_json::Value,
+        audible_quality: String,
+    }
+
+    let params = jstring_to_string(&mut env, params_json);
+    let response = catch_panic(move || {
+        result_to_json(params.and_then(|json| {
+            let params: Params = serde_json::from_str(&json)?;
+            Ok(crate::api::registration_profiles::registration_status(
+                &params.identity,
+                &params.audible_quality,
+            ))
+        }))
+    });
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Build the cookies for this WebView session, or null when the sign-in uses none
 /// (iPhone). Kotlin installs them on the returned domain without ever passing their
 /// values through JavaScript.

@@ -70,6 +70,19 @@ class ExpoRustBridgeModule : Module() {
       parseJsonResponse(nativeGenerateOAuthUrl(params.toString()))
     }
 
+    /** What an account with this stored identity is registered as, and whether to sign in again. */
+    Function("getAudibleRegistrationStatus") { identityJson: String ->
+      try {
+        val params = JSONObject().apply {
+          put("identity", JSONObject(identityJson))
+          put("audible_quality", audibleQualitySetting())
+        }
+        parseJsonResponse(nativeAudibleRegistrationStatus(params.toString()))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
     /**
      * Install the sign-in cookies, if the sign-in uses any (Android registrations do, iPhone
      * ones don't), after the WebView has cleared the last account.
@@ -3265,6 +3278,7 @@ class ExpoRustBridgeModule : Module() {
     // All native methods accept a single JSON string parameter
     // Made static so DownloadService can access them
     @JvmStatic external fun nativeGenerateOAuthUrl(paramsJson: String): String
+    @JvmStatic external fun nativeAudibleRegistrationStatus(paramsJson: String): String
     @JvmStatic external fun nativeSignInCookies(paramsJson: String): String
     @JvmStatic external fun nativeParseOAuthCallback(paramsJson: String): String
     @JvmStatic external fun nativeExchangeAuthCode(paramsJson: String): String

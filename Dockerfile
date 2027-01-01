@@ -110,24 +110,10 @@ ENV APP_VERSION=${APP_VERSION}
 ENV GITHUB_RELEASE=${GITHUB_RELEASE}
 ENV ENABLE_SERVER_MODE=${ENABLE_SERVER_MODE}
 
-# Save FFmpeg-Kit AAR before Expo prebuild wipes it
-RUN if [ -f android/app/libs/ffmpeg-kit.aar ]; then \
-        cp android/app/libs/ffmpeg-kit.aar /tmp/ffmpeg-kit.aar && \
-        echo "Saved ffmpeg-kit.aar ($(du -h /tmp/ffmpeg-kit.aar | cut -f1))"; \
-    fi
-
 # Generate native Android project with Expo prebuild
-# This creates the android directory structure (will wipe existing android/)
+# This creates the android directory structure (will wipe existing android/) and
+# downloads the FFmpeg-Kit version pinned in ffmpeg-kit.json.
 RUN npx expo prebuild --platform android --clean
-
-# Restore FFmpeg-Kit AAR after prebuild
-RUN mkdir -p android/app/libs && \
-    if [ -f /tmp/ffmpeg-kit.aar ]; then \
-        cp /tmp/ffmpeg-kit.aar android/app/libs/ && \
-        echo "Restored ffmpeg-kit.aar to android/app/libs/"; \
-    else \
-        echo "Warning: ffmpeg-kit.aar not found, build may fail"; \
-    fi
 
 # Note: Dynamic versioning is handled by plugins/withGradleVersioning.js during expo prebuild
 

@@ -104,6 +104,7 @@ export default {
         ]
       }],
       "./plugins/withNdkVersion",
+      "./plugins/withProviderQueries",
       ["./plugins/withServerModeCleartext", { enabled: serverModeRequested }]
     ],
     extra: {

@@ -2056,6 +2056,27 @@ class DownloadOrchestrator(
                 errorCallback?.invoke(asin, title, "Download incomplete — please download again")
                 return@withContext
             }
+
+            // A previous attempt can leave the rebuilt clear file behind when the process
+            // dies during muxing or validation (for example, an FFmpegKit JNI failure). The
+            // expensive part — the CDM decrypt — is already complete, so convert that file
+            // instead of licensing and decrypting the whole book again. Validation still
+            // checks the result; a bad leftover is deleted on failure and decrypted afresh.
+            val clearFile = File(clearPath)
+            if (clearFile.exists() && clearFile.length() > MIN_DOWNLOAD_BYTES) {
+                Log.d(TAG, "Reusing rebuilt Widevine file for $asin (${clearFile.length()} bytes)")
+                triggerConversion(
+                    asin, title, clearPath, decryptedCachePath, outputDirectory, "", "", resolvedTaskId,
+                    clearInput = true,
+                    forceMp4Muxer = book.codec.equals("ec-3", ignoreCase = true),
+                    decodeValidation = !book.undecodableHere,
+                    expectedDurationSec = book.durationSec.takeIf { it > 0 },
+                )
+                File(encryptedPath).delete()
+                clearFile.delete()
+                return@withContext
+            }
+
             // The decrypted samples and the clear file are written beside the encrypted one.
             requireFreeSpace(encFile.parentFile ?: context.cacheDir, encFile.length() * 2)
             File(plaintextPath).delete()
@@ -2155,6 +2176,7 @@ class DownloadOrchestrator(
             // The book is finished: the encrypted delivery has nothing more to give.
             // (A cancelled or failed conversion keeps it, for a retry from the cache.)
             File(encryptedPath).delete()
+            File(clearPath).delete()
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException || asin in cancelledConversions) {
                 Log.d(TAG, "Widevine conversion cancelled for $asin")
@@ -2162,6 +2184,9 @@ class DownloadOrchestrator(
                 throw kotlinx.coroutines.CancellationException("Conversion cancelled")
             }
             Log.e(TAG, "Widevine conversion failed for $asin", e)
+            // A clear file that could not be converted or validated may be a partial
+            // leftover; drop it so the next attempt decrypts a whole one.
+            runCatching { File(clearPath).delete() }
             // Every step here writes to the cache; the copy to the download folder is
             // `triggerConversion`'s, and reports its own volume.
             val message = explainFailure(e, "Conversion failed", Volume.CACHE, outputDirectory)
@@ -2315,7 +2340,10 @@ class DownloadOrchestrator(
             // normalised; none at all when neither has one (upstream 178b7ee1). A joined book
             // starts with empty tags (-map_metadata below), so only the catalogue's applies.
             val copyright = CopyrightTag.choose(
-                source = if (joinInputs == null) sourceTag(encryptedPath, "copyright") else null,
+                // A Widevine clear file has already been rebuilt; probing its tags with
+                // FFprobe is what crashes FFmpegKit's JNI table on xHE-AAC. The catalogue's
+                // copyright line is used instead.
+                source = if (joinInputs == null && !clearInput) sourceTag(encryptedPath, "copyright") else null,
                 book = metadata?.get("copyright"),
             )
 
@@ -2486,6 +2514,11 @@ class DownloadOrchestrator(
                 encodeDurationMs / 1000.0
             } else if (joinInputs != null) {
                 (planChapters[asin]?.maxOfOrNull { it.endMs } ?: 0L) / 1000.0
+            } else if (clearInput && expectedDurationSec != null && expectedDurationSec > 0) {
+                // The clear file's length is already known from its licence. Probing it with
+                // FFprobe here is what crashed a long-lived process on xHE-AAC; avoid the
+                // extra JNI session and use the announced length for progress.
+                expectedDurationSec
             } else {
                 com.arthenica.ffmpegkit.FFprobeKit
                     .getMediaInformation(encryptedPath)

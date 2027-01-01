@@ -40,9 +40,10 @@ data class AudioValidationResult(
  * statistics.
  *
  * [decode] false: the file is held to its container instead of decoded, for a codec
- * this FFmpeg has no decoder for (xHE-AAC). The stream must then exist and, when
- * [expectedDurationSec] is known, the file's length must be within a few seconds of it —
- * a wrongly rebuilt or truncated file is short, and one of garbage is not this long.
+ * this FFmpeg has no decoder for (xHE-AAC). The stream must then exist, every audio
+ * packet must demux, and, when [expectedDurationSec] is known, the file's length must
+ * be within a few seconds of it — a wrongly rebuilt or truncated file is short, and
+ * one of garbage is not this long.
  */
 suspend fun validateAudioFile(
     context: Context,
@@ -56,8 +57,25 @@ suspend fun validateAudioFile(
     try {
         Log.d(TAG, "Validating audio file: $filePath")
 
-        val probeSession = com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(filePath)
-        val duration = probeSession.mediaInformation?.duration?.toDoubleOrNull() ?: 0.0
+        // xHE-AAC has no decoder in this FFmpeg. Read its duration with Android's metadata
+        // reader instead of FFprobe, which keeps the FFmpegKit JNI session count low; a
+        // long-lived download process otherwise exhausts FFmpegKit's weak-global table.
+        val duration = if (!decode && expectedDurationSec != null && expectedDurationSec > 0) {
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(filePath)
+                retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()?.div(1000.0) ?: expectedDurationSec
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not read the container duration; using the licence's", e)
+                expectedDurationSec
+            } finally {
+                retriever.release()
+            }
+        } else {
+            val probeSession = com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(filePath)
+            probeSession.mediaInformation?.duration?.toDoubleOrNull() ?: 0.0
+        }
         if (duration <= 0) {
             Log.e(TAG, "Invalid duration: $duration")
             return@withContext AudioValidationResult(false, -1, "Could not determine file duration", 0.0)
@@ -73,9 +91,28 @@ suspend fun validateAudioFile(
                     "The file is ${formatLength(duration)} long; its licence says ${formatLength(expected)}", duration
                 )
             }
-            Log.d(TAG, "Validated on the container (no decoder for this codec here)")
+
+            // FFmpeg 6 can demux USAC/xHE-AAC but has no decoder for it. Copy the audio
+            // packets to the null muxer so every packet is read and its size checked
+            // against the file, without decoding or re-encoding. This catches a
+            // truncated or wrongly rebuilt file that still has a plausible duration.
+            Log.d(TAG, "Parsing audio packets (no decoder for this codec here)")
+            val parseCommand = "-v error -xerror -i \"$filePath\" -map 0:a:0 -c:a copy -f null -"
+            val parseSession = com.arthenica.ffmpegkit.FFmpegKit.execute(parseCommand)
+            if (!com.arthenica.ffmpegkit.ReturnCode.isSuccess(parseSession.returnCode)) {
+                val detail = parseSession.allLogsAsString.trim().take(500)
+                Log.e(TAG, "Audio packet parse failed (${parseSession.returnCode}): $detail")
+                return@withContext AudioValidationResult(
+                    false, -1,
+                    "Could not parse the audio packets: ${detail.ifBlank { "FFmpeg failed" }}", duration
+                )
+            }
+
+            Log.d(TAG, "Validated on the container and audio packet index (no decoder for this codec here)")
             onProgress(100, 0)
-            return@withContext AudioValidationResult(true, 0, "Validated on length", duration)
+            return@withContext AudioValidationResult(
+                true, 0, "Validated on container, length and audio packet index", duration
+            )
         }
 
         val validationLevel = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)

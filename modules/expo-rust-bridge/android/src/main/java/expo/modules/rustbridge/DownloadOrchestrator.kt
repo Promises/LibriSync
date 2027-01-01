@@ -2593,6 +2593,10 @@ class DownloadOrchestrator(
             }
             add("-t")
             add(String.format(java.util.Locale.US, "%.3f", durationSec))
+            // FFmpeg would copy the book's markers that touch this cut (this chapter and
+            // the edges of its neighbours), so players listed every chapter twice.
+            add("-map_chapters")
+            add("-1")
             add("-map")
             add("0:a:0")
             if (coverArtPath != null) {

@@ -31,8 +31,9 @@ shared Rust core describes a Pixel 6.
 
 A *profile* is a family with the version values it registers as, under an id. The
 account stores the one it was registered with (`identity.registration`), and its token
-refreshes, API headers, activation request and Widevine requests follow that, not what
-new sign-ins use. For accounts from before it was stored, the device type and serial
+refreshes, activation request and Widevine requests follow that, not what
+new sign-ins use. The API's device headers
+name the Android app for both, as licences are known to be granted that way. For accounts from before it was stored, the device type and serial
 format say which one it was:
 
 | Device type | Serial | Profile | |

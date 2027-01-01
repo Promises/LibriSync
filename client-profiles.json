@@ -10,7 +10,6 @@
   },
   "audible": {
     "api_user_agent": "Dalvik/2.1.0 (Linux; U; Android 14) com.audible.application 26.34.07 b:2090263407",
-    "iphone_api_user_agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0",
     "download_user_agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0",
     "widevine_player_user_agent": "com.audible.playersdk.player/3.79.0 (Linux;Android 11) AndroidXMedia3/1.3.0"
   },

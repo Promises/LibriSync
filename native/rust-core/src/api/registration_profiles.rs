@@ -19,8 +19,9 @@
 //! can be replaced by editing that file.
 //!
 //! A registration is fixed when it is made, so an account carries its profile
-//! ([`Identity::registration`]) and every request for it follows that, never the profile
-//! new sign-ins use.
+//! ([`Identity::registration`]) and its token refresh, activation and Widevine requests
+//! follow that, never the profile new sign-ins use. The API's device headers are still the
+//! Android app's for both families (see `api/client.rs`).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};

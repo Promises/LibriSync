@@ -2739,8 +2739,7 @@ async fn deregister_device_at(api_base: &str, account: &Account) -> Result<()> {
         .header("x-amzn-identity-auth-domain", &auth_domain)
         .header(
             "User-Agent",
-            crate::client_profiles::current()
-                .audible_user_agent(identity.registration_profile().family()),
+            crate::client_profiles::current().audible_api_user_agent,
         )
         .header(
             "Authorization",

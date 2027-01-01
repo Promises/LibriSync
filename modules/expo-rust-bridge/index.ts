@@ -2658,7 +2658,6 @@ export interface ClientProfiles {
   librofm_user_agent: string;
   librofm_app_version: string;
   audible_api_user_agent: string;
-  audible_iphone_api_user_agent: string;
   audible_download_user_agent: string;
   audiobooksdotcom_user_agent: string;
   audiobooksdotcom_api_key: string;

@@ -93,7 +93,7 @@
 //! ```
 
 use crate::api::auth::{Account, Locale};
-use crate::api::registration_profiles::RegistrationProfile;
+use crate::api::registration_profiles::{RegistrationFamily, RegistrationProfile};
 use crate::error::{LibationError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
@@ -224,6 +224,9 @@ pub struct ClientConfig {
     pub enable_cookies: bool,
 }
 
+/// The `x-adp-sw` value sent for iPhone registrations, as released up to v0.0.39.
+const IPHONE_ADP_SW: &str = "2090263407";
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
@@ -245,16 +248,6 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// The default configuration, identifying as the app `account` is registered as.
-    fn for_account(account: &Account) -> Self {
-        let mut config = Self::default();
-        if let Some(identity) = &account.identity {
-            config.user_agent = crate::client_profiles::current()
-                .audible_user_agent(identity.registration_profile().family());
-        }
-        config
-    }
-
     pub fn builder() -> ClientConfigBuilder {
         ClientConfigBuilder::new()
     }
@@ -425,8 +418,7 @@ impl AudibleClient {
     /// - HTTP client cannot be built
     /// - Authentication tokens are invalid or expired
     pub fn new(account: Account) -> Result<Self> {
-        let config = ClientConfig::for_account(&account);
-        Self::with_config(account, config)
+        Self::with_config(account, ClientConfig::default())
     }
 
     /// Create a new AudibleClient with custom configuration
@@ -1214,20 +1206,23 @@ impl AudibleClient {
                 );
             }
 
-            // Device identity, as the app this account is registered as presents it. The
-            // iPhone app's requests carry neither header (mkb79/Audible).
-            if let profile @ RegistrationProfile::Android(app) = &identity.registration_profile() {
-                headers.insert(
-                    "x-device-type-id",
-                    HeaderValue::from_static(profile.family().device_type()),
-                );
-                headers.insert(
-                    "x-adp-sw",
-                    HeaderValue::from_str(&app.app_version).map_err(|e| {
-                        LibationError::InvalidInput(format!("Invalid app version: {}", e))
-                    })?,
-                );
-            }
+            // Device identity: the Android app's, for iPhone registrations too. They don't
+            // match it, but licences are known to be granted this way (v0.0.32 onwards), so
+            // it stays until the iPhone app's own headers have been tried live.
+            headers.insert(
+                "x-device-type-id",
+                HeaderValue::from_static(RegistrationFamily::Android.device_type()),
+            );
+            let app_build = match identity.registration_profile() {
+                RegistrationProfile::Android(app) => app.app_version,
+                RegistrationProfile::Iphone(_) => IPHONE_ADP_SW.to_string(),
+            };
+            headers.insert(
+                "x-adp-sw",
+                HeaderValue::from_str(&app_build).map_err(|e| {
+                    LibationError::InvalidInput(format!("Invalid app version: {}", e))
+                })?,
+            );
 
             // `session-id` ties the request to the Amazon session the account was
             // registered through. The official app sends it on every API call; we are
@@ -2022,27 +2017,24 @@ mod tests {
         );
     }
 
-    // ----- Each account's own app -----
+    // ----- Device headers -----
 
     #[tokio::test]
-    async fn requests_identify_the_app_the_account_registered_as() {
+    async fn iphone_accounts_send_the_headers_licences_are_known_to_work_with() {
         let (url, seen) = test_support::serve(|_| test_support::json(200, "{}")).await;
         for device_type in ["A2CZJZGLK2JJVM", "A10KISP2GWF0E4"] {
-            let mut account = test_support::account("own-app", "Atna|token", 3600);
+            let mut account = test_support::account("device-headers", "Atna|token", 3600);
             account.identity.as_mut().unwrap().device_type = device_type.to_string();
             let client = AudibleClient::new(account).unwrap().with_base_url(&url);
             client.get::<serde_json::Value>("/1.0/library").await.unwrap();
         }
 
-        let requests = seen.lock().unwrap();
-        let profiles = crate::client_profiles::current();
-        let iphone = &requests[0];
-        assert!(iphone.contains(&format!("user-agent: {}\r\n", profiles.audible_iphone_api_user_agent)));
-        assert!(!iphone.contains("x-device-type-id") && !iphone.contains("x-adp-sw"), "{iphone}");
-        let android = &requests[1];
-        assert!(android.contains(&format!("user-agent: {}\r\n", profiles.audible_api_user_agent)));
-        assert!(android.contains("x-device-type-id: A10KISP2GWF0E4\r\n"), "{android}");
-        assert!(android.contains("x-adp-sw: 2090263407\r\n"), "{android}");
+        let user_agent = crate::client_profiles::current().audible_api_user_agent;
+        for request in seen.lock().unwrap().iter() {
+            assert!(request.contains(&format!("user-agent: {user_agent}\r\n")), "{request}");
+            assert!(request.contains("x-device-type-id: A10KISP2GWF0E4\r\n"), "{request}");
+            assert!(request.contains("x-adp-sw: 2090263407\r\n"), "{request}");
+        }
     }
 
     // ----- Empty access token (AudibleApi da6f39f) -----

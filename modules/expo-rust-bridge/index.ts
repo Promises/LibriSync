@@ -1054,6 +1054,9 @@ export interface ExpoRustBridgeModule {
   /** The last tag update's summary as JSON; null when none ran. */
   getLastTagUpdate(): RustResponse<{ json: string | null }>;
 
+  /** Full-screen QR scanner; null when the user backs out. Android only. */
+  scanQrCode(prompt: string): Promise<string | null>;
+
   /** Android folder picker that needs no pre-registered launcher; null on cancel. */
   pickDirectoryNative(): Promise<string | null>;
 
@@ -2658,6 +2661,14 @@ async function getLastDownloadScanSummary(): Promise<DownloadScanSummary | null>
  */
 function pickDirectoryNative(): Promise<string | null> {
   return NativeModule!.pickDirectoryNative();
+}
+
+/**
+ * Scan one QR code. Resolves with its text, or null when cancelled. The caller must hold
+ * the camera permission.
+ */
+export function scanQrCode(prompt: string): Promise<string | null> {
+  return NativeModule!.scanQrCode(prompt);
 }
 
 /**

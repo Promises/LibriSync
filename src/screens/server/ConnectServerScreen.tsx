@@ -15,16 +15,16 @@ import {
   ScrollView,
   Alert,
   Linking,
+  PermissionsAndroid,
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { Camera } from 'expo-camera';
 import Button from '../../components/Button';
 import Banner from '../../components/server/Banner';
 import MoveAccountsStep from '../../components/server/MoveAccountsStep';
-import QrScannerModal from '../../components/server/QrScannerModal';
+import { scanQrCode } from '../../../modules/expo-rust-bridge';
 import { usePairing, type PairMethod } from '../../components/server/usePairing';
 import { errorText, serverLabel } from '../../components/server/serverUi';
 import { useStyles } from '../../hooks/useStyles';
@@ -40,7 +40,6 @@ export default function ConnectServerScreen({ navigation }: any) {
   const [url, setUrl] = useState('');
   const [code, setCode] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [scanning, setScanning] = useState(false);
 
   if (connection) {
     return (
@@ -54,20 +53,23 @@ export default function ConnectServerScreen({ navigation }: any) {
   // The permission is asked for here, on the tap — never on opening the screen.
   const startScan = async () => {
     try {
-      const permission = await Camera.requestCameraPermissionsAsync();
-      if (permission.granted) {
-        setScanning(true);
+      const permission = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA);
+      if (permission === PermissionsAndroid.RESULTS.GRANTED) {
+        const data = await scanQrCode(
+          "Point the camera at the pairing QR code under Settings → Devices in the server's web UI.",
+        );
+        if (data !== null) onScanned(data);
         return;
       }
       Alert.alert(
         'Camera not allowed',
         'LibriSync needs the camera only to scan the pairing code. You can allow it in the system settings, or enter the address and code by hand.',
-        permission.canAskAgain
-          ? [{ text: 'OK' }]
-          : [
+        permission === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN
+          ? [
               { text: 'Cancel', style: 'cancel' },
               { text: 'Open Settings', onPress: () => Linking.openSettings() },
-            ],
+            ]
+          : [{ text: 'OK' }],
       );
     } catch (e) {
       Alert.alert('Camera unavailable', errorText(e));
@@ -75,7 +77,6 @@ export default function ConnectServerScreen({ navigation }: any) {
   };
 
   const onScanned = (data: string) => {
-    setScanning(false);
     const link = parsePairingLink(data);
     if (!link) {
       Alert.alert(
@@ -111,21 +112,25 @@ export default function ConnectServerScreen({ navigation }: any) {
             This phone browses the server's library and pulls books onto the phone.
           </Text>
 
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Scan the QR code</Text>
-            <Text style={styles.caption}>
-              In the server's web UI, open Settings → Devices and pair a phone.
-            </Text>
-            <Button
-              title="Scan QR code"
-              onPress={startScan}
-              variant="filled"
-              state="primary"
-              disabled={busy}
-            />
-          </View>
+          {Platform.OS === 'android' && (
+            <>
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Scan the QR code</Text>
+                <Text style={styles.caption}>
+                  In the server's web UI, open Settings → Devices and pair a phone.
+                </Text>
+                <Button
+                  title="Scan QR code"
+                  onPress={startScan}
+                  variant="filled"
+                  state="primary"
+                  disabled={busy}
+                />
+              </View>
 
-          <Text style={styles.divider}>or enter the details</Text>
+              <Text style={styles.divider}>or enter the details</Text>
+            </>
+          )}
 
           <View style={styles.card}>
             <View style={styles.segment} accessibilityRole="tablist">
@@ -206,7 +211,6 @@ export default function ConnectServerScreen({ navigation }: any) {
         </ScrollView>
       </KeyboardAvoidingView>
 
-      <QrScannerModal visible={scanning} onScanned={onScanned} onClose={() => setScanning(false)} />
     </SafeAreaView>
   );
 }

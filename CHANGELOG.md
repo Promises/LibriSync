@@ -4,6 +4,20 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## v0.0.39
+
+- Audiobooks.com books are now saved as a real M4B with chapters when Download Format is
+  Single file (M4B), as other books are. Until now they stayed MP3, and some players showed
+  no chapters, title or cover. The store only offers MP3, so the book is converted on your
+  phone: a long one can take an hour, in the background. If you download a book again that
+  you have as an MP3, delete the old file first, or you'll have both.
+- Fixed: with MP3 per chapter, some players listed every chapter twice. Applies to new
+  downloads.
+- The QR scanner for connecting to a LibriSync Server no longer uses Google's scanning
+  library. LibriSync now contains no Google tracking components, and the app is smaller.
+- Cancelling a book that is being converted always stops it.
+- The audio library LibriSync uses is now built in the open, from published source code.
+
 ## v0.0.38
 
 - New: Audible marketplaces. Audible keeps a separate library for each country, so a title

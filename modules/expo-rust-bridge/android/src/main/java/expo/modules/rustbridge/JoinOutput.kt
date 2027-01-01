@@ -8,7 +8,8 @@ package expo.modules.rustbridge
  * - AAC tracks are stream-copied into one M4B (which the MP3 format then cuts by chapter).
  * - MP3 tracks with the MP3 format are stream-copied into one MP3, also cut by chapter.
  * - MP3 tracks with the single-file format are encoded to AAC: the setting promises an M4B,
- *   and a joined MP3's ID3 chapter markers are ignored by many players.
+ *   and a joined MP3's ID3 chapter markers depend on the player (FFmpeg's default ID3v2.4
+ *   tags aren't read at all by some).
  */
 enum class JoinOutput(
     val extension: String,

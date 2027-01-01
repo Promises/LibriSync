@@ -3296,7 +3296,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
 
-            let result = RUNTIME.block_on(async {
+            // The licence data as JSON: a Widevine licence has a different shape from the
+            // standard one, so the block yields JSON rather than one struct for both.
+            let result: serde_json::Value = RUNTIME.block_on(async {
                 let quality = match params.quality.as_str() {
                     "Low" => crate::api::content::DownloadQuality::Low,
                     "Normal" => crate::api::content::DownloadQuality::Normal,
@@ -3321,7 +3323,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                             crate::api::widevine::LicensedDownload::Widevine(widevine) => {
                                 // The licence data for the Widevine path; the standard
                                 // licence's fields below do not apply to it.
-                                return Ok(widevine_license_info(&client, widevine).await?);
+                                return widevine_license_info(widevine).await;
                             }
                             crate::api::widevine::LicensedDownload::Standard(license) => license,
                         }
@@ -3423,7 +3425,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                     }
                 };
 
-                Ok::<_, crate::LibationError>(LicenseInfo {
+                let license = LicenseInfo {
                     download_url: license.download_url,
                     total_bytes,
                     drm_type: format!("{:?}", license.drm_type),
@@ -3434,6 +3436,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetDow
                     activation_bytes,
                     request_headers,
                     throttled_fallback: license.throttled_fallback,
+                };
+                serde_json::to_value(license).map_err(|e| {
+                    crate::LibationError::InternalError(format!("Could not serialize the licence: {e}"))
                 })
             })?;
 
@@ -3640,6 +3645,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeWidevi
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
 
+            use std::io::Write;
             let mut file = std::fs::File::open(&params.path)
                 .map_err(|e| crate::LibationError::FileIoError(format!("Cannot open {}: {e}", params.path)))?;
             let table = crate::crypto::widevine::CencMp4::parse(&mut file)?;
@@ -3705,6 +3711,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeWidevi
 
         match (move || -> crate::Result<String> {
             use crate::crypto::widevine::rebuild_clear;
+            use std::io::Write;
             let params_str = params_str_result?;
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;

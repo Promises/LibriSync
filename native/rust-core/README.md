@@ -62,10 +62,10 @@ Uses C FFI to expose Rust functions to Swift/Objective-C:
 All functions are available on both platforms with identical JSON APIs:
 
 ### Authentication
-- `generateOAuthUrl` - Generate a URL, PKCE verifier and Android device serial
-- `nativeSignInCookies` / `rust_sign_in_cookies` - Get Android sign-in cookies for the selected store and serial. On Android, Expo's `prepareSignIn` installs them in the WebView.
+- `generateOAuthUrl` - Generate a URL, PKCE verifier and device serial
+- `nativeSignInCookies` / `rust_sign_in_cookies` - Get the sign-in cookies for the selected store and serial, null for an iPhone sign-in. On Android, Expo's `prepareSignIn` installs them in the WebView.
 - `parseOAuthCallback` - Extract the authorization code from the store's Audible redirect
-- `exchangeAuthCode` - Register the Android device and return its tokens and identity
+- `exchangeAuthCode` - Register the device and return its tokens and identity
 - `refreshAccessToken` - Refresh expired access token
 - `getActivationBytes` - Get DRM activation bytes
 

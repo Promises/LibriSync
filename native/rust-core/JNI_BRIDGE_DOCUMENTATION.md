@@ -50,7 +50,8 @@ external fun nativeGenerateOAuthUrl(paramsJson: String): String
 ```json
 {
   "locale_code": "us",
-  "device_serial": ""
+  "device_serial": "",
+  "audible_quality": "standard"
 }
 ```
 
@@ -60,6 +61,7 @@ external fun nativeGenerateOAuthUrl(paramsJson: String): String
   "success": true,
   "data": {
     "authorization_url": "https://www.amazon.com/ap/signin?...",
+    "redirect_uri": "https://www.amazon.com/ap/maplanding",
     "device_serial": "0123456789abcdefabcd",
     "pkce_verifier": "base64_encoded_verifier",
     "state": "uuid_state_value"
@@ -67,7 +69,8 @@ external fun nativeGenerateOAuthUrl(paramsJson: String): String
 }
 ```
 
-An empty `device_serial` generates a fresh Android installation serial.
+An empty `device_serial` starts a sign-in: it picks what to register as (Android for the
+`xhe` and `spatial` qualities, otherwise the default) and generates its serial.
 Use the returned value for the following calls. Supported locales are `us`,
 `uk`, `de`, `fr`, `ca`, `au`, `it`, `es`, `in`, `jp` and `br`.
 
@@ -109,7 +112,7 @@ external fun nativeParseOAuthCallback(paramsJson: String): String
 ---
 
 #### 3. `exchangeAuthCode`
-Register the same Android device that opened the login page. The Expo module
+Register the same device that opened the login page. The Expo module
 supplies the same `device_profile` here as for cookie preparation. Omitting it
 uses the Rust default profile.
 

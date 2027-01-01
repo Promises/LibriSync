@@ -80,18 +80,19 @@ LibriSync is and always will be free and open source here on GitHub.
 
 ### Updating an Audible account
 
-New sign-ins register LibriSync as an Android phone. To update an existing account,
-open **Accounts**, select the marked account and tap **Sign In Again**. Use the same
-Amazon login to keep your library, downloads and selected marketplaces.
+Audible sometimes stops accepting the kind of device an account was registered as. The app
+then marks the account: open **Accounts**, select it and tap **Sign In Again**. Use the
+same Amazon login to keep your library, downloads and selected marketplaces.
 [How device registration works](AUDIBLE_DEVICE_REGISTRATION.md)
 
 ### Audible audio quality
 
-Audible serves its Android app two renditions that the old iPhone registration could
-not ask for: **xHE-AAC** (everyday books) and **spatial audio** (Dolby E-AC-3/Atmos on
+Audible serves its Android app two renditions that an iPhone registration cannot
+ask for: **xHE-AAC** (everyday books) and **spatial audio** (Dolby E-AC-3/Atmos on
 titles that have it). Both come under Widevine DRM, which only an Android registration
-can license. In **Settings → Audible Audio Quality**, choose xHE-AAC or Spatial and
-LibriSync downloads that rendition, decrypts it on your phone through its Widevine DRM,
+can license. In **Settings → Audible Audio Quality**, choose xHE-AAC or Spatial and, if
+the app asks for it, sign in again so the account is registered as Android. LibriSync
+downloads that rendition, decrypts it on your phone through its Widevine DRM,
 and saves it as the same M4B as before, without re-encoding: the file holds exactly the
 audio Audible served, and a spatial title keeps every channel. It needs a phone with
 hardware-backed Widevine (L1) and the single-file format; a Standard (AAC-LC) download is

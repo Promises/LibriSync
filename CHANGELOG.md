@@ -6,6 +6,11 @@ history (no changelog was kept before v0.0.24), so wording is approximate.
 
 ## Unreleased
 
+- New: LibriSync can register with Audible as an iPhone or as an Android phone. iPhone stays
+  the default. Choosing xHE-AAC or Spatial needs Android, and the app says when that means
+  signing in again.
+- Improved: if Audible stops accepting a kind of sign-in, LibriSync can switch new sign-ins
+  and ask only the affected accounts to sign in again, without an app update.
 - New: Settings → Audible Audio Quality. **xHE-AAC** saves the rendition the Audible app
   plays on Android (better speech quality at the same size than the AAC-LC file), and
   **Spatial** saves Dolby E-AC-3/Atmos titles with every channel, where before they were

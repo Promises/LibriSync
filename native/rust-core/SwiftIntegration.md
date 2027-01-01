@@ -95,6 +95,7 @@ class RustBridge {
 
     struct OAuthUrlResult: Codable {
         let authorizationUrl: String
+        let redirectUri: String
         let pkceVerifier: String
         let state: String
         let deviceSerial: String
@@ -113,7 +114,7 @@ class RustBridge {
         let sid: String
     }
 
-    static func signInCookies(localeCode: String, deviceSerial: String) throws -> SignInCookies {
+    static func signInCookies(localeCode: String, deviceSerial: String) throws -> SignInCookies? {
         try callRust { rust_sign_in_cookies(localeCode, deviceSerial) }
     }
 
@@ -311,7 +312,7 @@ class RustBridge {
 
 ### Example 1: OAuth Flow
 
-The bridge uses the shared Android profile. Pass an empty string to generate
+The bridge uses the default [registration profile](../../AUDIBLE_DEVICE_REGISTRATION.md). Pass an empty string to generate
 a serial and keep the verifier in memory until the callback or cancellation.
 Set the [sign-in cookies](../../AUDIBLE_DEVICE_REGISTRATION.md) in the WebView's
 cookie store before loading the returned URL.
@@ -319,11 +320,11 @@ cookie store before loading the returned URL.
 ```swift
 let flow = try RustBridge.generateOAuthUrl(localeCode: "us", deviceSerial: "")
 let cookies = try RustBridge.signInCookies(localeCode: "us", deviceSerial: flow.deviceSerial)
-// After installing cookies, navigate to flow.authorizationUrl.
+// After installing cookies, if there are any, navigate to flow.authorizationUrl.
 
 // In the WebView delegate, consume the selected store's callback just once.
 func finishSignIn(_ callbackUrl: String, flow: RustBridge.OAuthUrlResult) throws -> RustBridge.Registration {
-    guard callbackUrl.hasPrefix("https://www.audible.com/ap/maplanding?") else {
+    guard callbackUrl.hasPrefix(flow.redirectUri + "?") else {
         throw RustBridgeError.invalidResponse
     }
     let code = try RustBridge.parseOAuthCallback(callbackUrl: callbackUrl)

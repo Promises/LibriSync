@@ -413,7 +413,7 @@ decrypter.decrypt_file("audiobook.aax", "audiobook.m4b").await?;
 
 ### Audible sign-in
 
-The Android app uses a new 20-character hex serial and PKCE for each registration.
+Each registration uses a new serial, in the format of its [profile](../../AUDIBLE_DEVICE_REGISTRATION.md), and PKCE.
 The selected marketplace determines the Amazon login and Audible callback hosts.
 See [Audible device registration](../../AUDIBLE_DEVICE_REGISTRATION.md) for
 the device profile, cookie setup and regression checks.

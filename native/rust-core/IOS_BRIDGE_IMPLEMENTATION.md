@@ -20,8 +20,8 @@ Main C FFI bridge implementation with all exported functions.
 **Functions Implemented:**
 
 #### Authentication Functions
-- `rust_generate_oauth_url()` - Generate an authorization URL with PKCE and an Android serial
-- `rust_sign_in_cookies()` - Prepare the Android sign-in cookies for this store and serial
+- `rust_generate_oauth_url()` - Generate an authorization URL with PKCE and a device serial
+- `rust_sign_in_cookies()` - Prepare the sign-in cookies for this store and serial (null for an iPhone sign-in)
 - `rust_parse_oauth_callback()` - Parse OAuth callback URL for auth code
 - `rust_exchange_auth_code()` - Exchange auth code for access/refresh tokens
 - `rust_refresh_access_token()` - Refresh expired access token

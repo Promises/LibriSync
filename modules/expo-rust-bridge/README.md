@@ -50,7 +50,7 @@ await prepareSignIn('us', flowData.deviceSerial);
 // Navigate the same WebView to flowData.url.
 
 // On the first matching redirect, stop navigation and exchange the code.
-if (isAudibleSignInCallback(callbackUrl, 'audible.com')) {
+if (isAudibleSignInCallback(callbackUrl, flowData.redirectUri)) {
   const registration = await completeOAuthFlow(
     callbackUrl,
     'us',
@@ -102,10 +102,10 @@ try {
 
 High-level helper functions for common operations:
 
-- `initiateOAuth()` creates the Android serial, verifier and sign-in URL
+- `initiateOAuth()` picks what to register as and creates the serial, verifier and sign-in URL
 - `prepareSignIn()` installs the WebView cookies for the selected marketplace
 - `isAudibleSignInCallback()` checks the redirect before exchanging the code
-- `completeOAuthFlow()` registers the Android device
+- `completeOAuthFlow()` registers the device
 - `audibleAccountFromRegistration()` builds an account from the registration
 - `refreshToken()`: Refresh expired access token
 - `getActivationBytes()`: Get DRM decryption key

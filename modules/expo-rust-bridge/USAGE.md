@@ -87,7 +87,7 @@ function getSupportedLocales() {
 ### Step 2: Prepare the WebView
 
 Start with an incognito WebView displaying a blank local page. Android clears
-cookies when the WebView mounts. On the first `onLoad`, generate the Android
+cookies when the WebView mounts. On the first `onLoad`, generate the
 registration serial, then wait for the native module to install the sign-in
 cookies before navigating the same WebView to `flow.url`.
 
@@ -119,7 +119,7 @@ import {
 import type { Locale, OAuthFlowData } from '../modules/expo-rust-bridge';
 
 async function finishLogin(url: string, locale: Locale, flow: OAuthFlowData) {
-  if (!isAudibleSignInCallback(url, locale.domain)) {
+  if (!isAudibleSignInCallback(url, flow.redirectUri)) {
     throw new Error('Unexpected Audible redirect');
   }
   const registration = await completeOAuthFlow(

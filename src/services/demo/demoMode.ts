@@ -34,6 +34,7 @@ export interface FilterSortParams {
   searchQuery?: string | null;
   series?: string | string[] | null;
   category?: string | string[] | null;
+  spatialOnly?: boolean;
   sortField?: string | null;
   sortDirection?: string | null;
 }
@@ -72,7 +73,7 @@ function compareBooks(a: DemoBook, b: DemoBook, field: string): number {
 
 /**
  * Replicates the subset of `getBooksWithFilters` the Audible UI relies on:
- * search, series/category filters, sort (field + direction), and pagination.
+ * search, series/category and spatial filters, sort (field + direction), and pagination.
  */
 export function filterSortPaginate(
   source: DemoBook[],
@@ -86,6 +87,7 @@ export function filterSortPaginate(
   const categoryList = toList(params.category);
 
   let filtered = source.filter(book => {
+    if (params.spatialOnly && !book.is_spatial) return false;
     if (query && !matchesSearch(book, query)) return false;
     if (seriesList.length && !seriesList.includes(book.series_name ?? '')) return false;
     if (categoryList.length && !categoryList.includes(book.category ?? '')) return false;

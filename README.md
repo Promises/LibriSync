@@ -23,6 +23,10 @@ Sign in to Audible, Libro.fm and Chirp, with several accounts per store if you l
 book lands in one library with cover art, series, narrators and length, and you can filter by
 store or account. Audible podcasts are included.
 
+Tap an Audible book to see **Available versions** from your last sync. **Check Audible**
+refreshes that title from the catalog. To find titles offered in spatial audio, open
+**Search → Filter → Spatial Audio only** in the library. Playback stays in stereo.
+
 **Browse & download free audiobooks**
 Discover thousands of free public domain audiobooks from LibriVox. No account needed:
 search by title or author and download straight to your device.

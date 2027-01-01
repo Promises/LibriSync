@@ -39,7 +39,8 @@
 //! - `num_results` - Page size (default 50, max 1000)
 //! - `page` - Page number (starts at 1)
 //! - `response_groups` - Comma-separated list of data groups to include:
-//!   - `media` - Media metadata (formats, codecs)
+//!   - `media` - Cover images
+//!   - `product_attrs` - Available codecs and audio assets
 //!   - `product_desc` - Product description
 //!   - `product_extended_attrs` - Extended attributes
 //!   - `relationships` - Series/episode relationships
@@ -69,13 +70,13 @@
 
 use crate::api::auth::Account;
 use crate::api::client::AudibleClient;
-use crate::error::Result;
+use crate::error::{LibationError, Result};
 use crate::storage::models::{ContentType, NewCategoryLadder, Role};
 use crate::storage::queries::CURRENT_SYNC_OF_ACCOUNT_2;
 use crate::storage::{Database, WriteTransaction};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::SqliteConnection;
+use sqlx::{types::Json, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 
 fn null_to_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -84,6 +85,21 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A bad format entry should not cost the title or its other encodings.
+fn audio_entries<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let serde_json::Value::Array(entries) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
 }
 
 /// A contributor list as Audible sends it, cleaned: `null` lists and `null` entries are
@@ -205,6 +221,7 @@ impl Default for LibraryOptions {
             response_groups: [
                 "rating",
                 "media",
+                "product_attrs",
                 "relationships",
                 "product_desc",
                 "contributors",
@@ -328,15 +345,11 @@ pub struct LibraryItem {
     pub is_abridged: Option<bool>,
 
     /// Available audio codecs
-    #[serde(
-        rename = "available_codecs",
-        default,
-        deserialize_with = "null_to_default"
-    )]
+    #[serde(default, deserialize_with = "audio_entries")]
     pub available_codecs: Vec<CodecInfo>,
 
     /// Asset details (includes is_spatial for Dolby Atmos)
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(default, deserialize_with = "audio_entries")]
     pub asset_details: Vec<AssetDetail>,
 
     // === CONTRIBUTORS ===
@@ -493,12 +506,40 @@ impl LibraryItem {
         self.product_images.get("500").cloned()
     }
 
-    /// Check if spatial audio (Dolby Atmos)
-    /// Reference: BookImporter.cs:169
+    /// Whether Audible offers this title in spatial audio (Dolby Atmos).
     pub fn is_spatial(&self) -> bool {
+        self.spatial_availability().unwrap_or(false)
+    }
+
+    // A partial response can omit format information. Only an explicit set of
+    // non-spatial assets should clear a previously known spatial edition.
+    fn spatial_availability(&self) -> Option<bool> {
         self.asset_details
             .iter()
-            .any(|a| a.is_spatial.unwrap_or(false))
+            .filter_map(|asset| asset.is_spatial)
+            .reduce(|available, spatial| available || spatial)
+    }
+
+    fn audio_codecs(&self) -> Option<Json<Vec<&CodecInfo>>> {
+        let codecs: Vec<_> = self
+            .available_codecs
+            .iter()
+            .filter(|c| c.name.is_some() || c.enhanced_codec.is_some() || c.format.is_some())
+            .collect();
+        (!codecs.is_empty()).then_some(Json(codecs))
+    }
+
+    // Asset details also contain unrelated features such as recaps and previews.
+    // Only retain entries that identify an encoding or report spatial availability.
+    fn audio_assets(&self) -> Option<Json<Vec<&AssetDetail>>> {
+        let assets: Vec<_> = self
+            .asset_details
+            .iter()
+            .filter(|asset| {
+                asset.is_spatial.is_some() || asset.codec.is_some() || asset.format.is_some()
+            })
+            .collect();
+        (!assets.is_empty()).then_some(Json(assets))
     }
 
     /// Get publication date (tries multiple date fields)
@@ -666,18 +707,18 @@ fn relationship_order(sort: Option<i64>, sequence: Option<&str>) -> Option<i64> 
 }
 
 /// Codec information
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodecInfo {
     /// Codec name (e.g., "aax", "mp4_22_64")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_only")]
     pub name: Option<String>,
 
-    /// Enhanced codec format (e.g., "format4")
-    #[serde(default)]
+    /// Encoding identifier (e.g., "LC_128_44100_stereo")
+    #[serde(default, deserialize_with = "string_only")]
     pub enhanced_codec: Option<String>,
 
     /// Format type (e.g., "Format4")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_only")]
     pub format: Option<String>,
 
     /// Is Kindle enhanced
@@ -686,18 +727,22 @@ pub struct CodecInfo {
 }
 
 /// Asset detail information
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetDetail {
+    /// Asset name, for example "Dolby".
+    #[serde(default, deserialize_with = "string_only")]
+    pub name: Option<String>,
+
     /// Is spatial audio (Dolby Atmos)
     #[serde(rename = "is_spatial", default)]
     pub is_spatial: Option<bool>,
 
     /// Codec
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_only")]
     pub codec: Option<String>,
 
     /// Format
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_only")]
     pub format: Option<String>,
 }
 
@@ -1029,6 +1074,98 @@ pub(crate) fn total_count_header(headers: &reqwest::header::HeaderMap) -> Option
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<i32>().ok())
         .filter(|total| *total >= 0)
+}
+
+// ============================================================================
+// AUDIO VERSIONS
+// ============================================================================
+
+/// Audio metadata is only read when a title is opened. The paged library and
+/// background workers only need the much smaller `is_spatial` flag.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct BookAudioVersions {
+    pub available_codecs: Option<Json<Vec<CodecInfo>>>,
+    pub audio_assets: Option<Json<Vec<AssetDetail>>>,
+    pub is_spatial: bool,
+    /// Marketplace that supplied this title, used for a catalogue lookup.
+    #[serde(skip)]
+    locale: String,
+}
+
+/// Read the versions reported by the most recent sync of this Audible title.
+async fn book_audio_versions(pool: &sqlx::SqlitePool, asin: &str) -> Result<BookAudioVersions> {
+    Ok(sqlx::query_as(
+        "SELECT available_codecs, audio_assets, is_spatial, locale FROM Books
+         WHERE audible_product_id = ? AND COALESCE(source, 'audible') = 'audible'",
+    )
+    .bind(asin)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Opening the detail sheet reads only SQLite. A user can also check a title
+/// imported before versions were stored, without syncing their entire library.
+pub async fn get_book_audio_versions(
+    db: &Database,
+    asin: &str,
+    check_catalog: bool,
+) -> Result<BookAudioVersions> {
+    let saved = book_audio_versions(db.pool(), asin).await?;
+    if !check_catalog {
+        return Ok(saved);
+    }
+
+    // The public catalogue needs no account credentials. Use the title's own
+    // marketplace, including for books imported from an additional store.
+    let client = AudibleClient::for_store(Account::new("catalog".into())?, Some(&saved.locale))?
+        .single_attempt();
+    refresh_audio_versions(&client, db, asin).await
+}
+
+async fn refresh_audio_versions(
+    client: &AudibleClient,
+    db: &Database,
+    asin: &str,
+) -> Result<BookAudioVersions> {
+    #[derive(Deserialize)]
+    struct Response {
+        product: LibraryItem,
+    }
+
+    if asin.is_empty() || !asin.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(LibationError::InvalidInput("Invalid Audible ASIN".into()));
+    }
+    let path = format!("/1.0/catalog/products/{asin}");
+    let groups = [("response_groups", "product_attrs")];
+    let response: Response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.get_unauthenticated(&path, &groups),
+    )
+    .await
+    .map_err(|_| LibationError::Timeout(10))??;
+    let item = response.product;
+    if !item.asin.eq_ignore_ascii_case(asin) {
+        return Err(LibationError::InvalidApiResponse {
+            message: "Audible returned a different title".into(),
+            response_body: None,
+        });
+    }
+
+    // A catalogue result has no ownership information. Never pass it through
+    // library import, which would replace account, purchase and download data.
+    sqlx::query(
+        "UPDATE Books SET available_codecs = COALESCE(?, available_codecs),
+                          audio_assets = COALESCE(?, audio_assets),
+                          is_spatial = COALESCE(?, is_spatial)
+         WHERE audible_product_id = ? AND COALESCE(source, 'audible') = 'audible'",
+    )
+    .bind(item.audio_codecs())
+    .bind(item.audio_assets())
+    .bind(item.spatial_availability())
+    .bind(asin)
+    .execute(db.pool())
+    .await?;
+    book_audio_versions(db.pool(), asin).await
 }
 
 // ============================================================================
@@ -2618,9 +2755,9 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem, store: &st
             content_type, locale, picture_id, picture_large, is_abridged, is_spatial,
             date_published, language, rating_overall, rating_performance, rating_story,
             pdf_url, is_finished, is_downloadable, is_ayce, origin_asin, episode_number,
-            content_delivery_type, copyright, created_at, updated_at
+            content_delivery_type, copyright, available_codecs, audio_assets, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
         "#,
     )
     .bind(item.asin.as_str())
@@ -2647,6 +2784,8 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem, store: &st
     .bind(episode_number)
     .bind(content_delivery_type)
     .bind(item.copyright.as_deref())
+    .bind(item.audio_codecs())
+    .bind(item.audio_assets())
     .execute(&mut *conn)
     .await?;
 
@@ -2655,7 +2794,7 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem, store: &st
 
 /// Update existing book record
 ///
-/// Fields a response can simply leave out (description, pictures, date, language,
+/// Fields a response can simply leave out (description, pictures, date, language, spatial audio,
 /// copyright, finished state, supplement) are not overwritten with nothing: "don't
 /// overwrite with default values", as upstream's `Book.UpdateBookDetails` puts it. The
 /// description is rewritten whenever the response has one, which is also what turns
@@ -2666,7 +2805,7 @@ async fn create_book(conn: &mut SqliteConnection, item: &LibraryItem, store: &st
 async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryItem) -> Result<()> {
     let length_in_minutes = item.length_in_minutes.unwrap_or(0);
     let is_abridged = item.is_abridged.unwrap_or(false);
-    let is_spatial = item.is_spatial();
+    let is_spatial = item.spatial_availability();
     let language = normalize_language(item.language.as_deref());
     let date_published = item.get_publication_date();
 
@@ -2705,7 +2844,10 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
     sqlx::query(
         r#"
         UPDATE Books
-        SET title = ?, subtitle = ?, length_in_minutes = ?, is_abridged = ?, is_spatial = ?,
+        SET title = ?, subtitle = ?, length_in_minutes = ?, is_abridged = ?,
+            is_spatial = COALESCE(?, is_spatial),
+            available_codecs = COALESCE(?, available_codecs),
+            audio_assets = COALESCE(?, audio_assets),
             date_published = COALESCE(?, date_published),
             language = COALESCE(?, language),
             picture_id = COALESCE(?, picture_id),
@@ -2731,6 +2873,8 @@ async fn update_book(conn: &mut SqliteConnection, book_id: i64, item: &LibraryIt
     .bind(length_in_minutes)
     .bind(is_abridged)
     .bind(is_spatial)
+    .bind(item.audio_codecs())
+    .bind(item.audio_assets())
     .bind(date_published)
     .bind(language.as_deref())
     .bind(picture_id)
@@ -3485,6 +3629,10 @@ mod tests {
         assert!(options.number_of_results_per_page <= 1000);
         assert_eq!(options.page_number, 1);
         assert!(options.response_groups.contains("media"));
+        assert!(options
+            .response_groups
+            .split(',')
+            .any(|g| g == "product_attrs"));
         assert!(options.response_groups.contains("contributors"));
     }
 
@@ -4475,6 +4623,192 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ library listing
+
+    #[tokio::test]
+    async fn synced_audio_versions_keep_distinct_encodings_and_skip_non_audio_assets() {
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([{
+            "asin": "B1", "title": "First",
+            "available_codecs": [
+                {"name": "aax_44_64", "enhanced_codec": "LC_64_44100_stereo"},
+                null, {"name": 123}, {}, {"name": " "},
+                {"name": "aax_44_128", "enhanced_codec": "LC_128_44100_stereo"},
+                {"name": "other", "enhanced_codec": "future_codec"}
+            ],
+            "asset_details": [
+                {"name": "audio-discovery"}, {"name": "AI_SSF_RECAP"},
+                null, {"name": "Dolby", "is_spatial": true, "format": {}}
+            ]
+        }]));
+        client().import_items(&db, &page, "acct").await.unwrap();
+        let saved = get_book_audio_versions(&db, "B1", false).await.unwrap();
+        let json = serde_json::to_value(saved).unwrap();
+        assert_eq!(json["available_codecs"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            json["available_codecs"][1]["enhanced_codec"],
+            "LC_128_44100_stereo"
+        );
+        assert_eq!(json["available_codecs"][2]["name"], "other");
+        assert_eq!(json["audio_assets"].as_array().unwrap().len(), 1);
+        assert_eq!(json["audio_assets"][0]["name"], "Dolby");
+        assert_eq!(json["is_spatial"], true);
+
+        // Empty and unusable results are not evidence that the saved encodings went away.
+        let sparse = items(serde_json::json!([{
+            "asin": "B1", "available_codecs": [null, {}, {"name": " "}]
+        }]));
+        client().import_items(&db, &sparse, "acct").await.unwrap();
+        let saved = book_audio_versions(db.pool(), "B1").await.unwrap();
+        assert_eq!(saved.available_codecs.unwrap().len(), 3);
+
+        let update = items(serde_json::json!([{
+            "asin": "B1", "available_codecs": [{"name": "aax"}]
+        }]));
+        client().import_items(&db, &update, "acct").await.unwrap();
+        let saved = book_audio_versions(db.pool(), "B1").await.unwrap();
+        assert_eq!(saved.available_codecs.unwrap().len(), 1);
+        assert_eq!(
+            saved.audio_assets.unwrap()[0].name.as_deref(),
+            Some("Dolby")
+        );
+        assert!(saved.is_spatial);
+    }
+
+    #[tokio::test]
+    async fn checking_audio_versions_only_updates_the_requested_books_formats() {
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([{"asin": "B1", "title": "Library title"}]));
+        client().import_items(&db, &page, "acct").await.unwrap();
+        let (url, seen) = test_support::serve(|_| {
+            test_support::json(
+                200,
+                r#"{"product":{
+                "asin":"B1","title":"Catalogue title",
+                "available_codecs":[{"name":"aax","format":"Enhanced"}],
+                "asset_details":[{"name":"Dolby","is_spatial":true}]
+            }}"#,
+            )
+        })
+        .await;
+        let refreshed = refresh_audio_versions(&client().with_base_url(&url), &db, "B1")
+            .await
+            .unwrap();
+        assert!(refreshed.is_spatial);
+        let saved = get_book_audio_versions(&db, "B1", false).await.unwrap();
+        assert_eq!(
+            saved.available_codecs.unwrap()[0].name.as_deref(),
+            Some("aax")
+        );
+        let book = crate::storage::queries::find_book_by_asin(db.pool(), "B1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(book.title, "Library title");
+        assert!(book.is_spatial);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            test_support::path(&requests[0]),
+            "/1.0/catalog/products/B1?response_groups=product_attrs"
+        );
+    }
+
+    #[tokio::test]
+    async fn checking_the_wrong_product_cannot_replace_saved_audio_versions() {
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([{
+            "asin": "B1", "available_codecs": [{"name": "original"}]
+        }]));
+        client().import_items(&db, &page, "acct").await.unwrap();
+        let (url, _) = test_support::serve(|_| {
+            test_support::json(
+                200,
+                r#"{"product":{"asin":"B2","available_codecs":[{"name":"other"}]}}"#,
+            )
+        })
+        .await;
+        let result = refresh_audio_versions(&client().with_base_url(&url), &db, "B1").await;
+        assert!(result.is_err());
+        let saved = book_audio_versions(db.pool(), "B1").await.unwrap();
+        assert_eq!(
+            saved.available_codecs.unwrap()[0].name.as_deref(),
+            Some("original")
+        );
+    }
+
+    #[tokio::test]
+    async fn spatial_filter_checks_all_assets_before_counting_and_paging() {
+        use crate::storage::queries::{
+            count_books_with_filters, list_books_with_filters, BookQueryParams,
+        };
+
+        let db = Database::new_in_memory().await.unwrap();
+        let page = items(serde_json::json!([
+            {"asin": "A", "title": "Alpha", "asset_details": [{"is_spatial": false}]},
+            {"asin": "B", "title": "Bravo", "asset_details": [
+                {"is_spatial": false}, {"is_spatial": true}
+            ]},
+            {"asin": "C", "title": "Charlie", "asset_details": null},
+            {"asin": "D", "title": "Delta", "asset_details": [{"is_spatial": true}]}
+        ]));
+        client().import_items(&db, &page, "acct").await.unwrap();
+
+        let mut params = BookQueryParams::with_defaults();
+        params.limit = 1;
+        assert_eq!(
+            count_books_with_filters(db.pool(), &params).await.unwrap(),
+            4
+        );
+
+        params.spatial_only = true;
+        assert_eq!(
+            count_books_with_filters(db.pool(), &params).await.unwrap(),
+            2
+        );
+        for (offset, asin) in [(0, "B"), (1, "D")] {
+            params.offset = offset;
+            let books = list_books_with_filters(db.pool(), &params).await.unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].audible_product_id, asin);
+            assert!(books[0].is_spatial);
+        }
+
+        params.offset = 0;
+        params.search_query = Some("l".into()); // Alpha, Charlie and Delta
+        params.accounts = vec!["acct".into()];
+        assert_eq!(
+            count_books_with_filters(db.pool(), &params).await.unwrap(),
+            1
+        );
+        let books = list_books_with_filters(db.pool(), &params).await.unwrap();
+        assert_eq!(books[0].audible_product_id, "D");
+    }
+
+    #[tokio::test]
+    async fn spatial_availability_survives_partial_sync_and_tracks_explicit_changes() {
+        use crate::storage::queries::{list_books_with_filters, BookQueryParams};
+
+        let db = Database::new_in_memory().await.unwrap();
+        let params = BookQueryParams {
+            spatial_only: true,
+            limit: 10,
+            ..BookQueryParams::with_defaults()
+        };
+        for (assets, expected) in [
+            (serde_json::json!([{"is_spatial": true}]), 1),
+            (serde_json::json!(null), 1),
+            (serde_json::json!([{}]), 1),
+            (serde_json::json!([{"is_spatial": false}]), 0),
+            (serde_json::json!([{"is_spatial": true}]), 1),
+        ] {
+            let page = items(serde_json::json!([
+                {"asin": "B", "title": "Bravo", "asset_details": assets}
+            ]));
+            client().import_items(&db, &page, "acct").await.unwrap();
+            let books = list_books_with_filters(db.pool(), &params).await.unwrap();
+            assert_eq!(books.len(), expected, "asset_details: {assets}");
+        }
+    }
 
     #[tokio::test]
     async fn orphaned_episodes_are_listed_and_every_book_keeps_its_publisher() {

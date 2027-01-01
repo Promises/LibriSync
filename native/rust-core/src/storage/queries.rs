@@ -545,6 +545,8 @@ pub struct BookQueryParams {
     pub origin_asin: Option<String>,  // Filter by podcast/periodical parent ASIN
     pub include_podcasts: bool,
     pub podcasts_only: bool, // Only podcast/periodical parents
+    /// Only titles with a spatial edition in the catalogue, regardless of download format.
+    pub spatial_only: bool,
     pub sort_field: Option<SortField>,
     pub sort_direction: Option<SortDirection>,
     pub downloaded_group_sort_field: Option<SortField>,
@@ -625,6 +627,10 @@ fn build_book_filter_where(params: &BookQueryParams) -> (String, Vec<String>) {
     if let Some(ref source) = params.source {
         where_clauses.push("COALESCE(b.source, 'audible') = ?".to_string());
         bind_values.push(source.clone());
+    }
+
+    if params.spatial_only {
+        where_clauses.push("b.is_spatial = 1".to_string());
     }
 
     // Account filter (any of the selected accounts). Ids match regardless of case, as

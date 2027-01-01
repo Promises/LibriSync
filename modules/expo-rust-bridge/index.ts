@@ -302,6 +302,23 @@ export interface Book {
   is_spatial?: boolean;  // Dolby Atmos
 }
 
+/** Audible reports conventional encodings separately from assets such as Dolby Atmos. */
+export interface BookAudioVersions {
+  available_codecs: Array<{
+    name: string | null;
+    enhanced_codec: string | null;
+    format: string | null;
+    is_kindle_enhanced: boolean | null;
+  }> | null;
+  audio_assets: Array<{
+    name: string | null;
+    codec: string | null;
+    format: string | null;
+    is_spatial: boolean | null;
+  }> | null;
+  is_spatial: boolean;
+}
+
 /**
  * Library synchronization statistics.
  */
@@ -866,7 +883,7 @@ export interface ExpoRustBridgeModule {
    * @param seriesName - Optional series filter
    * @param category - Optional category/genre filter
    * @param sortField - Sort field: "title" | "release_date" | "date_added" | "series" | "length" | "downloaded"
-   * @param extras - JSON extras: sort_direction, source, and downloaded group sort values
+   * @param extras - JSON with additional filters and sort options, including spatial_only
    * @returns Array of books and total count
    */
   getBooksWithFilters(
@@ -879,6 +896,9 @@ export interface ExpoRustBridgeModule {
     sortField?: string | null,
     extras?: string | null
   ): RustResponse<{ books: Book[]; total_count: number }>;
+
+  /** Read stored audio formats or check this title in the Audible catalog. */
+  getBookAudioVersions(dbPath: string, asin: string, checkCatalog: boolean): Promise<RustResponse<BookAudioVersions>>;
 
   /**
    * Get all unique series names from the library.
@@ -2359,6 +2379,7 @@ function getBooks(dbPath: string, offset: number, limit: number): { books: Book[
  * @param sortDirection - Sort direction: "asc" | "desc"
  * @param downloadedGroupSortField - Sort used inside downloaded/not-downloaded groups
  * @param downloadedGroupSortDirection - Direction used inside downloaded/not-downloaded groups
+ * @param spatialOnly - Only include titles offered in spatial audio, independent of playback format
  * @returns Books and total count
  */
 function getBooksWithFilters(
@@ -2376,7 +2397,8 @@ function getBooksWithFilters(
   accounts?: string | string[] | null,
   includePodcasts?: boolean,
   originAsin?: string | null,
-  podcastsOnly?: boolean
+  podcastsOnly?: boolean,
+  spatialOnly?: boolean
 ): { books: Book[]; total_count: number } {
   const toList = (value?: string | string[] | null): string[] =>
     (Array.isArray(value) ? value : value ? [value] : []).filter(Boolean);
@@ -2389,7 +2411,7 @@ function getBooksWithFilters(
   const excludePodcasts = includePodcasts === false;
   if (sortDirection || source || downloadedGroupSortField || downloadedGroupSortDirection
       || accountList.length || excludePodcasts || originAsin || seriesList.length || categoryList.length
-      || podcastsOnly) {
+      || podcastsOnly || spatialOnly) {
     const extrasObj: Record<string, string | boolean | string[]> = {};
     if (sortDirection) extrasObj.sort_direction = sortDirection;
     if (source) extrasObj.source = source;
@@ -2401,6 +2423,7 @@ function getBooksWithFilters(
     if (originAsin) extrasObj.origin_asin = originAsin;
     if (excludePodcasts) extrasObj.include_podcasts = false;
     if (podcastsOnly) extrasObj.podcasts_only = true;
+    if (spatialOnly) extrasObj.spatial_only = true;
     extras = JSON.stringify(extrasObj);
   }
 
@@ -2415,6 +2438,15 @@ function getBooksWithFilters(
     extras
   );
   return unwrapResult(response);
+}
+
+/** Read a book's saved audio versions. Only contact Audible on an explicit check. */
+async function getBookAudioVersions(
+  dbPath: string,
+  asin: string,
+  checkCatalog = false
+): Promise<BookAudioVersions> {
+  return unwrapResult(await NativeModule!.getBookAudioVersions(dbPath, asin, checkCatalog));
 }
 
 /**
@@ -3858,6 +3890,7 @@ export {
   pickDirectoryNative,
   getBooks,
   getBooksWithFilters,
+  getBookAudioVersions,
   getAllSeries,
   getAllCategories,
   exportDatabase,

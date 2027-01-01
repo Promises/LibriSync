@@ -71,6 +71,13 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     run_migration(pool, 14, "book_accounts_is_ayce", add_book_accounts_is_ayce(pool)).await?;
     run_migration(pool, 15, "multi_marketplace_columns", add_multi_marketplace_columns(pool))
         .await?;
+    run_migration(
+        pool,
+        16,
+        "book_audio_versions",
+        add_book_audio_versions(pool),
+    )
+    .await?;
 
     Ok(())
 }
@@ -406,6 +413,24 @@ mod tests {
         ];
 
         assert_eq!(tables, expected_tables, "Missing or extra tables");
+    }
+
+    #[tokio::test]
+    async fn audio_version_columns_upgrade_existing_books_and_can_be_reapplied() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        pool.execute("CREATE TABLE Books (is_spatial INTEGER NOT NULL)")
+            .await
+            .unwrap();
+        pool.execute("INSERT INTO Books VALUES (1)").await.unwrap();
+
+        add_book_audio_versions(&pool).await.unwrap();
+        add_book_audio_versions(&pool).await.unwrap();
+        let row: (bool, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT is_spatial, available_codecs, audio_assets FROM Books")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (true, None, None));
     }
 
     #[tokio::test]
@@ -953,6 +978,21 @@ async fn add_multi_marketplace_columns(pool: &SqlitePool) -> Result<()> {
             .await?;
     if !columns.contains(&"marketplace".to_string()) {
         pool.execute("ALTER TABLE BookAccounts ADD COLUMN marketplace TEXT").await?;
+    }
+    Ok(())
+}
+
+/// Audible lists encodings and spatial assets separately. Each JSON list is
+/// nullable so a partial sync can update one without discarding the other.
+async fn add_book_audio_versions(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('Books')")
+        .fetch_all(pool)
+        .await?;
+    for column in ["available_codecs", "audio_assets"] {
+        if !columns.iter().any(|name| name == column) {
+            pool.execute(format!("ALTER TABLE Books ADD COLUMN {column} TEXT").as_str())
+                .await?;
+        }
     }
     Ok(())
 }

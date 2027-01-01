@@ -1872,6 +1872,41 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
         .into_raw()
 }
 
+/// Read an Audible title's synced audio versions or check its catalogue on request.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBookAudioVersions(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    #[derive(Deserialize)]
+    struct Params {
+        db_path: String,
+        asin: String,
+        #[serde(default)]
+        check_catalog: bool,
+    }
+
+    let params = jstring_to_string(&mut env, params_json);
+    let response = catch_panic(move || {
+        result_to_json(params.and_then(|json| {
+            let params: Params = serde_json::from_str(&json)?;
+            RUNTIME.block_on(async {
+                let db = crate::storage::Database::new(&params.db_path).await?;
+                crate::api::library::get_book_audio_versions(
+                    &db,
+                    &params.asin,
+                    params.check_catalog,
+                )
+                .await
+            })
+        }))
+    });
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
 /// Search books by title
 ///
 /// # Arguments (JSON string)
@@ -1952,6 +1987,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSearch
 ///   "search_query": "harry potter",  // optional
 ///   "series_name": "Harry Potter",   // optional
 ///   "category": "Fantasy",           // optional
+///   "spatial_only": true,            // optional, defaults to false
 ///   "sort_field": "title",           // "title" | "release_date" | "date_added" | "series" | "length" | "downloaded"
 ///   "sort_direction": "asc",         // "asc" | "desc"
 ///   "downloaded_group_sort_field": "title",
@@ -1996,6 +2032,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
             include_podcasts: Option<bool>,
             #[serde(default)]
             podcasts_only: bool,
+            #[serde(default)]
+            spatial_only: bool,
             // Multi-select filters; the single-value fields above are kept
             // for backward compatibility and merged in.
             #[serde(default)]
@@ -2033,6 +2071,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetBoo
                 query_params.origin_asin = params.origin_asin;
                 query_params.include_podcasts = params.include_podcasts.unwrap_or(true);
                 query_params.podcasts_only = params.podcasts_only;
+                query_params.spatial_only = params.spatial_only;
                 query_params.limit = params.limit;
                 query_params.offset = params.offset;
 

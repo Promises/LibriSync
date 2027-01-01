@@ -761,7 +761,7 @@ class ExpoRustBridgeModule : Module() {
      * @param seriesName Optional series filter
      * @param category Optional category/genre filter
      * @param sortField Sort field: "title", "release_date", "date_added", "series", "length", or "downloaded"
-     * @param extras JSON with sort direction, source, and optional downloaded group sort
+     * @param extras JSON with additional filters and sort options
      * @return Map with success flag, books array, and total_count
      */
     Function("getBooksWithFilters") {
@@ -782,7 +782,7 @@ class ExpoRustBridgeModule : Module() {
         if (seriesName != null) put("series_name", seriesName)
         if (category != null) put("category", category)
         if (sortField != null) put("sort_field", sortField)
-        // extras is a JSON string with optional sort_direction, source, and downloaded group sort
+        // Extra filters and sort options share the last Expo function argument.
         if (extras != null) {
           try {
             val extrasObj = JSONObject(extras)
@@ -794,6 +794,7 @@ class ExpoRustBridgeModule : Module() {
             if (extrasObj.has("origin_asin")) put("origin_asin", extrasObj.getString("origin_asin"))
             if (extrasObj.has("include_podcasts")) put("include_podcasts", extrasObj.getBoolean("include_podcasts"))
             if (extrasObj.has("podcasts_only")) put("podcasts_only", extrasObj.getBoolean("podcasts_only"))
+            if (extrasObj.has("spatial_only")) put("spatial_only", extrasObj.getBoolean("spatial_only"))
             // Multi-select filters (JSON arrays of strings)
             if (extrasObj.has("series_names")) put("series_names", extrasObj.getJSONArray("series_names"))
             if (extrasObj.has("categories")) put("categories", extrasObj.getJSONArray("categories"))
@@ -805,6 +806,18 @@ class ExpoRustBridgeModule : Module() {
         }
       }
       parseJsonResponse(nativeGetBooksWithFilters(params.toString()))
+    }
+
+    // Read the synced metadata on a worker. Only an explicit catalogue check uses the network.
+    AsyncFunction("getBookAudioVersions") Coroutine { dbPath: String, asin: String, checkCatalog: Boolean ->
+      withContext(Dispatchers.IO) {
+        val params = JSONObject().apply {
+          put("db_path", dbPath)
+          put("asin", asin)
+          put("check_catalog", checkCatalog)
+        }
+        parseJsonResponse(nativeGetBookAudioVersions(params.toString()))
+      }
     }
 
     /**
@@ -3276,6 +3289,7 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeSyncPodcastEpisodes(paramsJson: String): String
     @JvmStatic external fun nativeGetBooks(paramsJson: String): String
     @JvmStatic external fun nativeGetBookByAsin(paramsJson: String): String
+    @JvmStatic external fun nativeGetBookAudioVersions(paramsJson: String): String
     @JvmStatic external fun nativeSearchBooks(paramsJson: String): String
     @JvmStatic external fun nativeGetBooksWithFilters(paramsJson: String): String
     @JvmStatic external fun nativeGetAllSeries(paramsJson: String): String

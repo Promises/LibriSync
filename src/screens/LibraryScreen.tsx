@@ -55,6 +55,7 @@ import {
     UNAVAILABLE_EXPLANATION,
 } from '../services/bookAvailability';
 import PlusAvailability from '../components/PlusAvailability';
+import AudioVersions from '../components/AudioVersions';
 import {formatEtaShort, isBetweenParts, isSavedTask, taskPerBook} from '../services/downloadTasks';
 import {subscribeToReconcile} from '../services/reconcile';
 import {DEMO_BOOKS, DEMO_SERIES, DEMO_CATEGORIES, DEMO_ACCOUNT} from '../services/demo/demoData';
@@ -132,6 +133,7 @@ export default function LibraryScreen() {
     const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
     const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
     const [typeFilter, setTypeFilter] = useState<'all' | 'audiobooks' | 'podcasts'>('all');
+    const [spatialOnly, setSpatialOnly] = useState(false);
     const [accountFilters, setAccountFilters] = useState<string[]>([]);
     const [expandedFilterSections, setExpandedFilterSections] = useState<Record<string, boolean>>({});
     // Downloads need one owning account; only use the filter when it's unambiguous
@@ -233,14 +235,14 @@ export default function LibraryScreen() {
                 clearTimeout(searchTimeout.current);
             }
         };
-    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts]);
+    }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, spatialOnly, accountFilters, includePodcasts]);
 
     // Reload books when tab is focused
     useFocusEffect(
         React.useCallback(() => {
             console.log('[LibraryScreen] Tab focused, reloading books...');
             loadBooks(true);
-        }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, accountFilters, includePodcasts])
+        }, [searchQuery, sortField, sortDirection, downloadedGroupSortField, downloadedGroupSortDirection, selectedSeries, selectedCategories, sourceFilter, typeFilter, spatialOnly, accountFilters, includePodcasts])
     );
 
     useFocusEffect(
@@ -369,78 +371,49 @@ export default function LibraryScreen() {
         }
     };
 
-    const loadBooks = async (reset: boolean = false) => {
-        try {
-            const offset = reset ? 0 : audiobooks.length;
-            const limit = PAGE_SIZE;
-
-            // Demo mode: serve the in-memory dataset instead of querying SQLite.
-            const selectedId = await SecureStore.getItemAsync(SELECTED_ACCOUNT_KEY);
-            if (isDemoAccountId(selectedId)) {
-                const result = filterSortPaginate(DEMO_BOOKS, {
-                    offset,
-                    limit,
-                    searchQuery,
-                    series: selectedSeries,
-                    category: selectedCategories,
-                    sortField,
-                    sortDirection,
-                });
-                if (reset) {
-                    setAudiobooks(result.books);
-                } else {
-                    setAudiobooks(prev => [...prev, ...result.books]);
-                }
-                setTotalCount(result.total_count);
-                setHasMore(offset + result.books.length < result.total_count);
-                return;
-            }
-
-            const dbPath = getDatabasePath();
-
-            console.log('[LibraryScreen] Loading books from:', dbPath);
-
-            try {
-                initializeDatabase(dbPath);
-            } catch (dbError) {
-                console.log('[LibraryScreen] Database not initialized yet');
-                setAudiobooks([]);
-                setTotalCount(0);
-                setHasMore(false);
-                return;
-            }
-
-            console.log('[LibraryScreen] Fetching books:', {
+    // The list and exports share the same library and filters, with independent sorting.
+    const createLibraryQuery = async (field: SortField, direction: SortDirection) => {
+        const selectedId = await SecureStore.getItemAsync(SELECTED_ACCOUNT_KEY);
+        if (isDemoAccountId(selectedId)) {
+            return (offset: number, limit: number) => filterSortPaginate(DEMO_BOOKS, {
                 offset,
                 limit,
                 searchQuery,
-                sortField,
-                sortDirection,
-                selectedSeries,
-                selectedCategories,
-                accountFilters,
-                includePodcasts,
-                downloadedGroupSortField,
-                downloadedGroupSortDirection,
+                series: selectedSeries,
+                category: selectedCategories,
+                spatialOnly,
+                sortField: field,
+                sortDirection: direction,
             });
+        }
 
-            const response = getBooksWithFilters(
-                dbPath,
-                offset,
-                limit,
-                searchQuery || null,
-                selectedSeries,
-                selectedCategories,
-                sortField,
-                sortDirection,
-                sourceFilter === 'all' ? null : sourceFilter,
-                sortField === 'downloaded' ? downloadedGroupSortField : null,
-                sortField === 'downloaded' ? downloadedGroupSortDirection : null,
-                accountFilters,
-                typeFilter === 'audiobooks' ? false : includePodcasts,
-                null,
-                typeFilter === 'podcasts'
-            );
+        const dbPath = getDatabasePath();
+        initializeDatabase(dbPath);
+        return (offset: number, limit: number) => getBooksWithFilters(
+            dbPath,
+            offset,
+            limit,
+            searchQuery || null,
+            selectedSeries,
+            selectedCategories,
+            field,
+            direction,
+            sourceFilter === 'all' ? null : sourceFilter,
+            field === 'downloaded' ? downloadedGroupSortField : null,
+            field === 'downloaded' ? downloadedGroupSortDirection : null,
+            accountFilters,
+            typeFilter === 'audiobooks' ? false : includePodcasts,
+            null,
+            typeFilter === 'podcasts',
+            spatialOnly
+        );
+    };
+
+    const loadBooks = async (reset: boolean = false) => {
+        try {
+            const offset = reset ? 0 : audiobooks.length;
+            const query = await createLibraryQuery(sortField, sortDirection);
+            const response = query(offset, PAGE_SIZE);
 
             console.log('[LibraryScreen] Loaded books:', response.books.length, 'of', response.total_count);
 
@@ -470,6 +443,20 @@ export default function LibraryScreen() {
         setIsRefreshing(true);
         setHasMore(true);
         loadBooks(true);
+    };
+
+    // A catalog check can finish after the sheet closes and the user changes filters.
+    // Only reload the current query when its membership can change. Otherwise keep
+    // the loaded pages and scroll position, just as for a reconciled download.
+    const reloadSpatialResults = useRef<(() => void) | null>(null);
+    reloadSpatialResults.current = spatialOnly ? () => loadBooks(true) : null;
+    const handleSpatialChange = (asin: string, spatial: boolean) => {
+        const patch = (books: Book[]) => books.map(book =>
+            book.audible_product_id === asin ? {...book, is_spatial: spatial} : book
+        );
+        setPodcastEpisodes(patch);
+        if (reloadSpatialResults.current) reloadSpatialResults.current();
+        else setAudiobooks(patch);
     };
 
     const handleLoadMore = () => {
@@ -737,33 +724,14 @@ export default function LibraryScreen() {
         });
     };
 
-    const loadBooksForExport = (): Book[] => {
-        const dbPath = getDatabasePath();
-        initializeDatabase(dbPath);
-
+    const loadBooksForExport = async (): Promise<Book[]> => {
+        const query = await createLibraryQuery(exportSortField, exportSortDirection);
         const pageSize = 500;
         const books: Book[] = [];
         let total = 0;
 
         do {
-            const response = getBooksWithFilters(
-                dbPath,
-                books.length,
-                pageSize,
-                searchQuery || null,
-                selectedSeries,
-                selectedCategories,
-                exportSortField === 'title' ? 'title' : 'length',
-                exportSortDirection,
-                sourceFilter === 'all' ? null : sourceFilter,
-                null,
-                null,
-                accountFilters,
-                typeFilter === 'audiobooks' ? false : includePodcasts,
-                null,
-                typeFilter === 'podcasts'
-            );
-
+            const response = query(books.length, pageSize);
             books.push(...response.books);
             total = response.total_count;
             if (response.books.length === 0) break;
@@ -780,7 +748,7 @@ export default function LibraryScreen() {
 
         try {
             setIsExporting(true);
-            const books = loadBooksForExport();
+            const books = await loadBooksForExport();
 
             if (books.length === 0) {
                 Alert.alert('Export Library', 'No audiobooks match the current search and filters.');
@@ -817,7 +785,7 @@ export default function LibraryScreen() {
     const handleCopyExportText = async () => {
         try {
             setIsCopyingExportText(true);
-            const books = loadBooksForExport();
+            const books = await loadBooksForExport();
 
             if (books.length === 0) {
                 Alert.alert('Copy Export Text', 'No audiobooks match the current search and filters.');
@@ -848,6 +816,7 @@ export default function LibraryScreen() {
         setSelectedCategories([]);
         setSourceFilter('all');
         setTypeFilter('all');
+        setSpatialOnly(false);
         setAccountFilters([]);
         setShowFilterModal(false);
     };
@@ -1918,15 +1887,11 @@ export default function LibraryScreen() {
         );
     };
 
-    const getActiveFiltersCount = () => {
-        let count = 0;
-        count += selectedSeries.length;
-        count += selectedCategories.length;
-        if (sourceFilter !== 'all') count++;
-        if (typeFilter !== 'all') count++;
-        count += accountFilters.length;
-        return count;
-    };
+    const activeFiltersCount = selectedSeries.length + selectedCategories.length + accountFilters.length
+        + (sourceFilter !== 'all' ? 1 : 0)
+        + (typeFilter !== 'all' ? 1 : 0)
+        + (spatialOnly ? 1 : 0);
+    const hasSearchOrFilters = !!searchQuery || activeFiltersCount > 0;
 
     const selectedBookIsPodcastParent = selectedBook ? isPodcastParent(selectedBook) : false;
 
@@ -2048,12 +2013,12 @@ export default function LibraryScreen() {
                             <TouchableOpacity
                                 style={[
                                     styles.controlButton,
-                                    getActiveFiltersCount() > 0 && styles.controlButtonActive
+                                    activeFiltersCount > 0 && styles.controlButtonActive
                                 ]}
                                 onPress={() => setShowFilterModal(true)}
                             >
                                 <Text style={styles.controlButtonText}>
-                                    Filter {getActiveFiltersCount() > 0 ? `(${getActiveFiltersCount()})` : ''}
+                                    Filter {activeFiltersCount > 0 ? `(${activeFiltersCount})` : ''}
                                 </Text>
                             </TouchableOpacity>
                         </View>
@@ -2204,12 +2169,12 @@ export default function LibraryScreen() {
             ) : audiobooks.length === 0 ? (
                 <View style={styles.emptyState}>
                     <Text style={styles.emptyText}>
-                        {searchQuery || selectedSeries.length > 0 || selectedCategories.length > 0
+                        {hasSearchOrFilters
                             ? 'No books match your search or filters'
                             : 'No audiobooks yet'}
                     </Text>
                     <Text style={styles.emptySubtext}>
-                        {searchQuery || selectedSeries.length > 0 || selectedCategories.length > 0 || sourceFilter !== 'all'
+                        {hasSearchOrFilters
                             ? 'Try adjusting your search or clearing filters'
                             : 'Go to Account tab to sign in and sync your Audible library, or browse free audiobooks on the Browse tab'}
                     </Text>
@@ -2423,6 +2388,27 @@ export default function LibraryScreen() {
                         </View>
 
                         <ScrollView style={styles.filterScroll}>
+                            <TouchableOpacity
+                                style={[styles.filterOption, spatialOnly && styles.filterOptionSelected]}
+                                accessibilityRole="checkbox"
+                                accessibilityLabel="Spatial Audio only"
+                                accessibilityHint="LibriSync plays these titles in stereo."
+                                accessibilityState={{checked: spatialOnly}}
+                                onPress={() => setSpatialOnly(previous => !previous)}
+                            >
+                                <View style={styles.modalOptionTextContainer}>
+                                    <Text style={styles.filterOptionText}>Spatial Audio only</Text>
+                                    <Text style={styles.modalOptionDescription}>
+                                        LibriSync plays these titles in stereo.
+                                    </Text>
+                                </View>
+                                <Ionicons
+                                    name={spatialOnly ? 'checkbox' : 'square-outline'}
+                                    size={22}
+                                    color={spatialOnly ? colors.accent : colors.textSecondary}
+                                />
+                            </TouchableOpacity>
+
                             {/* Source Filter */}
                             <Text style={styles.filterSectionTitle}>Source</Text>
                             {(['all', ...BOOK_SOURCES.map((source) => source.id)] as SourceFilter[]).map((src) => (
@@ -2559,6 +2545,14 @@ export default function LibraryScreen() {
                             )}
                             {!!selectedBook?.copyright && (
                                 <Text style={styles.detailLine}>{selectedBook.copyright}</Text>
+                            )}
+                            {showDetailModal && selectedBook && !selectedBookIsPodcastParent
+                                && (selectedBook.source ?? 'audible') === 'audible' && !isDemoBook(selectedBook) && (
+                                <AudioVersions
+                                    key={selectedBook.audible_product_id}
+                                    book={selectedBook}
+                                    onSpatialChange={handleSpatialChange}
+                                />
                             )}
                             <Text
                                 style={styles.detailDescription}

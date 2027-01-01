@@ -313,6 +313,24 @@ class DownloadMatchingTest {
     }
 
     @Test
+    fun anOlderMp3BesideTheM4bOfTheSameBookIsNeitherLinkedNorReported() {
+        // Saved as .mp3 by an older version, downloaded again as .m4b: both stay in the folder.
+        val m4b = file("Frank Herbert/Dune/Dune.m4b")
+        val mp3 = file("Frank Herbert/Dune/Dune.mp3")
+        val linked = DiscoveryPlanner.plan(
+            listOf(mp3, m4b), matcher, setOf(m4b.key), mapOf(m4b.folderPath to "B000000002"), setOf("B000000002"),
+        )
+        assertTrue(linked.links.isEmpty())
+        assertTrue(linked.unmatched.isEmpty())
+        val recorded = mapOf("B000000002" to RecordedPlace(DuplicateFinder.placeOf(m4b), m4b.displayPath))
+        assertTrue(DuplicateFinder.find(linked.matches, recorded, emptySet()).isEmpty())
+
+        // With nothing recorded (a reinstall), the scan picks the M4B.
+        val fresh = DiscoveryPlanner.plan(listOf(mp3, m4b), matcher, emptySet(), emptyMap(), emptySet())
+        assertEquals(listOf(PlannedLink("B000000002", m4b)), fresh.links)
+    }
+
+    @Test
     fun booksBeingDownloadedAreNotReportedAsDuplicates() {
         val files = listOf(file("Frank Herbert/Dune/Dune.m4b"), file("Backup/Dune/Dune.m4b"))
         val plan = DiscoveryPlanner.plan(files, matcher, emptySet(), emptyMap(), setOf("B000000002"))

@@ -57,7 +57,8 @@ export function stageLabel(status: TaskStatus | 'between_parts'): string {
     case 'joining': return 'Joining tracks';
     case 'validating': return 'Validating';
     case 'copying': return 'Saving';
-    case 'encoding': return 'Converting to MP3';
+    // To MP3 or to AAC, by the download format.
+    case 'encoding': return 'Converting';
     case 'completed': return 'Downloaded';
     case 'failed': return 'Failed';
     case 'cancelled': return 'Cancelled';

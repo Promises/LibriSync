@@ -679,7 +679,7 @@ export default function SettingsScreen({ navigation }: any) {
   const handleDownloadFormatPress = () => {
     Alert.alert(
       'Download Format',
-      'How saved books are laid out. MP3 takes longer for Audible books, which are converted on your device.',
+      'How saved books are laid out. A book its store only offers in the other format is converted on your device, which takes longer.',
       [
         { text: 'Single file (M4B)', onPress: () => handleDownloadFormatChange('m4b') },
         { text: 'MP3 per chapter', onPress: () => handleDownloadFormatChange('mp3') },

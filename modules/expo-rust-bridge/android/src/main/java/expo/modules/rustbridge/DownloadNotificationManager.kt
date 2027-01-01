@@ -120,7 +120,7 @@ class DownloadNotificationManager(private val context: Context) {
             STAGE_DOWNLOADING -> "Downloading"
             STAGE_DECRYPTING -> "Decrypting"
             STAGE_COPYING -> "Saving to library"
-            STAGE_ENCODING -> "Converting to MP3"
+            STAGE_ENCODING -> "Converting"
             STAGE_JOINING -> "Joining tracks"
             else -> "Processing"
         }

@@ -669,15 +669,6 @@ class DownloadOrchestrator(
         value.replace(Regex("[=;#\\\\\n]")) { "\\${it.value}" }
 
     /**
-     * The joined book's container: MP3 parts stay MP3 (a stream copy can't put MP3 in an
-     * M4B), everything else becomes an M4B.
-     */
-    private fun joinedOutputPath(asin: String, partPaths: List<String>, audiobooksDir: File): String {
-        val ext = if (partPaths.all { it.endsWith(".mp3", ignoreCase = true) }) "mp3" else "m4b"
-        return File(audiobooksDir, "$asin.$ext").absolutePath
-    }
-
-    /**
      * Enqueue part [index] of a plan. Multi-part plans (Libro.fm parts-folder) run
      * **sequentially**: each part chains the next once it has been extracted into the
      * book folder, so one book stays one in-flight download from the queue's, the
@@ -725,7 +716,9 @@ class DownloadOrchestrator(
             }
             is DownloadPart.PlainPart -> if (joinedParts != null) {
                 encryptedPath = joinedParts[index]
-                decryptedCachePath = joinedOutputPath(asin, joinedParts, audiobooksDir)
+                // Not known yet: the join picks its container from the output format, which
+                // the user may change while the parts download.
+                decryptedCachePath = encryptedPath
                 plainAudio = true
                 aaxcKey = ""
                 aaxcIv = ""
@@ -1689,9 +1682,12 @@ class DownloadOrchestrator(
                                 try {
                                     if (joinedParts != null) {
                                         if (isFinalPart) {
+                                            val join = JoinOutput.of(joinedParts, downloadFormat() == FORMAT_MP3)
+                                            val joinedPath = File(File(encryptedPath).parentFile, "$asin.${join.extension}")
                                             triggerConversion(
-                                                asin, title, encryptedPath, decryptedCachePath,
-                                                outputDirectory, "", "", taskId, joinInputs = joinedParts
+                                                asin, title, encryptedPath, joinedPath.absolutePath,
+                                                outputDirectory, "", "", taskId,
+                                                joinInputs = joinedParts, joinOutput = join
                                             )
                                         } else {
                                             // Stays in the cache for the join; the book isn't
@@ -1940,14 +1936,17 @@ class DownloadOrchestrator(
         aaxcKey: String,
         aaxcIv: String,
         taskId: String? = null,
-        // A joined plan's parts, in order. Set, the "decrypt" step instead stream-copies
-        // them into one file with the plan's chapters as markers; the metadata, cover,
-        // validation and output-format steps that follow are the same as for Audible.
+        // A joined plan's parts, in order. Set, the "decrypt" step instead joins them into
+        // one file with the plan's chapters as markers, copying or encoding the audio as
+        // [joinOutput] says; the metadata, cover, validation and output-format steps that
+        // follow are the same as for Audible.
         joinInputs: List<String>? = null,
+        // The default is what a decrypted book is: a copied M4B, cut if the setting says so.
+        joinOutput: JoinOutput = JoinOutput.COPY_TO_M4B,
     ) = withContext(Dispatchers.IO) {
         // Resolve task ID outside try so it's available in catch
         val resolvedTaskId = taskId ?: findTaskIdForAsin(asin)
-        val stage = if (joinInputs != null) "joining" else "decrypting"
+        val stage = if (joinInputs != null) joinOutput.stage else "decrypting"
         var joinFiles: JoinFiles? = null
         // The cover's temp file, removed however the conversion ends.
         var coverArtPath: String? = null
@@ -1956,6 +1955,11 @@ class DownloadOrchestrator(
 
         // Fresh conversion: clear any stale cancel flag from a previous attempt.
         cancelledConversions.remove(asin)
+        fun stopIfCancelled() {
+            if (asin in cancelledConversions) {
+                throw kotlinx.coroutines.CancellationException("Conversion cancelled by user")
+            }
+        }
 
         try {
             Log.d(TAG, "Starting ${if (joinInputs != null) "join of ${joinInputs.size} parts" else "conversion"} for $asin...")
@@ -1968,7 +1972,25 @@ class DownloadOrchestrator(
                     errorCallback?.invoke(asin, title, "Download incomplete — please download again")
                     return@withContext
                 }
-                joinFiles = writeJoinFiles(asin, joinInputs, planChapters[asin].orEmpty())
+            }
+
+            // Encoding needs to know the parts: their bitrate sets the output's, their length
+            // its size and the progress. A copy keeps the audio as it is.
+            val encodeInputs = joinInputs?.takeIf { joinOutput.encodesAac }?.map(::probeSource)
+            if (encodeInputs != null && encodeInputs.any { !it.hasAudio }) {
+                Log.e(TAG, "A part of $asin is not readable as MP3 audio")
+                throw IncompleteDownloadException(
+                    "The downloaded file isn't playable audio. Download the book again."
+                )
+            }
+            val partDurations = encodeInputs?.map { it.durationMs }
+            val encodeDurationMs = partDurations?.let(JoinOutput::totalDurationMs)
+            val aacKbps = JoinOutput.aacKbps(encodeInputs.orEmpty().map { it.bitrateBps })
+            if (joinInputs != null) {
+                val plan = planChapters[asin].orEmpty()
+                joinFiles = writeJoinFiles(
+                    asin, joinInputs, partDurations?.let { JoinOutput.chapters(plan, it) } ?: plan
+                )
             }
 
             // Guard: a stale "completed" download task (its cache deleted by an earlier failed
@@ -1990,8 +2012,16 @@ class DownloadOrchestrator(
             // encrypted file), so it needs about the source's size free again. Checked up
             // front: a full disk otherwise surfaced as a half-written file that "failed
             // validation", or as a cache file Android had already deleted to free space.
+            // An encoded book's size follows from its bitrate instead.
             val sourceBytes = joinInputs?.sumOf { File(it).length() } ?: encFile.length()
-            requireFreeSpace(File(decryptedCachePath).parentFile ?: context.cacheDir, sourceBytes)
+            val outputBytes = if (encodeInputs != null) {
+                JoinOutput.encodedBytes(encodeDurationMs, aacKbps, sourceBytes)
+            } else sourceBytes
+            requireFreeSpace(File(decryptedCachePath).parentFile ?: context.cacheDir, outputBytes)
+
+            // Before reporting progress: that would put a book cancelled during the probe
+            // back on the Downloads screen.
+            stopIfCancelled()
 
             // Persist the decrypt/join stage to DB
             resolvedTaskId?.let { updateTaskStatusInDb(it, stage) }
@@ -2160,8 +2190,8 @@ class DownloadOrchestrator(
                     add("-vn")
                 }
 
-                add("-c:a")
-                add("copy")  // Copy audio without re-encoding
+                // Copied as it is, except MP3 tracks going into an M4B
+                addAll(joinOutput.audioArgs(aacKbps))
                 add(decryptedCachePath)
             }.joinToString(" ")
 
@@ -2169,7 +2199,9 @@ class DownloadOrchestrator(
             // metadata so decrypt can report real progress + ETA. 0 = unknown -> indeterminate.
             // A joined book's length is the end of its last chapter (probing one part would
             // only give that part's).
-            val totalDurationSec = if (joinInputs != null) {
+            val totalDurationSec = if (encodeDurationMs != null) {
+                encodeDurationMs / 1000.0
+            } else if (joinInputs != null) {
                 (planChapters[asin]?.maxOfOrNull { it.endMs } ?: 0L) / 1000.0
             } else {
                 com.arthenica.ffmpegkit.FFprobeKit
@@ -2181,7 +2213,7 @@ class DownloadOrchestrator(
             // Throttle to whole-percent steps to avoid hammering the notification.
             var lastReportedPct = -1
             val statsCallback = com.arthenica.ffmpegkit.StatisticsCallback { stat ->
-                if (totalDurationSec > 0.0) {
+                if (totalDurationSec > 0.0 && asin !in cancelledConversions) {
                     val processedSec = stat.time.toDouble() / 1000.0
                     val pct = ((processedSec / totalDurationSec).coerceIn(0.0, 1.0) * 100.0).toInt()
                     if (pct > lastReportedPct) {
@@ -2195,6 +2227,9 @@ class DownloadOrchestrator(
                 }
             }
 
+            // Cancelled while fetching the cover: don't start minutes of work.
+            stopIfCancelled()
+
             // executeAsync exposes the session id up front so this specific decrypt can be
             // cancelled; a blocking execute() would give no handle to cancel just this one.
             val ffmpegLatch = java.util.concurrent.CountDownLatch(1)
@@ -2206,14 +2241,19 @@ class DownloadOrchestrator(
             )
             activeFfmpegSessions[asin] = session.sessionId
             try {
-                ffmpegLatch.await()
+                // abortConversion cancels the session itself, but FFmpeg-Kit ignores a cancel
+                // that lands before the session is running, and an encode would then go on
+                // for minutes after the user stopped it. So keep asking.
+                while (!ffmpegLatch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (asin in cancelledConversions) {
+                        com.arthenica.ffmpegkit.FFmpegKit.cancel(session.sessionId)
+                    }
+                }
             } finally {
                 activeFfmpegSessions.remove(asin)
             }
 
-            if (asin in cancelledConversions) {
-                throw kotlinx.coroutines.CancellationException("Decrypt cancelled by user")
-            }
+            stopIfCancelled()
 
             if (!com.arthenica.ffmpegkit.ReturnCode.isSuccess(session.returnCode)) {
                 val ffmpegOutput = session.allLogsAsString
@@ -2263,7 +2303,7 @@ class DownloadOrchestrator(
             // From here on files go to the download folder (an FFmpeg chapter encode, which
             // writes to the cache, says so by its exception type).
             writingTo = Volume.TARGET
-            val finalPath = if (downloadFormat() == FORMAT_MP3) {
+            val finalPath = if (joinOutput.splitsToMp3(downloadFormat() == FORMAT_MP3)) {
                 encodeChaptersToMp3(asin, title, decryptedCachePath, outputDirectory, coverArtPath, resolvedTaskId)
             } else {
                 // Notify copying stage
@@ -2429,18 +2469,22 @@ class DownloadOrchestrator(
         finalPath
     }
 
-    /** What a probe of the decrypted file tells us: its own chapters, and its bitrate. */
+    /** What a probe of an audio file tells us: its own chapters, its bitrate and its length. */
     private data class SourceInfo(
         val chapters: List<PlanChapter>,
         val bitrateK: Int,
+        /** The source's own bitrate in bits/s, or null when the probe couldn't tell. */
+        val bitrateBps: Long? = null,
+        /** Whether the file has an audio stream at all. */
+        val hasAudio: Boolean = false,
         /** The audio's length in ms, or null when the probe couldn't tell. */
         val durationMs: Long? = null,
     )
 
     /**
-     * Probe the decrypted file for embedded chapters and audio bitrate. Both are
-     * best-effort: chapters are only a fallback for providers that supply none, and an
-     * unreadable bitrate just means encoding at the spoken-word default.
+     * Probe the decrypted file (or a part to be joined) for embedded chapters and audio
+     * bitrate. Both are best-effort: chapters are only a fallback for providers that
+     * supply none, and an unreadable bitrate just means encoding at the spoken-word default.
      */
     private fun probeSource(path: String): SourceInfo {
         return try {
@@ -2467,9 +2511,11 @@ class DownloadOrchestrator(
             // Prefer the audio stream's bitrate; some containers only report it per-file.
             val streams = json.optJSONArray("streams") ?: org.json.JSONArray()
             var bitrate: Long? = null
+            var hasAudio = false
             for (i in 0 until streams.length()) {
                 val stream = streams.optJSONObject(i) ?: continue
                 if (stream.optString("codec_type") == "audio") {
+                    hasAudio = true
                     bitrate = stream.optString("bit_rate").toLongOrNull()
                     break
                 }
@@ -2483,7 +2529,7 @@ class DownloadOrchestrator(
             val durationMs = json.optJSONObject("format")?.optString("duration")?.toDoubleOrNull()
                 ?.takeIf { it > 0 }?.let(ChapterSplit::secondsToMs)
 
-            SourceInfo(chapters, bitrateK, durationMs)
+            SourceInfo(chapters, bitrateK, bitrate, hasAudio, durationMs)
         } catch (e: Exception) {
             Log.w(TAG, "Probe failed for $path: ${e.message}")
             SourceInfo(emptyList(), 64)

@@ -21,7 +21,7 @@
 //! spatial renditions).
 //!
 //! Audible delivers xHE-AAC and E-AC-3 (spatial) audio only under Widevine DRM, and only
-//! to Android registrations — which is why LibriSync now registers as Android. Nothing
+//! to Android registrations — which is why LibriSync can register as Android. Nothing
 //! here decrypts. A Widevine content key is unwrapped inside the device's Content
 //! Decryption Module (CDM) and is never handed to the app; what this module does is the
 //! ordinary HTTPS half of the protocol, and it leaves the CDM half to the Android engine
@@ -52,6 +52,7 @@ use url::Url;
 use crate::api::client::AudibleClient;
 use crate::api::content::{ChapterTitlesType, DownloadQuality};
 use crate::api::license::{request_codecs, ContentLicense, DownloadLicense, LicenseRequest};
+use crate::api::registration_profiles::RegistrationFamily;
 use crate::error::{LibationError, Result};
 use crate::providers::Headers;
 
@@ -357,6 +358,9 @@ pub fn player_headers() -> Headers {
 impl AudibleClient {
     /// The licence for `asin`, asking first for its Widevine rendition `rendition`.
     ///
+    /// Audible grants those to Android registrations only, so for any other account this
+    /// is [`Self::build_download_license`], without a request bound to be refused.
+    ///
     /// One Widevine licence request; when Audible answers with another scheme or the
     /// manifest is unusable, the standard path may add its own request:
     ///
@@ -380,6 +384,21 @@ impl AudibleClient {
         quality: DownloadQuality,
         rendition: WidevineRendition,
     ) -> Result<LicensedDownload> {
+        let android = {
+            let account = self.account();
+            let account = account.lock().await;
+            account.identity.as_ref().is_some_and(|identity| {
+                identity.registration_profile().family() == RegistrationFamily::Android
+            })
+        };
+        if !android {
+            log::info!("audible: {rendition:?} needs an Android registration; asking for the standard licence for {asin}");
+            return self
+                .build_download_license(asin, quality, false)
+                .await
+                .map(LicensedDownload::Standard);
+        }
+
         let request = LicenseRequest::widevine_download(quality, rendition);
         let license = match self.request_license(asin, &request).await {
             Ok(license) => license,
@@ -684,7 +703,12 @@ mod tests {
     use crate::api::client::test_support::{self, Reply};
 
     fn client(url: &str) -> AudibleClient {
-        let account = test_support::account("widevine-plan", "Atna|token", 3600);
+        client_registered_as(RegistrationFamily::Android, url)
+    }
+
+    fn client_registered_as(family: RegistrationFamily, url: &str) -> AudibleClient {
+        let mut account = test_support::account("widevine-plan", "Atna|token", 3600);
+        account.identity.as_mut().unwrap().device_type = family.device_type().to_string();
         AudibleClient::new(account).unwrap().with_base_url(url)
     }
 
@@ -768,6 +792,19 @@ mod tests {
         assert_eq!(license.download_url, "https://cds.example.invalid/bk.aaxc?voucherId=cdn:T");
         assert_eq!(license.decryption_keys.as_ref().unwrap()[0].key_part_1.len(), 16);
         assert_eq!(seen.lock().unwrap().len(), 1, "no second licence request");
+    }
+
+    #[tokio::test]
+    async fn an_iphone_registration_is_only_ever_asked_the_standard_licence() {
+        let (url, seen) = test_support::serve(|_| test_support::json(200, adrm_licence())).await;
+        let licensed = client_registered_as(RegistrationFamily::Iphone, &url)
+            .build_download_license_preferring_widevine("B0WV", DownloadQuality::High, WidevineRendition::Xhe)
+            .await
+            .unwrap();
+        assert!(matches!(licensed, LicensedDownload::Standard(_)));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains("Widevine"), "{}", requests[0]);
     }
 
     #[tokio::test]

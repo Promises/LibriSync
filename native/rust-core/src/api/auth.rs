@@ -77,10 +77,10 @@
 //!
 //! # Authentication Flow
 //!
-//! 1. **Android sign-in**
+//! 1. **Sign-in**, as the app [`registration_profiles`] picks
 //!    - Generate a fresh installation serial and PKCE challenge.
-//!    - Prepare the regional Amazon cookies in the app's WebView.
-//!    - Open the sign-in page and capture the selected store's Audible redirect.
+//!    - For Android, prepare the regional Amazon cookies in the app's WebView.
+//!    - Open the sign-in page and capture the selected store's redirect.
 //!
 //! 2. **Device registration**
 //!    - Exchange the code and verifier using the same serial and handset profile.
@@ -264,6 +264,13 @@ pub struct Identity {
     /// Customer information from Audible
     /// Maps to C# Mkb79Auth.CustomerInfo
     pub customer_info: CustomerInfo,
+
+    /// The [`RegistrationProfile`] this device was registered with. Absent on accounts
+    /// from before it was stored. Kept as JSON so a profile this version can't read
+    /// doesn't make the account unreadable. Read it with
+    /// [`Identity::registration_profile`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<serde_json::Value>,
 }
 
 /// OAuth access token with expiration time
@@ -682,6 +689,7 @@ impl Account {
             &identity.locale,
             &identity.adp_token,
             &identity.device_private_key,
+            identity.registration_profile().family(),
         )
         .await?;
 
@@ -718,6 +726,7 @@ impl Identity {
             store_authentication_cookie: String::new(),
             locale,
             customer_info: CustomerInfo::default(),
+            registration: None,
         }
     }
 
@@ -1031,20 +1040,17 @@ use std::collections::HashMap as StdHashMap;
 use url::Url;
 use uuid::Uuid;
 
-// AudibleApi's Android registration profile. Keep the app build in sync with the
-// bundled API User-Agent. Registration values are never loaded from a remote file.
-pub(crate) const ANDROID_DEVICE_TYPE: &str = "A10KISP2GWF0E4";
-pub(crate) const ANDROID_APP_NAME: &str = "com.audible.application";
-pub(crate) const ANDROID_APP_VERSION: &str = "2090263407";
-pub(crate) const ANDROID_APP_VERSION_NAME: &str = "26.34.07";
-const ANDROID_REGISTRATION_DOMAIN: &str = "DeviceLegacy";
+use super::registration_profiles::{
+    self, AndroidProfile, IphoneProfile, RegistrationFamily, RegistrationProfile, ANDROID_APP_NAME,
+};
 
-/// OAuth settings for the Audible Android app.
+/// OAuth settings for a registration family's Audible app.
 pub struct OAuthConfig {
     /// Client ID before encoding the serial and device type as hex.
     pub client_id_format: &'static str,
 
-    /// US redirect URI. Sign-in uses the selected marketplace’s Audible host.
+    /// US redirect URI. Sign-in uses the selected marketplace's host, see
+    /// [`sign_in_redirect_uri`].
     pub redirect_uri: &'static str,
 
     /// OAuth response type
@@ -1056,47 +1062,45 @@ pub struct OAuthConfig {
     /// PKCE code challenge method
     pub code_challenge_method: &'static str,
 
-    /// Amazon device type for Audible on Android.
+    /// Amazon device type of the app.
     pub device_type: &'static str,
 }
 
-impl Default for OAuthConfig {
-    fn default() -> Self {
+impl OAuthConfig {
+    pub fn for_family(family: RegistrationFamily) -> Self {
+        let (client_id_format, redirect_uri) = match family {
+            RegistrationFamily::Iphone => (
+                "device:{}#A2CZJZGLK2JJVM",
+                "https://www.amazon.com/ap/maplanding",
+            ),
+            RegistrationFamily::Android => (
+                "device:{}#A10KISP2GWF0E4",
+                "https://www.audible.com/ap/maplanding",
+            ),
+        };
         Self {
-            client_id_format: "device:{}#A10KISP2GWF0E4",
-            redirect_uri: "https://www.audible.com/ap/maplanding",
+            client_id_format,
+            redirect_uri,
             response_type: "code",
             scope: "device_auth_access",
             code_challenge_method: "S256",
-            device_type: ANDROID_DEVICE_TYPE,
+            device_type: family.device_type(),
         }
     }
 }
 
-// AudibleApi #84: ten random bytes, not twenty. A wrong-length serial can pass
-// registration. Keep isLegacyAudibleRegistration in sync with this format.
-const DEVICE_SERIAL_BYTES: usize = 10;
-/// Number of hexadecimal characters in an Android registration serial.
-pub const DEVICE_SERIAL_LEN: usize = 2 * DEVICE_SERIAL_BYTES;
-
-/// Generate a new Android app installation ID, independent of the phone's hardware ID.
+/// Start a sign-in with the default registration profile and return its device serial.
+///
+/// The serial stands for the profile in every later step, so a client-profiles file
+/// fetched meanwhile doesn't change a sign-in under way. The app, which knows the user's
+/// audio quality, calls [`registration_profiles::begin_sign_in`] directly.
 pub fn generate_device_serial() -> String {
-    hex::encode(rand::random::<[u8; DEVICE_SERIAL_BYTES]>())
-}
-
-/// Validate new registrations only. Stored tokens stay bound to their original serial.
-pub(crate) fn validate_device_serial(serial: &str) -> Result<()> {
-    if serial.len() != DEVICE_SERIAL_LEN || !serial.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(LibationError::InvalidInput(format!(
-            "An Android device serial must contain {DEVICE_SERIAL_LEN} hex characters"
-        )));
-    }
-    Ok(())
+    registration_profiles::begin_sign_in("")
 }
 
 // The browser adds a literal "device:" prefix. /auth/register sends just the hex.
-fn client_id_hex(serial: &str) -> String {
-    hex::encode(format!("{serial}#{ANDROID_DEVICE_TYPE}"))
+fn client_id_hex(serial: &str, family: RegistrationFamily) -> String {
+    hex::encode(format!("{serial}#{}", family.device_type()))
 }
 
 /// PKCE code verifier and challenge pair
@@ -1171,9 +1175,10 @@ impl OAuthState {
     }
 }
 
-/// Build the Android OAuth URL with PKCE for an Amazon account.
+/// Build the OAuth URL with PKCE for an Amazon account, as the app `device_serial`
+/// started signing in with.
 ///
-/// Sign in on the marketplace's Amazon host, returning to its Audible host.
+/// Sign in on the marketplace's Amazon host, returning to [`sign_in_redirect_uri`].
 /// Keep the same serial and PKCE verifier for [`exchange_authorization_code`].
 ///
 /// Reference: AudibleApi `Authorization/RegistrationOptions.cs` (`OAuthUrl`).
@@ -1189,7 +1194,7 @@ impl OAuthState {
 ///
 /// let auth_url = generate_authorization_url(&locale, &device_serial, &pkce, &state)?;
 /// let cookies = rust_core::api::signin_cookies::build(&locale, &device_serial, &DeviceProfile::default())?;
-/// // Install the cookies, then navigate the same WebView to auth_url.
+/// // Install the cookies, if any, then navigate the same WebView to auth_url.
 /// # Ok(())
 /// # }
 /// ```
@@ -1199,13 +1204,21 @@ pub fn generate_authorization_url(
     pkce: &PkceChallenge,
     _state: &OAuthState,
 ) -> Result<String> {
-    let config = OAuthConfig::default();
-    validate_device_serial(device_serial)?;
+    let family = registration_profiles::for_sign_in(device_serial)?.family();
+    let config = OAuthConfig::for_family(family);
     let country = locale.canonical()?;
-    let amazon_domain = locale.amazon_domain()?;
-    // Derive the redirect from the same allowlisted marketplace as the sign-in
-    // host, even for a locale deserialised from an older account.
-    let audible_domain = amazon_domain.replacen("amazon.", "audible.", 1);
+    let (assoc_handle, page_id, layout) = match family {
+        RegistrationFamily::Iphone => (
+            format!("amzn_audible_ios_{country}"),
+            "amzn_audible_ios".to_string(),
+            ("forceMobileLayout", "true"),
+        ),
+        RegistrationFamily::Android => (
+            format!("amzn_audible_android_aui_{country}"),
+            format!("amzn_audible_android_aui_v2_dark_{country}"),
+            ("disableLoginPrepopulate", "1"),
+        ),
+    };
 
     // Build authorization URL
     let mut url = Url::parse(&locale.oauth_url())
@@ -1220,22 +1233,13 @@ pub fn generate_authorization_url(
         query.append_pair("openid.oa2.code_challenge", &pkce.challenge);
 
         // OpenID parameters
-        query.append_pair(
-            "openid.return_to",
-            &format!("https://www.{audible_domain}/ap/maplanding"),
-        );
-        query.append_pair(
-            "openid.assoc_handle",
-            &format!("amzn_audible_android_aui_{country}"),
-        );
+        query.append_pair("openid.return_to", &sign_in_redirect_uri(locale, device_serial)?);
+        query.append_pair("openid.assoc_handle", &assoc_handle);
         query.append_pair(
             "openid.identity",
             "http://specs.openid.net/auth/2.0/identifier_select",
         );
-        query.append_pair(
-            "pageId",
-            &format!("amzn_audible_android_aui_v2_dark_{country}"),
-        );
+        query.append_pair("pageId", &page_id);
         query.append_pair("accountStatusPolicy", "P1");
         query.append_pair(
             "openid.claimed_id",
@@ -1249,7 +1253,7 @@ pub fn generate_authorization_url(
         // OAuth client ID (device: prefix + hex-encoded serial#type, matching Libation exactly)
         query.append_pair(
             "openid.oa2.client_id",
-            &format!("device:{}", client_id_hex(device_serial)),
+            &format!("device:{}", client_id_hex(device_serial, family)),
         );
 
         // PAPE namespace and parameters
@@ -1262,9 +1266,9 @@ pub fn generate_authorization_url(
         // amazon_domain)
         query.append_pair("marketPlaceId", locale.amazon_marketplace_id()?);
 
-        // OAuth scope and Android sign-in layout
+        // OAuth scope and the app's sign-in layout
         query.append_pair("openid.oa2.scope", config.scope);
-        query.append_pair("disableLoginPrepopulate", "1");
+        query.append_pair(layout.0, layout.1);
 
         // Main OpenID namespace (must come after extensions)
         query.append_pair("openid.ns", "http://specs.openid.net/auth/2.0");
@@ -1276,6 +1280,19 @@ pub fn generate_authorization_url(
     Ok(url.to_string())
 }
 
+/// Where Amazon sends the browser after this sign-in: `/ap/maplanding` on the store's
+/// Amazon host for iPhone, on its Audible host for Android.
+pub fn sign_in_redirect_uri(locale: &Locale, device_serial: &str) -> Result<String> {
+    // Derived from the same allowlisted marketplace as the sign-in host, even for a
+    // locale deserialised from an older account.
+    let amazon_domain = locale.amazon_domain()?;
+    let domain = match registration_profiles::for_sign_in(device_serial)?.family() {
+        RegistrationFamily::Iphone => amazon_domain.to_string(),
+        RegistrationFamily::Android => amazon_domain.replacen("amazon.", "audible.", 1),
+    };
+    Ok(format!("https://www.{domain}/ap/maplanding"))
+}
+
 /// Parse OAuth callback URL to extract authorization code
 ///
 /// After the user authenticates in the browser, Audible redirects to the
@@ -1283,8 +1300,8 @@ pub fn generate_authorization_url(
 /// function extracts and validates that code.
 ///
 /// # Arguments
-/// * `callback_url` - The redirect URL. The caller checks the selected store's
-///   HTTPS origin and `/ap/maplanding` path before handing it to this parser.
+/// * `callback_url` - The redirect URL. The caller checks it against
+///   [`sign_in_redirect_uri`] before handing it to this parser.
 ///
 /// # Returns
 /// Authorization code that can be exchanged for tokens
@@ -1386,6 +1403,8 @@ pub struct RegistrationResponse {
     pub device_info: DeviceInfo,
     /// Customer information
     pub customer_info: CustomerInfo,
+    /// What the device was registered as, to store with the account. Not from Amazon.
+    pub registration: RegistrationProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1432,8 +1451,9 @@ pub struct DeviceInfo {
     pub device_type: String,
 }
 
-/// The Android handset described by both the sign-in cookies and device registration.
-/// Android supplies the build fields. Other callers use a consistent Pixel 6 profile.
+/// The handset an Android registration describes, in both its sign-in cookies and its
+/// registration body. Android supplies the build fields. Other callers use a consistent
+/// Pixel 6 profile. An iPhone registration doesn't use it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceProfile {
@@ -1447,10 +1467,6 @@ pub struct DeviceProfile {
     pub os_version: String,
     /// `Build.VERSION.SDK_INT` as a string, e.g. "36".
     pub os_version_number: String,
-    /// Audible app version code, e.g. "2090263407".
-    pub app_version: String,
-    /// Audible app software version, e.g. "130050002".
-    pub software_version: String,
 }
 
 impl Default for DeviceProfile {
@@ -1463,13 +1479,12 @@ impl Default for DeviceProfile {
             os_version: "google/oriole/oriole:16/BP4A.251205.006/13750045:user/release-keys"
                 .to_string(),
             os_version_number: "36".to_string(),
-            app_version: ANDROID_APP_VERSION.to_string(),
-            software_version: "130050002".to_string(),
         }
     }
 }
 
-/// Exchange the sign-in code for tokens using the default Android phone profile.
+/// Exchange the sign-in code for tokens. An Android registration describes the default
+/// phone.
 pub async fn exchange_authorization_code(
     locale: &Locale,
     authorization_code: &str,
@@ -1486,30 +1501,31 @@ pub async fn exchange_authorization_code(
     .await
 }
 
-/// As [`exchange_authorization_code`], but registering as a specific device.
+/// As [`exchange_authorization_code`], but an Android registration describes `handset`.
 pub async fn exchange_authorization_code_as(
     locale: &Locale,
     authorization_code: &str,
     device_serial: &str,
     pkce: &PkceChallenge,
-    profile: &DeviceProfile,
+    handset: &DeviceProfile,
 ) -> Result<RegistrationResponse> {
     let api_base = format!("https://api.{}", locale.amazon_domain()?);
     let auth = RegistrationAuth::AuthorizationCode {
         authorization_code,
         code_verifier: &pkce.verifier,
     };
-    register_authorization_code_at(&api_base, locale, device_serial, profile, &auth).await
+    register_authorization_code_at(&api_base, locale, device_serial, handset, &auth).await
 }
 
 async fn register_authorization_code_at(
     api_base: &str,
     locale: &Locale,
     device_serial: &str,
-    profile: &DeviceProfile,
+    handset: &DeviceProfile,
     auth: &RegistrationAuth<'_>,
 ) -> Result<RegistrationResponse> {
-    let request_body = registration_request_body(locale, device_serial, profile, auth)?;
+    let profile = registration_profiles::for_sign_in(device_serial)?;
+    let request_body = registration_request_body(locale, device_serial, &profile, handset, auth)?;
 
     // Never log the request body: it contains the authorization code and
     // PKCE verifier, and stderr is readable via logcat on Android.
@@ -1518,12 +1534,14 @@ async fn register_authorization_code_at(
         .timeout(std::time::Duration::from_secs(TOKEN_REFRESH_TIMEOUT_SECS))
         .build()
         .map_err(|e| LibationError::InternalError(format!("HTTP client: {e}")))?;
-    let response = client
-        .post(format!("{api_base}/auth/register"))
-        .header(
+    let mut request = client.post(format!("{api_base}/auth/register"));
+    if profile.family() == RegistrationFamily::Android {
+        request = request.header(
             "x-amzn-identity-auth-domain",
             format!("api.{}", locale.amazon_domain()?),
-        )
+        );
+    }
+    let response = request
         .json(&request_body)
         .send()
         .await
@@ -1548,7 +1566,7 @@ async fn register_authorization_code_at(
             message: format!("Could not read the registration response: {e}"),
             is_transient: true,
         })?;
-    parse_registration_response(&response_text, device_serial)
+    parse_registration_response(&response_text, device_serial, &profile)
 }
 
 /// How the device proves that the user signed in, in an `/auth/register` request.
@@ -1569,19 +1587,24 @@ pub(crate) enum RegistrationAuth<'a> {
 }
 
 impl RegistrationAuth<'_> {
-    fn auth_data(&self, device_serial: &str) -> serde_json::Value {
+    fn auth_data(&self, device_serial: &str, family: RegistrationFamily) -> serde_json::Value {
         match self {
             RegistrationAuth::AuthorizationCode {
                 authorization_code,
                 code_verifier,
-            } => serde_json::json!({
-                "client_id": client_id_hex(device_serial),
-                "authorization_code": authorization_code,
-                "code_verifier": code_verifier,
-                "code_algorithm": "SHA-256",
-                "client_domain": ANDROID_REGISTRATION_DOMAIN,
-                "use_global_authentication": "true"
-            }),
+            } => {
+                let mut data = serde_json::json!({
+                    "client_id": client_id_hex(device_serial, family),
+                    "authorization_code": authorization_code,
+                    "code_verifier": code_verifier,
+                    "code_algorithm": "SHA-256",
+                    "client_domain": "DeviceLegacy"
+                });
+                if family == RegistrationFamily::Android {
+                    data["use_global_authentication"] = "true".into();
+                }
+                data
+            }
             RegistrationAuth::CodePair {
                 public_code,
                 private_code,
@@ -1596,16 +1619,73 @@ impl RegistrationAuth<'_> {
     }
 }
 
-/// Android registration shared by the browser and device-code flows.
-/// Reference: AudibleApi `Authorization/OAuth2.cs` (`GetRegistrationBody`).
+/// The `/auth/register` body for `profile`, shared by the browser and device-code flows.
 pub(crate) fn registration_request_body(
     locale: &Locale,
     device_serial: &str,
-    profile: &DeviceProfile,
+    profile: &RegistrationProfile,
+    handset: &DeviceProfile,
+    auth: &RegistrationAuth<'_>,
+) -> Result<serde_json::Value> {
+    match profile {
+        RegistrationProfile::Iphone(app) => iphone_registration(locale, device_serial, app, auth),
+        RegistrationProfile::Android(app) => {
+            android_registration(locale, device_serial, app, handset, auth)
+        }
+    }
+}
+
+/// Reference: mkb79/audible register.py (`register()`) and the device-code gist's
+/// `registration_body`. Sends no `device_metadata` and no sign-in context.
+fn iphone_registration(
+    locale: &Locale,
+    device_serial: &str,
+    app: &IphoneProfile,
+    auth: &RegistrationAuth<'_>,
+) -> Result<serde_json::Value> {
+    // The reference asks for a store cookie in the browser flow only.
+    let requested_token_type: &[&str] = match auth {
+        RegistrationAuth::AuthorizationCode { .. } => {
+            &["bearer", "mac_dms", "website_cookies", "store_authentication_cookie"]
+        }
+        RegistrationAuth::CodePair { .. } => &["bearer", "mac_dms", "website_cookies"],
+    };
+    Ok(serde_json::json!({
+        "requested_token_type": requested_token_type,
+        "cookies": {
+            "website_cookies": [],
+            // The full Amazon domain. With an invalid one Amazon answers 200 but leaves
+            // the cookies out.
+            "domain": format!(".{}", locale.amazon_domain()?)
+        },
+        "registration_data": {
+            "domain": "Device",
+            "app_version": app.app_version,
+            "device_serial": device_serial,
+            "device_type": RegistrationFamily::Iphone.device_type(),
+            "device_name":
+                "%FIRST_NAME%%FIRST_NAME_POSSESSIVE_STRING%%DUPE_STRATEGY_1ST%Audible for iPhone",
+            "os_version": app.os_version,
+            "software_version": app.software_version,
+            "device_model": "iPhone",
+            "app_name": "Audible"
+        },
+        "auth_data": auth.auth_data(device_serial, RegistrationFamily::Iphone),
+        "requested_extensions": ["device_info", "customer_info"]
+    }))
+}
+
+/// Reference: AudibleApi `Authorization/OAuth2.cs` (`GetRegistrationBody`).
+fn android_registration(
+    locale: &Locale,
+    device_serial: &str,
+    app: &AndroidProfile,
+    handset: &DeviceProfile,
     auth: &RegistrationAuth<'_>,
 ) -> Result<serde_json::Value> {
     let amazon_domain = locale.amazon_domain()?;
-    let frc = super::signin_cookies::frc(locale, device_serial, profile)?;
+    let frc = super::signin_cookies::frc(locale, device_serial, app, handset)?;
+    let device_type = RegistrationFamily::Android.device_type();
     Ok(serde_json::json!({
         // Like audible-rs, request only the tokens used by the Android app.
         "requested_token_type": ["bearer", "mac_dms", "website_cookies"],
@@ -1615,32 +1695,33 @@ pub(crate) fn registration_request_body(
         },
         "user_context_map": { "frc": frc },
         "registration_data": {
-            "domain": ANDROID_REGISTRATION_DOMAIN,
+            "domain": "DeviceLegacy",
             "app_name": ANDROID_APP_NAME,
-            "app_version": profile.app_version,
+            "app_version": app.app_version,
             "device_serial": device_serial,
-            "device_type": ANDROID_DEVICE_TYPE,
+            "device_type": device_type,
             "device_name":
                 "%FIRST_NAME%%FIRST_NAME_POSSESSIVE_STRING%%DUPE_STRATEGY_1ST%Audible for Android",
-            "os_version": profile.os_version,
-            "software_version": profile.software_version,
-            "device_model": profile.model
+            "os_version": handset.os_version,
+            "software_version": app.software_version,
+            "device_model": handset.model
         },
         "device_metadata": {
             "device_os_family": "android",
-            "device_type": ANDROID_DEVICE_TYPE,
+            "device_type": device_type,
             "device_serial": device_serial,
-            "manufacturer": profile.manufacturer,
-            "model": profile.model,
-            "os_version": profile.os_version_number,
-            "product": profile.product
+            "manufacturer": handset.manufacturer,
+            "model": handset.model,
+            "os_version": handset.os_version_number,
+            "product": handset.product
         },
-        "auth_data": auth.auth_data(device_serial),
+        "auth_data": auth.auth_data(device_serial, RegistrationFamily::Android),
         "requested_extensions": ["device_info", "customer_info"]
     }))
 }
 
-/// Parse the credentials common to both Android registration flows.
+/// Parse the credentials common to both registration flows, for a device registered as
+/// `profile`.
 ///
 /// Amazon may omit website cookies and customer display fields and can return
 /// token lifetimes as numbers or strings. Keep the stable bridge representation
@@ -1648,6 +1729,7 @@ pub(crate) fn registration_request_body(
 pub(crate) fn parse_registration_response(
     response_text: &str,
     device_serial: &str,
+    profile: &RegistrationProfile,
 ) -> Result<RegistrationResponse> {
     use serde_json::Value;
 
@@ -1686,7 +1768,7 @@ pub(crate) fn parse_registration_response(
         Value::String(s) => s,
         _ => return Err(invalid("device_serial_number")),
     };
-    if device_type != ANDROID_DEVICE_TYPE || serial != device_serial {
+    if device_type != profile.family().device_type() || serial != device_serial {
         return Err(LibationError::AuthenticationFailed {
             message: "The registration belongs to another device".to_string(),
             account_id: None,
@@ -1742,6 +1824,7 @@ pub(crate) fn parse_registration_response(
                 .unwrap_or_default()
                 .to_owned(),
         },
+        registration: profile.clone(),
     })
 }
 
@@ -1782,7 +1865,9 @@ fn registration_cookie(cookie: &serde_json::Value) -> Option<Cookie> {
 ///
 /// # Reference
 /// AudibleApi `Authorization/Authorize.cs` (`RefreshAccessTokenAsync`) exchanges
-/// a refresh token for an access token using the Android app name and version.
+/// a refresh token for an access token using the registered app's name and version.
+/// The serial says which app; code that holds the account's [`Identity`] uses its stored
+/// profile instead.
 ///
 /// # Arguments
 /// * `locale` - The Audible market/region
@@ -1803,6 +1888,16 @@ pub async fn refresh_access_token(
     refresh_token: &str,
     device_serial: &str,
 ) -> Result<TokenResponse> {
+    let profile = registration_profiles::for_serial_only(device_serial);
+    refresh_access_token_as(locale, refresh_token, device_serial, &profile).await
+}
+
+async fn refresh_access_token_as(
+    locale: &Locale,
+    refresh_token: &str,
+    device_serial: &str,
+    profile: &RegistrationProfile,
+) -> Result<TokenResponse> {
     if refresh_token.trim().is_empty() {
         return Err(LibationError::AuthenticationFailed {
             message: "No refresh token is stored for this account. Sign in again.".to_string(),
@@ -1813,9 +1908,10 @@ pub async fn refresh_access_token(
     let token_url = token_refresh_url(locale, device_serial)?;
     let auth_domain = locale.amazon_domain()?;
 
+    let (app_name, app_version) = profile.app();
     let form_data = [
-        ("app_name", ANDROID_APP_NAME),
-        ("app_version", ANDROID_APP_VERSION),
+        ("app_name", app_name),
+        ("app_version", app_version),
         ("source_token", refresh_token),
         ("source_token_type", "refresh_token"),
         ("requested_token_type", "access_token"),
@@ -2041,6 +2137,7 @@ pub(crate) async fn refresh_identity_single_flight(
     identity: &mut Identity,
     needs_refresh: impl Fn(&AccessToken) -> bool,
 ) -> Result<()> {
+    let profile = identity.registration_profile();
     let Identity {
         access_token,
         refresh_token,
@@ -2052,6 +2149,7 @@ pub(crate) async fn refresh_identity_single_flight(
         Some(account_id),
         locale,
         device_serial_number,
+        &profile,
         HeldTokens {
             access_token,
             refresh_token,
@@ -2065,6 +2163,7 @@ async fn refresh_single_flight(
     account_id: Option<&str>,
     locale: &Locale,
     device_serial: &str,
+    profile: &RegistrationProfile,
     mut held: HeldTokens<'_>,
     needs_refresh: impl Fn(&AccessToken) -> bool,
 ) -> Result<()> {
@@ -2083,7 +2182,7 @@ async fn refresh_single_flight(
     }
 
     let source_refresh_token = held.refresh_token.clone();
-    let response = refresh_access_token(locale, held.refresh_token, device_serial)
+    let response = refresh_access_token_as(locale, held.refresh_token, device_serial, profile)
         .await
         .map_err(|error| match (error, account_id) {
             (
@@ -2155,6 +2254,7 @@ pub async fn refresh_access_token_shared(
         None,
         locale,
         device_serial,
+        &registration_profiles::for_serial_only(device_serial),
         HeldTokens {
             access_token: &mut access_token,
             refresh_token: &mut current_refresh_token,
@@ -2406,8 +2506,6 @@ pub async fn register_device(
     device_name: String,
     access_token: &str,
 ) -> Result<DeviceRegistration> {
-    let config = OAuthConfig::default();
-
     // Generate RSA-2048 private key
     let mut rng = rand::thread_rng();
     let private_key = RsaPrivateKey::new(&mut rng, 2048)
@@ -2428,8 +2526,11 @@ pub async fn register_device(
 
     Ok(DeviceRegistration {
         device_name,
+        device_type: registration_profiles::for_sign_in(&device_serial)?
+            .family()
+            .device_type()
+            .to_string(),
         device_serial_number: device_serial,
-        device_type: config.device_type.to_string(),
     })
 }
 
@@ -2441,12 +2542,13 @@ pub async fn register_device(
 /// # Reference
 /// AudibleApi/Api.Activation.cs (GetActivationBytesAsync). Since 09af399 the host is
 /// always `https://www.audible.com`, whatever the account's marketplace (Libation#1468):
-/// the localized hosts don't answer this request correctly. The player fields match
-/// the Android registration (AudibleApi 99f00d3).
+/// the localized hosts don't answer this request correctly. The player fields match the
+/// account's registration (AudibleApi 99f00d3 for Android).
 ///
 /// # Arguments
 /// * `_locale` - Unused since 09af399; kept so callers don't change
 /// * `adp_token` / `device_private_key` - from the identity, to sign the request
+/// * `family` - what the account is registered as
 ///
 /// # Returns
 /// Activation bytes as 4-byte hex string (e.g., "1a2b3c4d")
@@ -2457,14 +2559,16 @@ pub async fn get_activation_bytes(
     _locale: &Locale,
     adp_token: &str,
     device_private_key: &str,
+    family: RegistrationFamily,
 ) -> Result<String> {
-    let api_url = format!("{}{}", activation_host(), ACTIVATION_PATH);
+    let path = activation_path(family);
+    let api_url = format!("{}{}", activation_host(), path);
 
     // Signed, not bearer: this endpoint rejects the access token outright.
     // Reference: AudibleApi/Api.Activation.cs:21 (AdHocAuthenticatedGetAsync).
     let signature = crate::api::signing::sign_request(
         "GET",
-        ACTIVATION_PATH,
+        path,
         "",
         adp_token,
         device_private_key,
@@ -2517,8 +2621,16 @@ pub async fn get_activation_bytes(
 }
 
 /// The activation request, signed as-is (path plus query).
-const ACTIVATION_PATH: &str =
-    "/license/token?action=register&player_manuf=Audible,Android&player_model=Android";
+fn activation_path(family: RegistrationFamily) -> &'static str {
+    match family {
+        RegistrationFamily::Iphone => {
+            "/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone"
+        }
+        RegistrationFamily::Android => {
+            "/license/token?action=register&player_manuf=Audible,Android&player_model=Android"
+        }
+    }
+}
 
 /// Size of the activation blob at the end of the device licence.
 const ACTIVATION_BLOB_SZ: usize = 0x238;
@@ -2627,7 +2739,8 @@ async fn deregister_device_at(api_base: &str, account: &Account) -> Result<()> {
         .header("x-amzn-identity-auth-domain", &auth_domain)
         .header(
             "User-Agent",
-            crate::client_profiles::current().audible_api_user_agent,
+            crate::client_profiles::current()
+                .audible_user_agent(identity.registration_profile().family()),
         )
         .header(
             "Authorization",
@@ -2921,16 +3034,10 @@ mod tests {
     }
 
     #[test]
-    fn test_generated_device_serial_format() {
-        let serials: Vec<String> = (0..32).map(|_| generate_device_serial()).collect();
-
-        for serial in &serials {
-            assert_eq!(serial.len(), 20);
-            assert_eq!(hex::decode(serial).unwrap().len(), 10);
-            assert_eq!(*serial, serial.to_ascii_lowercase());
-        }
-        let unique: std::collections::HashSet<_> = serials.iter().collect();
-        assert_eq!(unique.len(), serials.len());
+    fn a_serial_from_the_library_starts_a_sign_in_as_the_default_family() {
+        let serial = generate_device_serial();
+        let profile = registration_profiles::for_sign_in(&serial).unwrap();
+        assert_eq!(profile.family(), RegistrationFamily::Iphone);
     }
 
     // ========== OAuth State Tests ==========
@@ -2957,22 +3064,99 @@ mod tests {
     // ========== OAuth Authorization URL Tests ==========
 
     const SERIAL: &str = "0123456789abcdefabcd";
+    const IPHONE_SERIAL: &str = "abcdefghijABCDEFGHIJ0123456789abcdefghij";
 
     #[test]
     fn new_registrations_refuse_legacy_or_malformed_serials() {
         let locale = Locale::us();
         let pkce = PkceChallenge::generate().unwrap();
         let state = OAuthState::generate();
-        let auth = RegistrationAuth::AuthorizationCode {
-            authorization_code: "code",
-            code_verifier: &pkce.verifier,
-        };
-        let profile = DeviceProfile::default();
-        for serial in ["", "0123456789abcdefabcg", &"A".repeat(32), &"f".repeat(40)] {
+        for serial in ["", "0123456789abcdefabcg", &"A".repeat(32), &"f".repeat(39)] {
             assert!(generate_authorization_url(&locale, serial, &pkce, &state).is_err());
-            assert!(crate::api::signin_cookies::build(&locale, serial, &profile).is_err());
-            assert!(registration_request_body(&locale, serial, &profile, &auth).is_err());
+            assert!(crate::api::signin_cookies::build(&locale, serial, &DeviceProfile::default())
+                .is_err());
         }
+    }
+
+    /// Exactly what v0.0.39 opens for this serial and challenge.
+    #[test]
+    fn iphone_sign_in_url_is_the_released_one() {
+        let pkce = PkceChallenge {
+            verifier: "v".into(),
+            challenge: "challenge".into(),
+            method: "S256".into(),
+        };
+        let locale = Locale::uk();
+        let url =
+            generate_authorization_url(&locale, IPHONE_SERIAL, &pkce, &OAuthState::generate())
+                .unwrap();
+        assert_eq!(
+            url,
+            "https://www.amazon.co.uk/ap/signin?openid.oa2.response_type=code&openid.oa2.code_challenge_method=S256&openid.oa2.code_challenge=challenge&openid.return_to=https%3A%2F%2Fwww.amazon.co.uk%2Fap%2Fmaplanding&openid.assoc_handle=amzn_audible_ios_uk&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&pageId=amzn_audible_ios&accountStatusPolicy=P1&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.mode=checkid_setup&openid.ns.oa2=http%3A%2F%2Fwww.amazon.com%2Fap%2Fext%2Foauth%2F2&openid.oa2.client_id=device%3A6162636465666768696a4142434445464748494a303132333435363738396162636465666768696a234132435a4a5a474c4b324a4a564d&openid.ns.pape=http%3A%2F%2Fspecs.openid.net%2Fextensions%2Fpape%2F1.0&marketPlaceId=A2I9A3Q2GNFNGQ&openid.oa2.scope=device_auth_access&forceMobileLayout=true&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.pape.max_auth_age=0"
+        );
+        assert_eq!(
+            sign_in_redirect_uri(&locale, IPHONE_SERIAL).unwrap(),
+            "https://www.amazon.co.uk/ap/maplanding"
+        );
+        assert_eq!(
+            sign_in_redirect_uri(&locale, SERIAL).unwrap(),
+            "https://www.audible.co.uk/ap/maplanding"
+        );
+    }
+
+    /// The whole iPhone browser registration, as v0.0.39 sends it.
+    #[tokio::test]
+    async fn iphone_registration_is_the_released_one() {
+        let locale = Locale::au();
+        let auth = RegistrationAuth::AuthorizationCode {
+            authorization_code: "auth-code",
+            code_verifier: "verifier",
+        };
+        let response = include_str!("../../test_fixtures/registration_response.json");
+        let mut response: serde_json::Value = serde_json::from_str(response).unwrap();
+        let device = &mut response["response"]["success"]["extensions"]["device_info"];
+        device["device_serial_number"] = IPHONE_SERIAL.into();
+        device["device_type"] = "A2CZJZGLK2JJVM".into();
+        let (base, seen) =
+            test_support::serve(move |_| test_support::json(200, &response.to_string())).await;
+        let handset = DeviceProfile::default();
+        let registration =
+            register_authorization_code_at(&base, &locale, IPHONE_SERIAL, &handset, &auth)
+                .await
+                .unwrap();
+        assert_eq!(registration.registration.id(), "iphone-4.60");
+
+        let requests = seen.lock().unwrap();
+        let (headers, payload) = requests[0].split_once("\r\n\r\n").unwrap();
+        assert!(!headers.to_ascii_lowercase().contains("x-amzn-identity-auth-domain"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            serde_json::json!({
+                "requested_token_type": [
+                    "bearer", "mac_dms", "website_cookies", "store_authentication_cookie"
+                ],
+                "cookies": {"website_cookies": [], "domain": ".amazon.com.au"},
+                "registration_data": {
+                    "domain": "Device",
+                    "app_version": "4.60",
+                    "device_serial": IPHONE_SERIAL,
+                    "device_type": "A2CZJZGLK2JJVM",
+                    "device_name": "%FIRST_NAME%%FIRST_NAME_POSSESSIVE_STRING%%DUPE_STRATEGY_1ST%Audible for iPhone",
+                    "os_version": "26.2",
+                    "software_version": "46000856",
+                    "device_model": "iPhone",
+                    "app_name": "Audible"
+                },
+                "auth_data": {
+                    "client_id": hex::encode(format!("{IPHONE_SERIAL}#A2CZJZGLK2JJVM")),
+                    "authorization_code": "auth-code",
+                    "code_verifier": "verifier",
+                    "code_algorithm": "SHA-256",
+                    "client_domain": "DeviceLegacy"
+                },
+                "requested_extensions": ["device_info", "customer_info"]
+            })
+        );
     }
 
     #[test]
@@ -3136,6 +3320,7 @@ mod tests {
             .unwrap();
         assert_eq!(registration.device_info.device_type, "A10KISP2GWF0E4");
         assert_eq!(registration.device_info.device_serial_number, SERIAL);
+        assert_eq!(registration.registration.id(), "android-26.34.07");
 
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -3203,9 +3388,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_refresh_identifies_the_app_the_account_registered_as() {
+        let hex32 = "0A".repeat(16);
+        for (family, serial, stored, name, version) in [
+            (RegistrationFamily::Iphone, IPHONE_SERIAL, None, "Audible", "4.60"),
+            (RegistrationFamily::Iphone, &*hex32, None, "Audible", "3.56.2"),
+            (
+                RegistrationFamily::Iphone,
+                "0123456789ABCDEFGHIJ0123456789ABCDEFGHIJ",
+                Some(serde_json::json!({
+                    "family": "iphone", "id": "iphone-4.61", "app_version": "4.61",
+                    "os_version": "26.3", "software_version": "46100000"
+                })),
+                "Audible",
+                "4.61",
+            ),
+            (
+                RegistrationFamily::Android,
+                "abcdef0123456789abcd",
+                None,
+                "com.audible.application",
+                "2090263407",
+            ),
+        ] {
+            let (base, seen) = test_support::serve(|_| test_support::token_reply("fresh")).await;
+            test_token_url::set(serial, &format!("{base}/auth/token"));
+            let mut identity = test_support::account(serial, "old", 0).identity.unwrap();
+            identity.device_type = family.device_type().into();
+            identity.device_serial_number = serial.into();
+            identity.registration = stored;
+            refresh_identity_single_flight(serial, &mut identity, |_| true).await.unwrap();
+            let requests = seen.lock().unwrap();
+            let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+            let fields: HashMap<String, String> = serde_urlencoded::from_str(body).unwrap();
+            assert_eq!((fields["app_name"].as_str(), fields["app_version"].as_str()), (name, version));
+        }
+    }
+
+    #[tokio::test]
     async fn token_refresh_identifies_the_android_app() {
         let (base, seen) = test_support::serve(|_| test_support::token_reply("fresh")).await;
-        let serial = generate_device_serial();
+        let serial = registration_profiles::begin_sign_in("xhe");
         test_token_url::set(&serial, &format!("{base}/auth/token"));
         refresh_access_token(&Locale::jp(), "refresh", &serial)
             .await
@@ -3355,18 +3578,27 @@ mod tests {
     // ========== OAuth Config Tests ==========
 
     #[test]
-    fn test_oauth_config_defaults() {
-        let config = OAuthConfig::default();
-
-        assert_eq!(config.device_type, "A10KISP2GWF0E4");
-        assert_eq!(
-            config.client_id_format,
-            format!("device:{{}}#{}", config.device_type)
-        );
-        assert_eq!(config.response_type, "code");
-        assert_eq!(config.scope, "device_auth_access");
-        assert_eq!(config.code_challenge_method, "S256");
-        assert_eq!(config.redirect_uri, "https://www.audible.com/ap/maplanding");
+    fn test_oauth_config_per_family() {
+        for (family, device_type, redirect_uri) in [
+            (
+                RegistrationFamily::Iphone,
+                "A2CZJZGLK2JJVM",
+                "https://www.amazon.com/ap/maplanding",
+            ),
+            (
+                RegistrationFamily::Android,
+                "A10KISP2GWF0E4",
+                "https://www.audible.com/ap/maplanding",
+            ),
+        ] {
+            let config = OAuthConfig::for_family(family);
+            assert_eq!(config.device_type, device_type);
+            assert_eq!(config.client_id_format, format!("device:{{}}#{device_type}"));
+            assert_eq!(config.redirect_uri, redirect_uri);
+            assert_eq!(config.response_type, "code");
+            assert_eq!(config.scope, "device_auth_access");
+            assert_eq!(config.code_challenge_method, "S256");
+        }
     }
 
     /// Interactive OAuth flow test - requires manual login
@@ -3453,6 +3685,7 @@ mod tests {
                             &locale,
                             &token_response.mac_dms.adp_token,
                             &token_response.mac_dms.device_private_key,
+                            token_response.registration.family(),
                         )
                         .await
                         {
@@ -3536,6 +3769,7 @@ mod tests {
                     name: "Test User".to_string(),
                     given_name: "Test".to_string(),
                 },
+                registration: None,
             }),
             additional_marketplaces: Vec::new(),
         };
@@ -3603,6 +3837,7 @@ mod tests {
                     name: "Test User".to_string(),
                     given_name: "Test".to_string(),
                 },
+                registration: None,
             }),
             additional_marketplaces: Vec::new(),
         };
@@ -3854,7 +4089,12 @@ mod tests {
     #[test]
     fn activation_bytes_always_use_the_us_login_host() {
         assert_eq!(activation_host(), "https://www.audible.com");
-        assert!(ACTIVATION_PATH.contains("player_manuf=Audible,Android&player_model=Android"));
+        for (family, player) in [
+            (RegistrationFamily::Iphone, "player_manuf=Audible,iPhone&player_model=iPhone"),
+            (RegistrationFamily::Android, "player_manuf=Audible,Android&player_model=Android"),
+        ] {
+            assert!(activation_path(family).ends_with(player));
+        }
     }
 
     #[test]

@@ -42,6 +42,7 @@ use rust_core::api::{
         account_from_registration, create_code_pair, poll_code_pair_registration, CodePairPoll,
     },
     library::{LibraryOptions, LibraryResponse},
+    registration_profiles::begin_sign_in,
 };
 use rust_core::error::Result;
 
@@ -51,7 +52,7 @@ use rust_core::error::Result;
 #[ignore = "contacts Amazon"]
 async fn android_device_code_pending() -> Result<()> {
     let locale = Locale::us();
-    let serial = generate_device_serial();
+    let serial = begin_sign_in("xhe");
     let pair = create_code_pair(&locale, &serial).await?;
     tokio::time::sleep(std::time::Duration::from_secs(pair.polling_interval)).await;
     let poll = poll_code_pair_registration(&locale, &serial, &pair, 0).await?;
@@ -170,7 +171,7 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
         &format!("{} seconds", token_response.bearer.expires_in),
     );
 
-    // Persist the actual Android registration, including its serial and keys.
+    // Persist the actual registration, including its serial and keys.
     let account = account_from_registration(&token_response, &locale, &device_serial);
     print_section("Step 5: Save Credentials");
     save_credentials(&account)?;

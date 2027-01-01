@@ -18,9 +18,10 @@
 //! fingerprinting the client stack rather than the credentials, those would diverge.
 
 use rust_core::api::auth::{
-    exchange_authorization_code_as, generate_authorization_url, generate_device_serial, Account,
-    DeviceProfile, Locale, OAuthState, PkceChallenge,
+    exchange_authorization_code_as, generate_authorization_url, Account, DeviceProfile, Locale,
+    OAuthState, PkceChallenge,
 };
+use rust_core::api::registration_profiles::begin_sign_in;
 use rust_core::api::client::AudibleClient;
 use rust_core::api::content::{DownloadQuality, DrmType};
 use rust_core::api::device_code::account_from_registration;
@@ -82,8 +83,6 @@ async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std:
             product: "sdk_phone64_x86_64".into(),
             os_version: "google/sdk_gphone64_x86_64/emu64xa:14/UPB5.230623.003/10615560:userdebug/dev-keys".into(),
             os_version_number: "34".into(),
-            app_version: "2090253826".into(),
-            software_version: "130050002".into(),
         },
         // A real handset on the current app build.
         "real" => DeviceProfile::default(),
@@ -166,7 +165,8 @@ async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std:
         // Step 1: mint the URL and remember what the exchange will need.
         None => {
             let locale = Locale::us();
-            let serial = generate_device_serial();
+            // The profiles here are Android handsets, so register as Android.
+            let serial = begin_sign_in("xhe");
             let pkce = PkceChallenge::generate()?;
             let state = OAuthState::generate();
             let url = generate_authorization_url(&locale, &serial, &pkce, &state)?;
@@ -438,13 +438,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Activation bytes: the 4-byte key that decrypts classic AAX. Signed request.
         "activation" => {
             println!("→ GET /license/token?action=register (ADP-signed)");
-            let (adp, key, locale) = {
+            let (adp, key, locale, family) = {
                 let account: Account =
                     serde_json::from_str(&std::fs::read_to_string(&account_path)?)?;
                 let id = account.identity.clone().ok_or("account is not signed in")?;
-                (id.adp_token.clone(), id.device_private_key.clone(), id.locale.clone())
+                (
+                    id.adp_token.clone(),
+                    id.device_private_key.clone(),
+                    id.locale.clone(),
+                    id.registration_profile().family(),
+                )
             };
-            match rust_core::api::auth::get_activation_bytes(&locale, &adp, &key).await {
+            match rust_core::api::auth::get_activation_bytes(&locale, &adp, &key, family).await {
                 Ok(bytes) => println!("✓ activation bytes: {} chars", bytes.len()),
                 Err(e) => println!("✗ {e}"),
             }

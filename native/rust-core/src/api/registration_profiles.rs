@@ -1,0 +1,375 @@
+// LibriSync - Audible Library Sync for Mobile
+// Copyright (C) 2025 Henning Berge
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+//! The device registrations LibriSync can sign in to Audible with.
+//!
+//! There are two *families*, Audible for iPhone and Audible for Android. Everything that
+//! makes a family what it is (device type, serial format, sign-in surface, domains, the
+//! shape of the registration body) is compiled in. A *profile* is one family plus the
+//! version values it registers with, under an id.
+//!
+//! Amazon has blocked each family once: Android registrations with an over-long serial
+//! (2026-09) and the previous iPhone profile (2026-10).
+//!
+//! A registration is fixed when it is made, so an account carries its profile
+//! ([`Identity::registration`]) and every request for it follows that, never the profile
+//! new sign-ins use.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::auth::Identity;
+use super::widevine::WidevineRendition;
+use crate::{LibationError, Result};
+
+/// Which Audible app a registration presents itself as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistrationFamily {
+    Iphone,
+    Android,
+}
+
+impl RegistrationFamily {
+    /// Amazon's device type. Never read from a remote file.
+    pub const fn device_type(self) -> &'static str {
+        match self {
+            Self::Iphone => "A2CZJZGLK2JJVM",
+            Self::Android => "A10KISP2GWF0E4",
+        }
+    }
+
+    pub fn from_device_type(device_type: &str) -> Option<Self> {
+        [Self::Iphone, Self::Android]
+            .into_iter()
+            .find(|family| family.device_type() == device_type)
+    }
+
+    /// A fresh installation serial, independent of the phone's hardware serial.
+    ///
+    /// - iPhone: 40 random ASCII letters and digits (mkb79/Audible `build_device_serial`).
+    /// - Android: ten random bytes as hex (AudibleApi #84: ten, not twenty. A serial of the
+    ///   wrong length registers fine and is then refused licences).
+    fn generate_serial(self) -> String {
+        match self {
+            Self::Iphone => rand::thread_rng()
+                .sample_iter(&rand::distributions::Alphanumeric)
+                .take(40)
+                .map(char::from)
+                .collect(),
+            Self::Android => hex::encode(rand::random::<[u8; 10]>()),
+        }
+    }
+
+    /// The family whose current serial format `serial` has. The lengths never overlap.
+    fn of_serial(serial: &str) -> Option<Self> {
+        match serial.len() {
+            40 if serial.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(Self::Iphone),
+            20 if serial.bytes().all(|b| b.is_ascii_hexdigit()) => Some(Self::Android),
+            _ => None,
+        }
+    }
+}
+
+/// Audible for iPhone: the values `/auth/register` is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IphoneProfile {
+    pub id: String,
+    pub app_version: String,
+    pub os_version: String,
+    pub software_version: String,
+}
+
+/// Audible for Android: the app's values. The handset supplies the OS version
+/// ([`super::auth::DeviceProfile`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidProfile {
+    pub id: String,
+    /// The version code, e.g. `2090263407`.
+    pub app_version: String,
+    /// The version name, e.g. `26.34.07`.
+    pub app_version_name: String,
+    pub software_version: String,
+}
+
+/// A registration family with the version values it registers as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "family", rename_all = "lowercase")]
+pub enum RegistrationProfile {
+    Iphone(IphoneProfile),
+    Android(AndroidProfile),
+}
+
+impl RegistrationProfile {
+    pub fn family(&self) -> RegistrationFamily {
+        match self {
+            Self::Iphone(_) => RegistrationFamily::Iphone,
+            Self::Android(_) => RegistrationFamily::Android,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Iphone(p) => &p.id,
+            Self::Android(p) => &p.id,
+        }
+    }
+
+    /// The `app_name` and `app_version` Amazon knows this registration by.
+    pub(super) fn app(&self) -> (&'static str, &str) {
+        match self {
+            Self::Iphone(p) => ("Audible", &p.app_version),
+            Self::Android(p) => (ANDROID_APP_NAME, &p.app_version),
+        }
+    }
+}
+
+pub(super) const ANDROID_APP_NAME: &str = "com.audible.application";
+
+// ── The profiles compiled in ────────────────────────────────────────────────────────
+
+/// mkb79/Audible PR #910 (v0.13.1). The serial format and versions changed together and
+/// were not isolated, so keep them as a set.
+fn iphone_current() -> IphoneProfile {
+    IphoneProfile {
+        id: "iphone-4.60".into(),
+        app_version: "4.60".into(),
+        os_version: "26.2".into(),
+        software_version: "46000856".into(),
+    }
+}
+
+/// AudibleApi's Android profile. Keep it in step with the compiled Audible API
+/// User-Agent, which names the same app build.
+fn android_current() -> AndroidProfile {
+    AndroidProfile {
+        id: "android-26.34.07".into(),
+        app_version: "2090263407".into(),
+        app_version_name: "26.34.07".into(),
+        software_version: "130050002".into(),
+    }
+}
+
+/// LibriSync v0.0.30 and v0.0.31, 32 hex serial. Denied licences since 2026-10.
+fn iphone_retired() -> IphoneProfile {
+    IphoneProfile {
+        id: "iphone-3.56.2".into(),
+        app_version: "3.56.2".into(),
+        os_version: "15.0.0".into(),
+        software_version: "35602678".into(),
+    }
+}
+
+/// LibriSync up to v0.0.29, 32 hex serial. Throttled since 2026-09. Those releases sent
+/// two app versions and stored neither, so the id names the serial.
+fn android_retired() -> AndroidProfile {
+    AndroidProfile { id: "android-serial32".into(), ..android_current() }
+}
+
+/// Which profiles new sign-ins use, and which existing registrations to replace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudibleRegistration {
+    pub default_family: RegistrationFamily,
+    pub iphone: IphoneProfile,
+    pub android: AndroidProfile,
+    /// Ids of the profiles whose accounts are asked to sign in again.
+    pub sign_in_again: Vec<String>,
+}
+
+impl AudibleRegistration {
+    /// The defaults built into this version.
+    pub fn compiled() -> Self {
+        Self {
+            default_family: RegistrationFamily::Iphone,
+            iphone: iphone_current(),
+            android: android_current(),
+            sign_in_again: vec![android_retired().id, iphone_retired().id],
+        }
+    }
+
+    /// **The one place that decides what a new sign-in registers as.** Audible licenses
+    /// xHE-AAC and spatial audio to Android registrations only, so a user who chose
+    /// either (`audible_quality`, the app's setting) gets Android. Everyone else gets the
+    /// default family, as does a choice whose profile has itself been retired.
+    fn for_new_sign_in(&self, audible_quality: &str) -> RegistrationProfile {
+        let family = match WidevineRendition::parse(audible_quality) {
+            Some(_) => RegistrationFamily::Android,
+            None => self.default_family,
+        };
+        let profile = self.profile(family);
+        if self.is_retired(&profile) {
+            return self.profile(self.default_family);
+        }
+        profile
+    }
+
+    fn profile(&self, family: RegistrationFamily) -> RegistrationProfile {
+        match family {
+            RegistrationFamily::Iphone => RegistrationProfile::Iphone(self.iphone.clone()),
+            RegistrationFamily::Android => RegistrationProfile::Android(self.android.clone()),
+        }
+    }
+
+    fn is_retired(&self, profile: &RegistrationProfile) -> bool {
+        self.sign_in_again.iter().any(|id| id == profile.id())
+    }
+}
+
+// ── Sign-ins in progress ────────────────────────────────────────────────────────────
+
+/// Far longer than any sign-in takes (a device code lasts ten minutes).
+const SIGN_IN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The profile each sign-in started with, by its serial. The serial already identifies a
+/// sign-in through every step, on both bridges and the server, so a file fetched halfway
+/// can't make the last step disagree with the first.
+fn sign_ins() -> MutexGuard<'static, HashMap<String, (Instant, RegistrationProfile)>> {
+    static SIGN_INS: OnceLock<Mutex<HashMap<String, (Instant, RegistrationProfile)>>> =
+        OnceLock::new();
+    let lock = SIGN_INS.get_or_init(Default::default);
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember(serial: &str, profile: RegistrationProfile) {
+    let mut sign_ins = sign_ins();
+    sign_ins.retain(|_, (started, _)| started.elapsed() < SIGN_IN_TTL);
+    sign_ins.insert(serial.to_string(), (Instant::now(), profile));
+}
+
+/// Start a sign-in: choose its profile and return the device serial that stands for it
+/// in every later step. `audible_quality` is the app's audio quality setting, or empty.
+pub fn begin_sign_in(audible_quality: &str) -> String {
+    begin_sign_in_with(&crate::client_profiles::current().audible_registration, audible_quality)
+}
+
+fn begin_sign_in_with(from: &AudibleRegistration, audible_quality: &str) -> String {
+    let profile = from.for_new_sign_in(audible_quality);
+    let serial = profile.family().generate_serial();
+    remember(&serial, profile);
+    serial
+}
+
+/// The profile the sign-in using `serial` started with. A serial not handed out by this
+/// process starts here, in the family its format belongs to; any other is refused, as it
+/// would only produce a registration Audible denies licences to.
+pub(super) fn for_sign_in(serial: &str) -> Result<RegistrationProfile> {
+    if let Some((_, profile)) = sign_ins().get(serial) {
+        return Ok(profile.clone());
+    }
+    let family = RegistrationFamily::of_serial(serial).ok_or_else(|| {
+        LibationError::InvalidInput(
+            "A device serial must be 40 letters and digits (iPhone) or 20 hex characters (Android)"
+                .to_string(),
+        )
+    })?;
+    let profile = crate::client_profiles::current().audible_registration.profile(family);
+    remember(serial, profile.clone());
+    Ok(profile)
+}
+
+// ── Registered accounts ─────────────────────────────────────────────────────────────
+
+/// The profile an account was registered with: the stored one, else worked out from the
+/// device type and serial format that each release before it was stored is known to have
+/// used. `None` for anything else, including a stored profile this version can't read.
+fn registered_profile(
+    device_type: &str,
+    serial: &str,
+    stored: Option<&Value>,
+) -> Option<RegistrationProfile> {
+    let family = RegistrationFamily::from_device_type(device_type);
+    if let Some(stored) = stored.filter(|v| !v.is_null()) {
+        return RegistrationProfile::deserialize(stored)
+            .ok()
+            .filter(|profile| Some(profile.family()) == family);
+    }
+    // Every release up to v0.0.31 used 16 random bytes as hex, for both families.
+    let serial32 = serial.len() == 32 && serial.bytes().all(|b| b.is_ascii_hexdigit());
+    let current = RegistrationFamily::of_serial(serial);
+    match family? {
+        RegistrationFamily::Iphone if serial32 => {
+            Some(RegistrationProfile::Iphone(iphone_retired()))
+        }
+        RegistrationFamily::Android if serial32 => {
+            Some(RegistrationProfile::Android(android_retired()))
+        }
+        family if current == Some(family) => Some(AudibleRegistration::compiled().profile(family)),
+        _ => None,
+    }
+}
+
+impl Identity {
+    /// The profile requests for this account must match. A registration we can't place
+    /// keeps its family's compiled profile.
+    pub fn registration_profile(&self) -> RegistrationProfile {
+        registered_profile(
+            &self.device_type,
+            &self.device_serial_number,
+            self.registration.as_ref(),
+        )
+        .unwrap_or_else(|| {
+            let compiled = AudibleRegistration::compiled();
+            let family = RegistrationFamily::from_device_type(&self.device_type)
+                .unwrap_or(compiled.default_family);
+            compiled.profile(family)
+        })
+    }
+}
+
+/// The profile to refresh with when only the serial is known (the bridges'
+/// `refreshAccessToken`).
+pub(super) fn for_serial_only(serial: &str) -> RegistrationProfile {
+    let compiled = AudibleRegistration::compiled();
+    let family = RegistrationFamily::of_serial(serial).unwrap_or(compiled.default_family);
+    compiled.profile(family)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_sign_ins_are_iphone_unless_the_audio_quality_needs_android() {
+        let compiled = AudibleRegistration::compiled();
+        for (quality, family) in [
+            ("", RegistrationFamily::Iphone),
+            ("standard", RegistrationFamily::Iphone),
+            ("xhe", RegistrationFamily::Android),
+            ("spatial", RegistrationFamily::Android),
+        ] {
+            assert_eq!(compiled.for_new_sign_in(quality).family(), family, "{quality:?}");
+        }
+    }
+
+    #[test]
+    fn serials_have_their_familys_format() {
+        for family in [RegistrationFamily::Iphone, RegistrationFamily::Android] {
+            let serials: std::collections::HashSet<_> =
+                (0..32).map(|_| family.generate_serial()).collect();
+            assert_eq!(serials.len(), 32);
+            for serial in serials {
+                assert_eq!(RegistrationFamily::of_serial(&serial), Some(family));
+            }
+        }
+        assert_eq!(RegistrationFamily::of_serial(&"A".repeat(32)), None);
+    }
+
+    #[test]
+    fn a_serial_from_elsewhere_gets_its_formats_family_and_others_are_refused() {
+        assert_eq!(for_sign_in(&"b".repeat(40)).unwrap().family(), RegistrationFamily::Iphone);
+        assert_eq!(for_sign_in(&"b".repeat(20)).unwrap().family(), RegistrationFamily::Android);
+        for serial in ["", "0123456789abcdefabcg", &"A".repeat(32), &"-".repeat(40)] {
+            assert!(for_sign_in(serial).is_err(), "{serial:?}");
+        }
+    }
+}

@@ -97,7 +97,7 @@ export class AuthenticationManager {
       throw new Error('OAuth flow not initiated');
     }
 
-    if (!isAudibleSignInCallback(callbackUrl, this.currentLocale.domain)) {
+    if (!isAudibleSignInCallback(callbackUrl, this.oauthFlowData.redirectUri)) {
       throw new Error('Unexpected Audible redirect');
     }
 

@@ -217,6 +217,7 @@ pub extern "C" fn rust_generate_oauth_url(
 
         let response = serde_json::json!({
             "authorization_url": auth_url,
+            "redirect_uri": crate::api::auth::sign_in_redirect_uri(&locale, &device_serial)?,
             "pkce_verifier": pkce.verifier,
             "state": state.value,
             "device_serial": device_serial,
@@ -228,7 +229,8 @@ pub extern "C" fn rust_generate_oauth_url(
     string_to_c_str(response)
 }
 
-/// Sign-in cookies for the same default Android profile used by `rust_exchange_auth_code`.
+/// Sign-in cookies for the same default handset used by `rust_exchange_auth_code`, or null
+/// when the sign-in uses none (iPhone).
 ///
 /// # Safety
 /// Pass null-terminated strings and free the returned JSON with `rust_free_string()`.
@@ -519,6 +521,7 @@ pub extern "C" fn rust_get_activation_bytes(
                 &locale,
                 &identity.adp_token,
                 &identity.device_private_key,
+                identity.registration_profile().family(),
             )
             .await
         })?;

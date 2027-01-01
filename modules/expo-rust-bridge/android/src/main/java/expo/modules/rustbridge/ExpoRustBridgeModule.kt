@@ -57,19 +57,22 @@ class ExpoRustBridgeModule : Module() {
      * Generate an OAuth authorization URL for Audible login.
      *
      * @param localeCode The Audible locale (e.g., "us", "uk", "de")
-     * @param deviceSerial 20 hex characters, or empty to generate a new Android serial
+     * @param deviceSerial The serial of a sign-in already started, or empty to start one.
+     *   Rust then picks what to register as, from the user's Audible audio quality.
      * @return Map with success flag and either data (url, pkce, state) or error message
      */
     Function("generateOAuthUrl") { localeCode: String, deviceSerial: String ->
       val params = JSONObject().apply {
         put("locale_code", localeCode)
         put("device_serial", deviceSerial)
+        put("audible_quality", audibleQualitySetting())
       }
       parseJsonResponse(nativeGenerateOAuthUrl(params.toString()))
     }
 
     /**
-     * Install the Android app cookies after the WebView has cleared the last account.
+     * Install the sign-in cookies, if the sign-in uses any (Android registrations do, iPhone
+     * ones don't), after the WebView has cleared the last account.
      * Keep the values in native code. The JS caller only needs to know when to navigate.
      */
     AsyncFunction("prepareSignIn") { localeCode: String, deviceSerial: String ->
@@ -81,7 +84,7 @@ class ExpoRustBridgeModule : Module() {
         }
         val response = JSONObject(nativeSignInCookies(params.toString()))
         if (response.getBoolean("success")) {
-          installSignInCookies(response.getJSONObject("data"))
+          response.optJSONObject("data")?.let { installSignInCookies(it) }
           mapOf("success" to true, "data" to true)
         } else {
           mapOf("success" to false, "error" to response.getString("error"))
@@ -2222,11 +2225,7 @@ class ExpoRustBridgeModule : Module() {
 
     Function("getAudibleQuality") {
       try {
-        val context = appContext.reactContext ?: throw Exception("Context not available")
-        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
-        val stored = prefs.getString(DownloadOrchestrator.AUDIBLE_QUALITY_KEY, null)
-        val quality = if (stored == "xhe" || stored == "spatial") stored else DownloadOrchestrator.AUDIBLE_QUALITY_STANDARD
-        mapOf("success" to true, "data" to mapOf("quality" to quality))
+        mapOf("success" to true, "data" to mapOf("quality" to audibleQualitySetting()))
       } catch (e: Exception) {
         mapOf("success" to false, "error" to e.message)
       }
@@ -3224,6 +3223,14 @@ class ExpoRustBridgeModule : Module() {
     // if the WebView rejected a cookie or still holds another device's values.
     val installed = manager.getCookie(url).orEmpty().split(';').map { it.trim() }
     check(installed.containsAll(listOf(frc, mapMd, sid)))
+  }
+
+  /** `app_settings/audible_quality`: `standard` unless the user chose `xhe` or `spatial`. */
+  private fun audibleQualitySetting(): String {
+    val context = appContext.reactContext ?: throw Exception("Context not available")
+    val stored = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+      .getString(DownloadOrchestrator.AUDIBLE_QUALITY_KEY, null)
+    return if (stored == "xhe" || stored == "spatial") stored else DownloadOrchestrator.AUDIBLE_QUALITY_STANDARD
   }
 
   /** Both cookie preparation and registration use this handset with Rust's app versions. */

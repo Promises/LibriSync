@@ -20,8 +20,9 @@ use flate2::Compression;
 use hmac::{Hmac, Mac};
 use std::io::Write;
 
-use super::auth::{
-    validate_device_serial, DeviceProfile, Locale, ANDROID_APP_NAME, ANDROID_APP_VERSION_NAME,
+use super::auth::{DeviceProfile, Locale};
+use super::registration_profiles::{
+    for_sign_in, AndroidProfile, RegistrationProfile, ANDROID_APP_NAME,
 };
 use crate::{LibationError, Result};
 
@@ -51,30 +52,38 @@ pub struct SignInCookies {
     pub sid: &'static str,
 }
 
-/// Use the same handset and serial here and at registration. Like AudibleApi,
-/// each request gets a freshly encoded `frc` with its own IV.
+/// The cookies for the sign-in `device_serial` started, or `None` when it is an iPhone
+/// one, which sends none. Use the same handset and serial here and at registration. Like
+/// AudibleApi, each request gets a freshly encoded `frc` with its own IV.
 pub fn build(
     locale: &Locale,
     device_serial: &str,
-    profile: &DeviceProfile,
-) -> Result<SignInCookies> {
-    Ok(SignInCookies {
+    handset: &DeviceProfile,
+) -> Result<Option<SignInCookies>> {
+    let RegistrationProfile::Android(app) = for_sign_in(device_serial)? else {
+        return Ok(None);
+    };
+    Ok(Some(SignInCookies {
         domain: locale.amazon_domain()?,
-        frc: frc(locale, device_serial, profile)?,
-        map_md: map_md(profile),
+        frc: frc(locale, device_serial, &app, handset)?,
+        map_md: map_md(&app),
         sid: "",
-    })
+    }))
 }
 
 /// Registration carries just this part of the sign-in context.
-pub(super) fn frc(locale: &Locale, device_serial: &str, profile: &DeviceProfile) -> Result<String> {
-    validate_device_serial(device_serial)?;
+pub(super) fn frc(
+    locale: &Locale,
+    device_serial: &str,
+    app: &AndroidProfile,
+    handset: &DeviceProfile,
+) -> Result<String> {
     let offset = chrono::Local::now().format("%:z").to_string();
     let device_info = serde_json::json!({
         "ApplicationName": ANDROID_APP_NAME,
-        "ApplicationVersion": profile.app_version,
-        "DeviceOSVersion": profile.os_version,
-        "DeviceName": format!("{}/{}/{}", profile.product, profile.manufacturer, profile.model),
+        "ApplicationVersion": app.app_version,
+        "DeviceOSVersion": handset.os_version,
+        "DeviceName": format!("{}/{}/{}", handset.product, handset.manufacturer, handset.model),
         "ScreenWidthPixels": "1080",
         "ThirdPartyDeviceId": device_serial,
         "FirstPartyDeviceId": device_serial,
@@ -139,14 +148,14 @@ fn derive_key(device_serial: &str, salt: &[u8]) -> [u8; KEY_LEN] {
 ///
 /// `SHA-256` is the APK signing-certificate digest; upstream sends null and so do we —
 /// asserting the official app's certificate digest would be a claim we cannot make.
-fn map_md(profile: &DeviceProfile) -> String {
+fn map_md(app: &AndroidProfile) -> String {
     let map_md = serde_json::json!({
-        "device_registration_data": { "software_version": profile.software_version },
+        "device_registration_data": { "software_version": app.software_version },
         "app_identifier": {
             "package": ANDROID_APP_NAME,
             "SHA-256": serde_json::Value::Null,
-            "app_version": profile.app_version,
-            "app_version_name": ANDROID_APP_VERSION_NAME,
+            "app_version": app.app_version,
+            "app_version_name": app.app_version_name,
             "app_sms_hash": serde_json::Value::Null,
             "map_version": MAP_VERSION,
         },
@@ -207,12 +216,13 @@ mod tests {
         }))
         .unwrap();
         let locale = Locale::uk();
-        let cookies = build(&locale, SERIAL, &profile).unwrap();
+        let cookies = build(&locale, SERIAL, &profile).unwrap().unwrap();
         let auth = RegistrationAuth::AuthorizationCode {
             authorization_code: "code",
             code_verifier: "verifier",
         };
-        let body = registration_request_body(&locale, SERIAL, &profile, &auth).unwrap();
+        let body = registration_request_body(&locale, SERIAL, &for_sign_in(SERIAL).unwrap(), &profile, &auth)
+            .unwrap();
         let registration_frc = body["user_context_map"]["frc"].as_str().unwrap();
         assert_ne!(cookies.frc, registration_frc);
         for value in [cookies.frc.as_str(), registration_frc] {
@@ -237,8 +247,14 @@ mod tests {
     }
 
     #[test]
+    fn an_iphone_sign_in_has_no_cookies() {
+        let cookies = build(&Locale::uk(), &"a".repeat(40), &DeviceProfile::default()).unwrap();
+        assert!(cookies.is_none());
+    }
+
+    #[test]
     fn map_md_carries_the_android_app_versions() {
-        let cookies = build(&Locale::br(), SERIAL, &DeviceProfile::default()).unwrap();
+        let cookies = build(&Locale::br(), SERIAL, &DeviceProfile::default()).unwrap().unwrap();
         assert_eq!(cookies.domain, "amazon.com.br");
         let decoded = BASE64.decode(&cookies.map_md).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();

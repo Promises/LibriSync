@@ -28,6 +28,7 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::registration_profiles::{AudibleRegistration, RegistrationFamily};
 use crate::storage::Database;
 use crate::{LibationError, Result};
 
@@ -39,7 +40,7 @@ pub const PROFILES_URL: &str =
 const SCHEMA: u32 = 1;
 
 /// The date the compiled defaults below were last checked against the stores.
-pub const COMPILED_ISSUED: &str = "2027-01-01";
+pub const COMPILED_ISSUED: &str = "2027-01-02";
 
 /// How often the app checks for a new file in normal use.
 pub const DAILY: chrono::Duration = chrono::Duration::hours(24);
@@ -65,8 +66,11 @@ pub struct ClientProfiles {
     pub librofm_user_agent: String,
     /// Libro.fm `X-LibroFm-AppVer`.
     pub librofm_app_version: String,
-    /// Audible API requests (`api/client.rs`).
+    /// Audible API requests (`api/client.rs`) for accounts registered as Android, and
+    /// for requests no account is behind.
     pub audible_api_user_agent: String,
+    /// The same for accounts registered as iPhone. mkb79/Audible's value.
+    pub audible_iphone_api_user_agent: String,
     /// Audible content downloads (the CDN fetch of the licensed file).
     pub audible_download_user_agent: String,
     /// Audible's DASH delivery (the MPD manifest and the CENC media file of a Widevine
@@ -80,6 +84,8 @@ pub struct ClientProfiles {
     pub audiobooksdotcom_api_key: String,
     /// Audiobooks.com `appVersion`, sent at sign-in.
     pub audiobooksdotcom_app_version: String,
+    /// What Audible sign-ins register as, and which registrations to replace.
+    pub audible_registration: AudibleRegistration,
 }
 
 impl ClientProfiles {
@@ -94,12 +100,22 @@ impl ClientProfiles {
             audible_api_user_agent:
                 "Dalvik/2.1.0 (Linux; U; Android 14) com.audible.application 26.34.07 b:2090263407"
                     .into(),
+            audible_iphone_api_user_agent: "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0".into(),
             audible_download_user_agent: "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0".into(),
             audible_widevine_player_user_agent:
                 "com.audible.playersdk.player/3.79.0 (Linux;Android 11) AndroidXMedia3/1.3.0".into(),
             audiobooksdotcom_user_agent: "Audiobooks.com Android App".into(),
             audiobooksdotcom_api_key: "345c61ff334b5b699649c2c60bb85371".into(),
             audiobooksdotcom_app_version: "14.0.0".into(),
+            audible_registration: AudibleRegistration::compiled(),
+        }
+    }
+
+    /// The Audible API User-Agent of an account registered as `family`.
+    pub fn audible_user_agent(&self, family: RegistrationFamily) -> String {
+        match family {
+            RegistrationFamily::Iphone => self.audible_iphone_api_user_agent.clone(),
+            RegistrationFamily::Android => self.audible_api_user_agent.clone(),
         }
     }
 }
@@ -137,6 +153,7 @@ struct RemoteLibrofm {
 #[derive(Deserialize, Default)]
 struct RemoteAudible {
     api_user_agent: Option<String>,
+    iphone_api_user_agent: Option<String>,
     download_user_agent: Option<String>,
     widevine_player_user_agent: Option<String>,
 }
@@ -205,6 +222,11 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
             file.audible.api_user_agent,
             d.audible_api_user_agent,
         )?,
+        audible_iphone_api_user_agent: checked(
+            "audible.iphone_api_user_agent",
+            file.audible.iphone_api_user_agent,
+            d.audible_iphone_api_user_agent,
+        )?,
         audible_download_user_agent: checked(
             "audible.download_user_agent",
             file.audible.download_user_agent,
@@ -230,6 +252,7 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
             file.audiobooksdotcom.app_version,
             d.audiobooksdotcom_app_version,
         )?,
+        audible_registration: d.audible_registration,
     })
 }
 

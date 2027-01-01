@@ -151,7 +151,7 @@ export default function LoginScreen({
   // tries to render it. Some Android WebViews report it only as a navigation.
   const handleCallback = (url: string): boolean => {
     if (!signIn || !cookiesReady) return false;
-    if (!isAudibleSignInCallback(url, signIn.region.domain)) return false;
+    if (!isAudibleSignInCallback(url, signIn.redirectUri)) return false;
     void exchangeCode(signIn, url);
     return true;
   };

@@ -127,7 +127,7 @@ export function useAuthentication() {
       }
 
       const { locale } = oauthData;
-      if (!isAudibleSignInCallback(callbackUrl, locale.domain)) return null;
+      if (!isAudibleSignInCallback(callbackUrl, oauthData.redirectUri)) return null;
       try {
         setOauthData(null);
         setLoading(true);

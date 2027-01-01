@@ -42,15 +42,16 @@ extern "C" {
  * Generate OAuth authorization URL for Audible login
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
- * @param device_serial 20-character hex Android serial or "" to generate one
- * @return JSON string with authorization_url, pkce_verifier, state, and device_serial
+ * @param device_serial Serial of a sign-in already started, or "" to start one
+ * @return JSON string with authorization_url, redirect_uri, pkce_verifier, state, and
+ *         device_serial
  *         Caller must free with rust_free_string()
  */
 char* rust_generate_oauth_url(const char* locale_code, const char* device_serial);
 
 /**
- * Prepare the Android sign-in cookies for the serial from rust_generate_oauth_url.
- * Set frc and map-md (map_md) on /ap and sid on / of the returned Amazon domain.
+ * Prepare the sign-in cookies for the serial from rust_generate_oauth_url. The data is
+ * null for an iPhone sign-in, which uses none. Otherwise set frc and map-md (map_md) on /ap and sid on / of the returned Amazon domain.
  * Caller must free the JSON with rust_free_string().
  */
 char* rust_sign_in_cookies(const char* locale_code, const char* device_serial);

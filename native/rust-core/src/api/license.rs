@@ -1067,7 +1067,7 @@ impl AudibleClient {
     pub async fn aax_download_license(&self, asin: &str) -> Result<DownloadLicense> {
         let download_url = self.aax_workaround_url(asin).await?;
 
-        let (locale, adp_token, private_key) = {
+        let (locale, adp_token, private_key, family) = {
             let account_lock = self.account();
             let account = account_lock.lock().await;
             let identity = account.identity.as_ref().ok_or_else(|| {
@@ -1077,11 +1077,13 @@ impl AudibleClient {
                 identity.locale.clone(),
                 identity.adp_token.clone(),
                 identity.device_private_key.clone(),
+                identity.registration_profile().family(),
             )
         };
 
         let activation_bytes =
-            crate::api::auth::get_activation_bytes(&locale, &adp_token, &private_key).await?;
+            crate::api::auth::get_activation_bytes(&locale, &adp_token, &private_key, family)
+                .await?;
 
         let key = hex::decode(&activation_bytes).map_err(|e| LibationError::InvalidApiResponse {
             message: format!("Activation bytes are not hex: {e}"),
@@ -2242,6 +2244,7 @@ mod tests {
             store_authentication_cookie: String::new(),
             locale: Locale::us(),
             customer_info: CustomerInfo::default(),
+            registration: None,
         };
         let account = Account {
             account_id: "test".to_string(),

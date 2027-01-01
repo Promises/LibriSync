@@ -31,11 +31,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::auth::{
-    parse_registration_response, registration_request_body, validate_device_serial, AccessToken,
-    Account, DeviceProfile, Identity, Locale, RegistrationAuth, RegistrationResponse,
-    ANDROID_DEVICE_TYPE,
+    parse_registration_response, registration_request_body, AccessToken, Account, DeviceProfile,
+    Identity, Locale, RegistrationAuth, RegistrationResponse,
 };
+use crate::api::registration_profiles::{for_sign_in, RegistrationFamily, RegistrationProfile};
 use crate::{LibationError, Result};
+
+/// The User-Agent the Audible for iPhone app's sign-in web view sends. WebKit has frozen
+/// the OS token at 18_7 since iOS 26, so it does not match the registered OS version.
+const IPHONE_WEBVIEW_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+     AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 
 /// Device-code sign-in runs without a WebView. Use the Android mobile browser
 /// identity here too, independent of any remotely updated API headers.
@@ -43,7 +48,7 @@ const ANDROID_WEBVIEW_USER_AGENT: &str =
     "Mozilla/5.0 (Linux; Android 16; Pixel 6 Build/BP4A.251205.006; wv) \
     AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.0.0 Mobile Safari/537.36";
 
-/// Code creation requires `Device` even though Android registers with
+/// Both families create codes in `Device`, even though Android registers with
 /// `DeviceLegacy`. See audible-rs `auth/login/device_code.rs`.
 const CODE_PAIR_DOMAIN: &str = "Device";
 
@@ -90,8 +95,8 @@ pub async fn create_code_pair(locale: &Locale, device_serial: &str) -> Result<Co
     create_code_pair_at(&amazon_api_base(locale)?, locale, device_serial).await
 }
 
-/// Poll `/auth/register` once with the code pair, registering with the current device
-/// profile (`DeviceProfile::default()`). `attempt` is the number of consecutive
+/// Poll `/auth/register` once with the code pair, registering with the profile
+/// `device_serial` started with. `attempt` is the number of consecutive
 /// `Backoff` results so far (for the exponential wait). Any error other than
 /// pending/backoff is returned as `Err` and is fatal for this pair.
 ///
@@ -136,10 +141,17 @@ fn amazon_api_base(locale: &Locale) -> Result<String> {
 
 /// The headers every device-code request carries. The auth-domain header names the
 /// real Amazon API host even when `api_base` points elsewhere (tests).
-fn request_headers(amazon_domain: &str) -> [(&'static str, String); 3] {
+fn request_headers(
+    amazon_domain: &str,
+    family: RegistrationFamily,
+) -> [(&'static str, String); 3] {
+    let user_agent = match family {
+        RegistrationFamily::Iphone => IPHONE_WEBVIEW_USER_AGENT,
+        RegistrationFamily::Android => ANDROID_WEBVIEW_USER_AGENT,
+    };
     [
         ("Accept", "application/json".to_string()),
-        ("User-Agent", ANDROID_WEBVIEW_USER_AGENT.to_string()),
+        ("User-Agent", user_agent.to_string()),
         (
             "x-amzn-identity-auth-domain",
             format!("api.{amazon_domain}"),
@@ -160,12 +172,13 @@ struct RawResponse {
 async fn post_json(
     url: &str,
     amazon_domain: &str,
+    family: RegistrationFamily,
     body: &Value,
 ) -> std::result::Result<RawResponse, reqwest::Error> {
     // A fresh client per request, as the reference does, so no cookie carries over.
     let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build()?;
     let mut request = client.post(url).json(body);
-    for (name, value) in request_headers(amazon_domain) {
+    for (name, value) in request_headers(amazon_domain, family) {
         request = request.header(name, value);
     }
     let response = request.send().await?;
@@ -185,11 +198,11 @@ async fn post_json(
 }
 
 /// `POST /auth/create/codepair` body.
-fn code_pair_request_body(device_serial: &str) -> Value {
+fn code_pair_request_body(device_serial: &str, family: RegistrationFamily) -> Value {
     serde_json::json!({
         "code_data": {
             "device_serial": device_serial,
-            "device_type": ANDROID_DEVICE_TYPE,
+            "device_type": family.device_type(),
             "domain": CODE_PAIR_DOMAIN
         },
         "code_properties": {
@@ -204,12 +217,13 @@ async fn create_code_pair_at(
     locale: &Locale,
     device_serial: &str,
 ) -> Result<CodePair> {
-    validate_device_serial(device_serial)?;
+    let family = for_sign_in(device_serial)?.family();
     let url = format!("{}/auth/create/codepair", api_base);
     let response = post_json(
         &url,
         locale.amazon_domain()?,
-        &code_pair_request_body(device_serial),
+        family,
+        &code_pair_request_body(device_serial, family),
     )
     .await
     .map_err(|e| LibationError::NetworkError {
@@ -281,16 +295,18 @@ async fn poll_code_pair_registration_at(
         private_code: &pair.private_code,
     };
     let amazon_domain = locale.amazon_domain()?;
-    let body = registration_request_body(locale, device_serial, &DeviceProfile::default(), &auth)?;
+    let profile = for_sign_in(device_serial)?;
+    let handset = DeviceProfile::default();
+    let body = registration_request_body(locale, device_serial, &profile, &handset, &auth)?;
     let url = format!("{}/auth/register", api_base);
-    match post_json(&url, amazon_domain, &body).await {
+    match post_json(&url, amazon_domain, profile.family(), &body).await {
         // Never log the error: the request carries the private code.
         Err(_) => Ok(CodePairPoll::Backoff(backoff_seconds(
             pair.polling_interval,
             attempt,
             None,
         ))),
-        Ok(response) => classify_poll_response(&response, device_serial, pair, attempt),
+        Ok(response) => classify_poll_response(&response, device_serial, &profile, pair, attempt),
     }
 }
 
@@ -298,6 +314,7 @@ async fn poll_code_pair_registration_at(
 fn classify_poll_response(
     response: &RawResponse,
     device_serial: &str,
+    profile: &RegistrationProfile,
     pair: &CodePair,
     attempt: u32,
 ) -> Result<CodePairPoll> {
@@ -315,7 +332,7 @@ fn classify_poll_response(
         .and_then(Value::as_object)
         .is_some_and(|r| r.contains_key("success"));
     if response.status == 200 && has_success {
-        let registration = parse_registration_response(&response.body, device_serial)?;
+        let registration = parse_registration_response(&response.body, device_serial, profile)?;
         return Ok(CodePairPoll::Registered(Box::new(registration)));
     }
 
@@ -487,6 +504,7 @@ fn account_from_registration_at(
             store_authentication_cookie: registration.store_authentication_cookie.cookie.clone(),
             locale,
             customer_info: customer.clone(),
+            registration: serde_json::to_value(&registration.registration).ok(),
         }),
         additional_marketplaces: Vec::new(),
     }
@@ -503,6 +521,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const SERIAL: &str = "0123456789abcdefabcd";
+    const IPHONE_SERIAL: &str = "abcdefghijABCDEFGHIJ0123456789abcdefghij";
+    const ANDROID: RegistrationFamily = RegistrationFamily::Android;
+
+    fn profile() -> RegistrationProfile {
+        for_sign_in(SERIAL).unwrap()
+    }
 
     fn pair() -> CodePair {
         CodePair {
@@ -548,7 +572,11 @@ mod tests {
                                     "device_serial_number": serial,
                                     "device_type": "A10KISP2GWF0E4"},
                     "customer_info": {"account_pool": "Amazon", "user_id": "amzn1.account.FAKE",
-                                      "home_region": "NA", "name": " Test User ", "given_name": "Test"}
+                                      "home_region": "NA", "name": " Test User ", "given_name": "Test"},
+                "registration": {
+                    "family": "android", "id": "android-26.34.07", "app_version": "2090263407",
+                    "app_version_name": "26.34.07", "software_version": "130050002"
+                }
                 }
             }}
         })
@@ -567,7 +595,7 @@ mod tests {
     #[test]
     fn code_pair_request_body_matches_the_reference() {
         assert_eq!(
-            code_pair_request_body(SERIAL),
+            code_pair_request_body(SERIAL, ANDROID),
             serde_json::json!({
                 "code_data": {"device_serial": SERIAL, "device_type": "A10KISP2GWF0E4", "domain": "Device"},
                 "code_properties": {"code_duration": "600", "code_length": "5"}
@@ -581,6 +609,7 @@ mod tests {
         let body = registration_request_body(
             &Locale::uk(),
             SERIAL,
+            &profile(),
             &DeviceProfile::default(),
             &code_pair_auth(&pair),
         )
@@ -596,7 +625,7 @@ mod tests {
                 "use_global_authentication": "true"
             })
         );
-        let code_data = code_pair_request_body(SERIAL);
+        let code_data = code_pair_request_body(SERIAL, ANDROID);
         for field in ["device_type", "device_serial"] {
             assert_eq!(
                 body["registration_data"][field],
@@ -611,9 +640,66 @@ mod tests {
         assert!(body["user_context_map"]["frc"].is_string());
     }
 
+    /// The whole iPhone device-code flow, as v0.0.39 sends it.
+    #[tokio::test]
+    async fn an_iphone_serial_runs_the_released_iphone_flow() {
+        let pair = pair();
+        let locale = Locale::uk();
+        let created = r#"{"public_code":"ABC12","private_code":"p","expires_in":600,
+                          "polling_interval_in_seconds":5}"#;
+        let (base, seen) = serve(200, "", created.to_string()).await;
+        create_code_pair_at(&base, &locale, IPHONE_SERIAL).await.unwrap();
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.contains("iPhone OS 18_7"), "{request}");
+        assert_eq!(
+            request_body(&request),
+            serde_json::json!({
+                "code_data": {"device_serial": IPHONE_SERIAL, "device_type": "A2CZJZGLK2JJVM",
+                              "domain": "Device"},
+                "code_properties": {"code_duration": "600", "code_length": "5"}
+            })
+        );
+
+        let registered = registration_json(IPHONE_SERIAL, false)
+            .replace("A10KISP2GWF0E4", "A2CZJZGLK2JJVM");
+        let (base, seen) = serve(200, "", registered).await;
+        let poll = poll_code_pair_registration_at(&base, &locale, IPHONE_SERIAL, &pair, 0)
+            .await
+            .unwrap();
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.contains("iPhone OS 18_7"), "{request}");
+        assert_eq!(
+            request_body(&request),
+            serde_json::json!({
+                "requested_token_type": ["bearer", "mac_dms", "website_cookies"],
+                "cookies": {"website_cookies": [], "domain": ".amazon.co.uk"},
+                "registration_data": {
+                    "domain": "Device", "app_version": "4.60", "device_serial": IPHONE_SERIAL,
+                    "device_type": "A2CZJZGLK2JJVM",
+                    "device_name": "%FIRST_NAME%%FIRST_NAME_POSSESSIVE_STRING%%DUPE_STRATEGY_1ST%Audible for iPhone",
+                    "os_version": "26.2", "software_version": "46000856",
+                    "device_model": "iPhone", "app_name": "Audible"
+                },
+                "auth_data": {
+                    "code_pair": {"public_code": "ABC12", "private_code": "private-half"},
+                    "use_global_authentication": "true"
+                },
+                "requested_extensions": ["device_info", "customer_info"]
+            })
+        );
+
+        // The account keeps what it was registered as, and reads it back.
+        let CodePairPoll::Registered(registration) = poll else { panic!("{poll:?}") };
+        let account = account_from_registration(&registration, &locale, IPHONE_SERIAL);
+        let json = serde_json::to_string(&account).unwrap();
+        let identity = serde_json::from_str::<Account>(&json).unwrap().identity.unwrap();
+        assert_eq!(identity.registration.as_ref().unwrap()["app_version"], "4.60");
+        assert_eq!(identity.registration_profile(), for_sign_in(IPHONE_SERIAL).unwrap());
+    }
+
     #[test]
     fn headers_name_the_amazon_auth_domain_of_the_marketplace() {
-        let headers = request_headers(Locale::jp().amazon_domain().unwrap());
+        let headers = request_headers(Locale::jp().amazon_domain().unwrap(), ANDROID);
         assert!(headers.contains(&("x-amzn-identity-auth-domain", "api.amazon.co.jp".to_string())));
         assert!(headers.contains(&("Accept", "application/json".to_string())));
         assert!(headers
@@ -677,7 +763,7 @@ mod tests {
     fn unconfirmed_code_is_pending() {
         let pair = pair();
         let body = r#"{"response":{"error":{"code":"Unauthorized","message":"not yet"}}}"#;
-        let poll = classify_poll_response(&raw(401, body), SERIAL, &pair, 0).unwrap();
+        let poll = classify_poll_response(&raw(401, body), SERIAL, &profile(), &pair, 0).unwrap();
         assert!(matches!(poll, CodePairPoll::Pending));
     }
 
@@ -685,7 +771,7 @@ mod tests {
     fn a_401_with_another_code_is_fatal() {
         let pair = pair();
         let body = r#"{"response":{"error":{"code":"InvalidToken","message":"nope"}}}"#;
-        let err = classify_poll_response(&raw(401, body), SERIAL, &pair, 0).unwrap_err();
+        let err = classify_poll_response(&raw(401, body), SERIAL, &profile(), &pair, 0).unwrap_err();
         assert!(err.to_string().contains("InvalidToken"));
     }
 
@@ -695,6 +781,7 @@ mod tests {
         let backoff = |status, attempt| match classify_poll_response(
             &raw(status, "{}"),
             SERIAL,
+            &profile(),
             &pair,
             attempt,
         )
@@ -722,7 +809,7 @@ mod tests {
     fn confirmed_code_is_registered_without_a_store_cookie() {
         let pair = pair();
         let body = registration_json(SERIAL, false);
-        match classify_poll_response(&raw(200, &body), SERIAL, &pair, 0).unwrap() {
+        match classify_poll_response(&raw(200, &body), SERIAL, &profile(), &pair, 0).unwrap() {
             CodePairPoll::Registered(reg) => {
                 assert_eq!(reg.bearer.access_token, "Atna|fake");
                 assert_eq!(reg.device_info.device_serial_number, SERIAL);
@@ -736,17 +823,17 @@ mod tests {
     fn a_registration_for_another_serial_is_refused() {
         let pair = pair();
         let body = registration_json("someone-elses-serial", false);
-        assert!(classify_poll_response(&raw(200, &body), SERIAL, &pair, 0).is_err());
+        assert!(classify_poll_response(&raw(200, &body), SERIAL, &profile(), &pair, 0).is_err());
     }
 
     #[test]
     fn a_registration_must_match_the_requested_android_device() {
         let wrong_type = registration_json(SERIAL, true).replace("A10KISP2GWF0E4", "other");
-        assert!(parse_registration_response(&wrong_type, SERIAL).is_err());
+        assert!(parse_registration_response(&wrong_type, SERIAL, &profile()).is_err());
         let other = registration_json("00000000000000000000", true);
-        assert!(parse_registration_response(&other, SERIAL).is_err());
+        assert!(parse_registration_response(&other, SERIAL, &profile()).is_err());
         let empty = registration_json("", true);
-        let reg = parse_registration_response(&empty, SERIAL).unwrap();
+        let reg = parse_registration_response(&empty, SERIAL, &profile()).unwrap();
         assert_eq!(reg.device_info.device_serial_number, SERIAL);
     }
 
@@ -754,7 +841,7 @@ mod tests {
     fn an_expired_code_is_fatal_with_the_server_message() {
         let pair = pair();
         let body = r#"{"response":{"error":{"code":"InvalidValue","message":"The code pair has expired"}}}"#;
-        let err = classify_poll_response(&raw(400, body), SERIAL, &pair, 0).unwrap_err();
+        let err = classify_poll_response(&raw(400, body), SERIAL, &profile(), &pair, 0).unwrap_err();
         assert!(
             err.to_string().contains("The code pair has expired"),
             "{err}"
@@ -765,9 +852,9 @@ mod tests {
     #[test]
     fn a_legacy_store_cookie_is_preserved_when_present() {
         let without =
-            parse_registration_response(&registration_json(SERIAL, false), SERIAL).unwrap();
+            parse_registration_response(&registration_json(SERIAL, false), SERIAL, &profile()).unwrap();
         assert!(without.store_authentication_cookie.cookie.is_empty());
-        let reg = parse_registration_response(&registration_json(SERIAL, true), SERIAL).unwrap();
+        let reg = parse_registration_response(&registration_json(SERIAL, true), SERIAL, &profile()).unwrap();
         assert_eq!(reg.store_authentication_cookie.cookie, "fake-store-cookie");
     }
 
@@ -784,7 +871,7 @@ mod tests {
             {"Name": "other", "Value": "sample"},
         ]);
 
-        let reg = parse_registration_response(&body.to_string(), SERIAL).unwrap();
+        let reg = parse_registration_response(&body.to_string(), SERIAL, &profile()).unwrap();
         assert_eq!(reg.website_cookies.len(), 2);
         assert_eq!(reg.website_cookies[0].secure, "true");
         assert_eq!(reg.website_cookies[0].http_only, "false");
@@ -799,7 +886,7 @@ mod tests {
 
         let tokens = &mut body["response"]["success"]["tokens"];
         tokens.as_object_mut().unwrap().remove("website_cookies");
-        let reg = parse_registration_response(&body.to_string(), SERIAL).unwrap();
+        let reg = parse_registration_response(&body.to_string(), SERIAL, &profile()).unwrap();
         assert!(reg.website_cookies.is_empty());
     }
 
@@ -817,7 +904,7 @@ mod tests {
         ] {
             let mut body = original.clone();
             *body["response"]["success"].pointer_mut(field).unwrap() = Value::Null;
-            let err = parse_registration_response(&body.to_string(), SERIAL).unwrap_err();
+            let err = parse_registration_response(&body.to_string(), SERIAL, &profile()).unwrap_err();
             let field_name = field.rsplit('/').next().unwrap();
             assert!(err.to_string().contains(field_name));
             assert!(matches!(
@@ -902,7 +989,7 @@ mod tests {
         assert!(lower.contains("x-amzn-identity-auth-domain: api.amazon.fr"));
         assert!(lower.contains("accept: application/json"));
         assert!(lower.contains("user-agent: mozilla/5.0 (linux; android"));
-        assert_eq!(request_body(request), code_pair_request_body(SERIAL));
+        assert_eq!(request_body(request), code_pair_request_body(SERIAL, ANDROID));
     }
 
     #[tokio::test]
@@ -993,13 +1080,17 @@ mod tests {
                 "store_authentication_cookie": "fake-store-cookie",
                 "locale": locale,
                 "customer_info": {"account_pool": "Amazon", "user_id": "amzn1.account.FAKE",
-                                  "home_region": "NA", "name": " Test User ", "given_name": "Test"}
+                                  "home_region": "NA", "name": " Test User ", "given_name": "Test"},
+                "registration": {
+                    "family": "android", "id": "android-26.34.07", "app_version": "2090263407",
+                    "app_version_name": "26.34.07", "software_version": "130050002"
+                }
             }
         })
     }
 
     fn registration() -> RegistrationResponse {
-        parse_registration_response(&registration_json(SERIAL, true), SERIAL).unwrap()
+        parse_registration_response(&registration_json(SERIAL, true), SERIAL, &profile()).unwrap()
     }
 
     #[test]

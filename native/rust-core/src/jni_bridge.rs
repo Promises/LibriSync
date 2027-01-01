@@ -274,6 +274,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeLogFro
 ///   "success": true,
 ///   "data": {
 ///     "authorization_url": "https://...",
+///     "redirect_uri": "https://www.amazon.com/ap/maplanding",
 ///     "pkce_verifier": "...",
 ///     "device_serial": "0123456789abcdefabcd",
 ///     "state": "..."
@@ -304,13 +305,16 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
             /// Empty asks Rust to generate one; the serial used is returned.
             #[serde(default)]
             device_serial: String,
+            /// The user's Audible audio quality, which decides what to register as.
+            #[serde(default)]
+            audible_quality: String,
         }
 
         match (move || -> crate::Result<String> {
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
             let device_serial = if params.device_serial.trim().is_empty() {
-                crate::api::auth::generate_device_serial()
+                crate::api::registration_profiles::begin_sign_in(&params.audible_quality)
             } else {
                 params.device_serial
             };
@@ -338,6 +342,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
 
             let response = serde_json::json!({
                 "authorization_url": auth_url,
+                "redirect_uri": crate::api::auth::sign_in_redirect_uri(&locale, &device_serial)?,
                 "pkce_verifier": pkce.verifier,
                 "state": state.value,
                 "device_serial": device_serial,
@@ -355,8 +360,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
         .into_raw()
 }
 
-/// Build the cookies for this WebView session. Kotlin installs them on the
-/// returned domain without ever passing their values through JavaScript.
+/// Build the cookies for this WebView session, or null when the sign-in uses none
+/// (iPhone). Kotlin installs them on the returned domain without ever passing their
+/// values through JavaScript.
 #[no_mangle]
 pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSignInCookies(
     mut env: JNIEnv,
@@ -492,7 +498,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
             device_serial: String,
             pkce_verifier: String,
             /// Handset details from `android.os.Build`, also used for sign-in cookies.
-            /// Older callers may omit them and use the default Android profile.
+            /// Older callers may omit them and use the default handset.
             #[serde(default)]
             device_profile: Option<crate::api::auth::DeviceProfile>,
         }
@@ -750,6 +756,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGetAct
                     &locale,
                     &identity.adp_token,
                     &identity.device_private_key,
+                    identity.registration_profile().family(),
                 )
                 .await
             })?;

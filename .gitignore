@@ -47,9 +47,8 @@ yarn-error.*
 /ios
 /android
 
-# Exception: Track the FFmpeg-Kit .aar file
-!/android/app/libs/
-!/android/app/libs/ffmpeg-kit.aar
+# FFmpeg-Kit, downloaded at the version in ffmpeg-kit.json
+/build-assets/ffmpeg-kit.aar
 
 # Keystore files (NEVER commit these!)
 .keystore/
@@ -75,8 +74,7 @@ native/rust-core/target/
 *.dylib
 *.dll
 
-# FFmpeg-Kit source (large external repo, rebuilt locally)
-# Only track the final .aar in android/app/libs/
+# Old FFmpeg-Kit source checkout (now built in Promises/librisync-ffmpeg)
 native/ffmpeg-kit-16KB/
 
 # References

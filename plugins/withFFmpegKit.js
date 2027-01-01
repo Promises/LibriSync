@@ -1,15 +1,13 @@
 const { withAppBuildGradle, withDangerousMod } = require('@expo/config-plugins');
-const fs = require('fs');
-const path = require('path');
+const { ensureFFmpegKit, installFFmpegKit } = require('../scripts/fetch-ffmpeg-kit');
 
 /**
  * Expo config plugin to integrate FFmpeg-Kit with 16KB page alignment
  *
  * This plugin:
- * 1. Copies ffmpeg-kit.aar to android/app/libs/
+ * 1. Downloads the version pinned in ffmpeg-kit.json (see scripts/fetch-ffmpeg-kit.js)
+ *    and copies it to android/app/libs/. A missing or altered library fails the prebuild.
  * 2. Adds gradle dependencies for FFmpeg-Kit
- *
- * The .aar file should be at: build-assets/ffmpeg-kit.aar
  */
 const withFFmpegKit = (config) => {
   // Step 1: Add gradle dependencies
@@ -50,34 +48,13 @@ const withFFmpegKit = (config) => {
     return config;
   });
 
-  // Step 2: Copy .aar file to android/app/libs/
+  // Step 2: Put the pinned library in android/app/libs/
   config = withDangerousMod(config, [
     'android',
     async (config) => {
       const projectRoot = config.modRequest.projectRoot;
-      const sourceAar = path.join(projectRoot, 'build-assets', 'ffmpeg-kit.aar');
-      const libsDir = path.join(projectRoot, 'android', 'app', 'libs');
-      const destAar = path.join(libsDir, 'ffmpeg-kit.aar');
-
-      // Check if source .aar exists
-      if (!fs.existsSync(sourceAar)) {
-        console.warn(`⚠️  Warning: FFmpeg-Kit .aar not found at: ${sourceAar}`);
-        console.warn('   Run "npm run build:ffmpeg" to build it, or restore from backup');
-        return config;
-      }
-
-      // Create libs directory if it doesn't exist
-      if (!fs.existsSync(libsDir)) {
-        fs.mkdirSync(libsDir, { recursive: true });
-      }
-
-      // Copy .aar file
-      fs.copyFileSync(sourceAar, destAar);
-
-      const stats = fs.statSync(destAar);
-      const sizeInMB = (stats.size / (1024 * 1024)).toFixed(1);
-      console.log(`✓ Copied ffmpeg-kit.aar to android/app/libs/ (${sizeInMB} MB)`);
-
+      installFFmpegKit(projectRoot, await ensureFFmpegKit(projectRoot));
+      console.log('✓ Installed FFmpeg-Kit in android/app/libs/');
       return config;
     },
   ]);

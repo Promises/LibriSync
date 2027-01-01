@@ -2191,6 +2191,43 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    // Audible audio quality: "standard" (the ADRM licence, AAC-LC), "xhe" (xHE-AAC) or
+    // "spatial" (E-AC-3 JOC). The last two come through Widevine and are decrypted on the
+    // device; the engine reads the same preference for every download, including
+    // auto-download's, so it lives in the shared settings rather than in JS state.
+    Function("setAudibleQuality") { quality: String? ->
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val stored = if (quality == "xhe" || quality == "spatial") quality!! else DownloadOrchestrator.AUDIBLE_QUALITY_STANDARD
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        prefs.edit().putString(DownloadOrchestrator.AUDIBLE_QUALITY_KEY, stored).apply()
+        mapOf("success" to true, "data" to mapOf("quality" to stored))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    Function("getAudibleQuality") {
+      try {
+        val context = appContext.reactContext ?: throw Exception("Context not available")
+        val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        val stored = prefs.getString(DownloadOrchestrator.AUDIBLE_QUALITY_KEY, null)
+        val quality = if (stored == "xhe" || stored == "spatial") stored else DownloadOrchestrator.AUDIBLE_QUALITY_STANDARD
+        mapOf("success" to true, "data" to mapOf("quality" to quality))
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
+    /** Whether this device can decrypt Widevine undecoded (L1 CDM and the passthrough component), and why not. */
+    Function("getWidevineCapabilities") {
+      try {
+        mapOf("success" to true, "data" to WidevineL1.capabilities().toJson())
+      } catch (e: Exception) {
+        mapOf("success" to false, "error" to e.message)
+      }
+    }
+
     // Whether an Audible sync imports Audible Plus catalogue titles (Libation 368e6952).
     // Stored as "true"/"false"; LibrarySyncWorker and syncLibraryPage read it.
     Function("setImportPlusTitles") { enabled: Boolean ->
@@ -3233,6 +3270,9 @@ class ExpoRustBridgeModule : Module() {
     @JvmStatic external fun nativeWriteFileIdentity(paramsJson: String): String
     @JvmStatic external fun nativeRetagFile(paramsJson: String): String
     @JvmStatic external fun nativeProviderGetDownloadPlan(paramsJson: String): String
+    @JvmStatic external fun nativeWidevineDrmLicense(paramsJson: String): String
+    @JvmStatic external fun nativeWidevinePlan(paramsJson: String): String
+    @JvmStatic external fun nativeWidevineRemux(paramsJson: String): String
     @JvmStatic external fun nativeSyncPodcastEpisodes(paramsJson: String): String
     @JvmStatic external fun nativeGetBooks(paramsJson: String): String
     @JvmStatic external fun nativeGetBookByAsin(paramsJson: String): String

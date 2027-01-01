@@ -39,7 +39,9 @@ object StoragePreflight {
      * Bytes the cache needs before downloading a book of [expectedBytes] (≤ 0 = unknown:
      * [unknownFloor], which is [MIN_FREE_BEFORE_REQUEST] for a book to be decrypted and
      * [MIN_FREE_UNKNOWN_SIZE] for a DRM-free one). [alreadyHave] bytes of it are in the
-     * cache already (a paused download's partial file).
+     * cache already (a paused download's partial file). [extraCopies]: more whole copies
+     * the book's processing keeps beside these (a Widevine book's decrypted samples and
+     * its clear file).
      *
      * A book that is decrypted or joined ([writtenTwice]) is written a second time, whole,
      * next to its source before the source is deleted. [mp3Split]: the book is then cut
@@ -53,9 +55,10 @@ object StoragePreflight {
         alreadyHave: Long = 0L,
         mp3Split: Boolean = false,
         unknownFloor: Long = MIN_FREE_BEFORE_REQUEST,
+        extraCopies: Int = 0,
     ): Long {
         if (expectedBytes <= 0) return unknownFloor
-        val copies = 1 + (if (writtenTwice) 1 else 0) + (if (mp3Split) 1 else 0)
+        val copies = 1 + (if (writtenTwice) 1 else 0) + (if (mp3Split) 1 else 0) + extraCopies.coerceAtLeast(0)
         // Saturating, so an absurd announced size can't wrap into a small requirement.
         if (expectedBytes > (Long.MAX_VALUE - HEADROOM) / copies) return Long.MAX_VALUE
         val toDownload = (expectedBytes - alreadyHave.coerceAtLeast(0L)).coerceAtLeast(0L)

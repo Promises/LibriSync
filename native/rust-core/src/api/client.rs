@@ -1428,6 +1428,64 @@ impl AudibleClient {
         Ok(buffer)
     }
 
+    /// GET a resource the API named by absolute URL, with this account's API credentials,
+    /// and return its body as text. For what the API points at rather than serves under
+    /// its own path — the DASH manifest of a Widevine licence — fetched as upstream
+    /// fetches it (`api.Client.GetAsync(contentLic.LicenseResponse)`). `user_agent`
+    /// replaces the API User-Agent: the DASH endpoints expect the player's.
+    pub(crate) async fn get_absolute_text(&self, url: &str, user_agent: &str) -> Result<String> {
+        let headers = self.build_auth_headers(AuthMode::Bearer).await?;
+        let _permit = self.semaphore.acquire().await.map_err(|e| {
+            LibationError::InternalError(format!("Semaphore acquire failed: {}", e))
+        })?;
+
+        let response = self
+            .client
+            .get(url)
+            .headers(headers)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .send()
+            .await
+            .map_err(|e| LibationError::NetworkError {
+                message: format!("Request for {} failed: {e}", Self::path_of(url)),
+                is_transient: e.is_timeout() || e.is_connect(),
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(LibationError::ApiRequestFailed {
+                message: format!(
+                    "GET {} answered HTTP {}: {}",
+                    Self::path_of(url),
+                    status,
+                    body_summary(&response.text().await.unwrap_or_default())
+                ),
+                status_code: Some(status.as_u16()),
+                endpoint: None,
+            });
+        }
+
+        response.text().await.map_err(|e| LibationError::NetworkError {
+            message: format!("The response from {} (HTTP {}) broke off: {e}", Self::path_of(url), status),
+            is_transient: true,
+        })
+    }
+
+    /// Path and query of an absolute URL, for a message that must not repeat a signed
+    /// URL's secrets. Anything unparseable is shown as `<url>`.
+    fn path_of(url: &str) -> String {
+        url::Url::parse(url)
+            .ok()
+            .map(|u| {
+                let mut s = u.path().to_string();
+                if u.query().is_some() {
+                    s.push('?');
+                }
+                s
+            })
+            .unwrap_or_else(|| "<url>".to_string())
+    }
+
     /// Get account reference (for reading account info)
     pub fn account(&self) -> Arc<Mutex<Account>> {
         Arc::clone(&self.account)

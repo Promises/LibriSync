@@ -405,13 +405,47 @@ export interface AbsentMarkResult {
   skipped: string | null;
 }
 
+/** The Audible audio quality setting (`setAudibleQuality`). */
+export type AudibleQuality = 'standard' | 'xhe' | 'spatial';
+
+/** What this device offers for Audible's Widevine-protected renditions. */
+export interface WidevineCapabilities {
+  /** `MediaDrm` accepts the Widevine scheme. */
+  supported: boolean;
+  /** The CDM's security level as the device reports it: `L1` is hardware-backed, `L3` software. */
+  security_level: string;
+  /** The passthrough component that hands back decrypted, undecoded frames exists. */
+  passthrough_decoder: boolean;
+  /** The Widevine renditions can be downloaded here. */
+  usable: boolean;
+  /** Why they cannot, when `usable` is false. */
+  unavailable_reason: string | null;
+}
+
 /**
  * A typed download part produced by the provider abstraction. The Kotlin engine
- * dispatches on `kind` (plain copy / AAXC decrypt / zip extract).
+ * dispatches on `kind` (plain copy / AAXC decrypt / Widevine decrypt / zip extract).
  */
 export type DownloadPart =
   | { kind: 'plain'; url: string; headers?: Record<string, string>; filename: string }
   | { kind: 'aaxc'; url: string; headers?: Record<string, string>; key: string; iv: string; filename: string }
+  /**
+   * A CENC-encrypted MPEG-DASH file under Widevine (Audible's xHE-AAC and spatial
+   * renditions). The Android engine licenses it on `pssh` (the manifest's Widevine
+   * `pssh` box, base64) with the device's CDM and decrypts it undecoded; no key exists
+   * outside the device.
+   */
+  | {
+      kind: 'widevine';
+      url: string;
+      headers?: Record<string, string>;
+      filename: string;
+      pssh: string;
+      /** The manifest's `codecs` name: `mp4a.40.42` (xHE-AAC), `mp4a.40.2` (AAC-LC) or `ec-3`. */
+      codec: string;
+      /** The manifest's duration in seconds, 0 when it says none. */
+      duration_sec: number;
+    }
   | { kind: 'zip'; url: string; headers?: Record<string, string> };
 
 /**
@@ -1543,6 +1577,22 @@ export interface ExpoRustBridgeModule {
    * Get the download format preference.
    */
   getDownloadFormat(): RustResponse<{ format: string }>;
+
+  /**
+   * Set the Audible audio quality. `standard` is the ADRM licence (AAC-LC); `xhe` and
+   * `spatial` ask for the xHE-AAC or the E-AC-3 (Dolby) rendition, which Audible serves
+   * only under Widevine: the download engine then licenses and decrypts it on the
+   * device, undecoded, where the device can (`getWidevineCapabilities`). Any other
+   * value, a device that cannot, or MP3 output, falls back to `standard`.
+   * Optional: absent on native builds that predate the setting.
+   */
+  setAudibleQuality?(quality: AudibleQuality): RustResponse<{ quality: AudibleQuality }>;
+
+  /** The Audible audio quality in effect (default `standard`). */
+  getAudibleQuality?(): RustResponse<{ quality: AudibleQuality }>;
+
+  /** Whether this device can decrypt Widevine undecoded, and why not. */
+  getWidevineCapabilities?(): RustResponse<WidevineCapabilities>;
 
   /**
    * Whether an Audible sync imports Audible Plus catalogue titles (`import_plus_titles`,
@@ -3282,6 +3332,32 @@ function setDailyDownloadLimit(limit: number): void {
   }
 }
 
+/** The Audible audio quality setting (`standard` unless the user chose otherwise). */
+function getAudibleQuality(): AudibleQuality {
+  if (typeof NativeModule!.getAudibleQuality !== 'function') return 'standard';
+  const response = NativeModule!.getAudibleQuality();
+  const quality = response.success && response.data ? response.data.quality : 'standard';
+  return quality === 'xhe' || quality === 'spatial' ? quality : 'standard';
+}
+
+/** Set the Audible audio quality; the native download engine reads it for every download. */
+function setAudibleQuality(quality: AudibleQuality): void {
+  if (typeof NativeModule!.setAudibleQuality !== 'function') {
+    throw new RustBridgeError('This build cannot store the Audible audio quality');
+  }
+  const response = NativeModule!.setAudibleQuality(quality);
+  if (!response.success) {
+    throw new RustBridgeError(response.error || 'Failed to save the Audible audio quality');
+  }
+}
+
+/** Whether this device can decrypt Audible's Widevine renditions, and why not. */
+function getWidevineCapabilities(): WidevineCapabilities | null {
+  if (typeof NativeModule!.getWidevineCapabilities !== 'function') return null;
+  const response = NativeModule!.getWidevineCapabilities();
+  return response.success && response.data ? response.data : null;
+}
+
 /**
  * Get all accounts from SQLite database.
  *
@@ -3835,6 +3911,9 @@ export {
   setImportPlusTitles,
   getDailyDownloadLimit,
   setDailyDownloadLimit,
+  getAudibleQuality,
+  setAudibleQuality,
+  getWidevineCapabilities,
   // LibriVox
   insertLibrivoxBook,
   downloadLibrivoxFile,

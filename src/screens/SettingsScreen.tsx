@@ -67,6 +67,7 @@ type NamingPattern = 'flat_file' | 'author_book_folder' | 'author_series_book';
 type PodcastNamingPattern = 'podcast_episode_folder' | 'podcast_flat_file';
 type DownloadMode = 'parallel' | 'sequential';
 type DownloadFormat = 'm4b' | 'mp3';
+type AudibleQuality = 'standard' | 'xhe' | 'spatial';
 
 /** Choices for the daily auto-download limit; 0 is "no limit". */
 const DAILY_DOWNLOAD_LIMIT_OPTIONS = [0, 1, 2, 3, 5, 10, 20, 50] as const;
@@ -85,6 +86,10 @@ export default function SettingsScreen({ navigation }: any) {
   const [validateDownloads, setValidateDownloads] = useState(true);
   const [downloadMode, setDownloadMode] = useState<DownloadMode>('parallel');
   const [downloadFormat, setDownloadFormat] = useState<DownloadFormat>('m4b');
+  const [audibleQuality, setAudibleQuality] = useState<AudibleQuality>('standard');
+  // Whether this device can decrypt Audible's Widevine renditions; null until known.
+  const [widevineCapable, setWidevineCapable] = useState<boolean | null>(null);
+  const [widevineReason, setWidevineReason] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [lastScanAt, setLastScanAt] = useState(0);
@@ -152,13 +157,16 @@ export default function SettingsScreen({ navigation }: any) {
       // Load naming pattern and Smart Player cover from native SharedPreferences
       if (Platform.OS === 'android') {
         try {
-          const [namingResult, podcastNamingResult, coverResult, validationResult, downloadModeResult, downloadFormatResult] = await Promise.all([
+          const [namingResult, podcastNamingResult, coverResult, validationResult, downloadModeResult, downloadFormatResult, qualityResult, widevineResult] = await Promise.all([
             ExpoRustBridge.getNamingPattern(),
             ExpoRustBridge.getPodcastNamingPattern(),
             ExpoRustBridge.getSmartPlayerCover(),
             ExpoRustBridge.getValidationLevel(),
             ExpoRustBridge.getDownloadMode(),
             ExpoRustBridge.getDownloadFormat(),
+            // Optional on native builds that predate the Audible quality setting.
+            ExpoRustBridge.getAudibleQuality?.() ?? Promise.resolve(null),
+            ExpoRustBridge.getWidevineCapabilities?.() ?? Promise.resolve(null),
           ]);
 
           if (namingResult.success && namingResult.data) {
@@ -184,6 +192,16 @@ export default function SettingsScreen({ navigation }: any) {
 
           if (downloadFormatResult.success && downloadFormatResult.data) {
             setDownloadFormat((downloadFormatResult.data as any).format as DownloadFormat);
+          }
+
+          if (qualityResult?.success && qualityResult.data) {
+            setAudibleQuality((qualityResult.data as any).quality as AudibleQuality);
+          }
+
+          if (widevineResult?.success && widevineResult.data) {
+            const caps = widevineResult.data as any;
+            setWidevineCapable(!!caps.usable);
+            setWidevineReason(caps.unavailable_reason ?? null);
           }
 
           // Reflect the native auto-download pref (default off).
@@ -688,6 +706,46 @@ export default function SettingsScreen({ navigation }: any) {
     );
   };
 
+  const getAudibleQualityLabel = (quality: AudibleQuality): string => {
+    switch (quality) {
+      case 'standard': return 'Standard (AAC-LC)';
+      case 'xhe': return 'xHE-AAC (original)';
+      case 'spatial': return 'Spatial (Dolby)';
+    }
+  };
+
+  const handleAudibleQualityPress = () => {
+    const note = widevineCapable === false
+      ? ` This device can't decrypt the higher renditions: ${widevineReason ?? 'no Widevine L1'}`
+      : '';
+    Alert.alert(
+      'Audible Audio Quality',
+      'Which rendition of an Audible book to download. xHE-AAC and Spatial are the versions the Audible app plays, kept exactly as Audible encoded them (Spatial keeps every channel); they are decrypted on this phone through its Widevine DRM and need the Single file format. Standard is the AAC-LC file, as before.' + note,
+      [
+        {
+          text: getAudibleQualityLabel('xhe') + (downloadFormat === 'mp3' ? ' (needs Single file)' : ''),
+          onPress: () => handleAudibleQualityChange('xhe'),
+        },
+        {
+          text: getAudibleQualityLabel('spatial') + (downloadFormat === 'mp3' ? ' (needs Single file)' : ''),
+          onPress: () => handleAudibleQualityChange('spatial'),
+        },
+        { text: getAudibleQualityLabel('standard'), onPress: () => handleAudibleQualityChange('standard') },
+        { text: 'Cancel', style: 'cancel' },
+      ],
+    );
+  };
+
+  const handleAudibleQualityChange = async (value: AudibleQuality) => {
+    setAudibleQuality(value);
+    try {
+      await ExpoRustBridge.setAudibleQuality?.(value);
+    } catch (error: any) {
+      console.error('[Settings] Failed to save Audible audio quality:', error);
+      Alert.alert('Error', error?.message || 'Failed to update Audible audio quality');
+    }
+  };
+
   const handleDownloadFormatChange = async (value: DownloadFormat) => {
     setDownloadFormat(value);
     try {
@@ -1082,6 +1140,25 @@ export default function SettingsScreen({ navigation }: any) {
               disabled={isLoading}
             >
               <Text style={styles.buttonText}>{getDownloadFormatLabel(downloadFormat)}</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.settingItem}>
+            <View style={styles.settingInfo}>
+              <Text style={styles.settingLabel}>Audible Audio Quality</Text>
+              <Text style={styles.settingDescription}>
+                Which rendition of an Audible book to save. xHE-AAC and Spatial are the
+                Audible app's own versions, decrypted on this phone and kept exactly as
+                encoded. Standard is the AAC-LC file.
+                {widevineCapable === false ? ' This device cannot decrypt the higher renditions.' : ''}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.button}
+              onPress={handleAudibleQualityPress}
+              disabled={isLoading}
+            >
+              <Text style={styles.buttonText}>{getAudibleQualityLabel(audibleQuality)}</Text>
             </TouchableOpacity>
           </View>
 

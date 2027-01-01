@@ -240,11 +240,12 @@ rust-core/
 │   ├── api/                     # Audible API client
 │   │   ├── auth.rs             # OAuth authentication
 │   │   ├── client.rs           # HTTP client
-│   │   └── library.rs          # Library sync
+│   │   ├── library.rs          # Library sync
+│   │   └── widevine.rs         # Widevine licences: the DASH manifest, the challenge exchange
 │   ├── crypto/                  # Cryptography
 │   │   ├── aax.rs              # AAX decryption
 │   │   ├── activation.rs       # Activation bytes
-│   │   └── widevine.rs         # Widevine DRM (placeholder)
+│   │   └── widevine.rs         # CENC MP4 sample tables, decrypt runs, the clear rebuild
 │   ├── download/                # Download management
 │   │   ├── manager.rs          # Download manager
 │   │   ├── progress.rs         # Progress tracking

@@ -39,7 +39,7 @@ pub const PROFILES_URL: &str =
 const SCHEMA: u32 = 1;
 
 /// The date the compiled defaults below were last checked against the stores.
-pub const COMPILED_ISSUED: &str = "2026-12-07";
+pub const COMPILED_ISSUED: &str = "2027-01-01";
 
 /// How often the app checks for a new file in normal use.
 pub const DAILY: chrono::Duration = chrono::Duration::hours(24);
@@ -69,6 +69,10 @@ pub struct ClientProfiles {
     pub audible_api_user_agent: String,
     /// Audible content downloads (the CDN fetch of the licensed file).
     pub audible_download_user_agent: String,
+    /// Audible's DASH delivery (the MPD manifest and the CENC media file of a Widevine
+    /// licence). Those endpoints expect the Audible player SDK's client string; the
+    /// iOS download User-Agent above is not what they see from a real player.
+    pub audible_widevine_player_user_agent: String,
     /// Audiobooks.com API. The app sends a fixed string; not gated as of 2026-12-07.
     pub audiobooksdotcom_user_agent: String,
     /// Audiobooks.com `apiKey`, sent in every API request body. It is the key the
@@ -91,6 +95,8 @@ impl ClientProfiles {
                 "Dalvik/2.1.0 (Linux; U; Android 14) com.audible.application 26.34.07 b:2090263407"
                     .into(),
             audible_download_user_agent: "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0".into(),
+            audible_widevine_player_user_agent:
+                "com.audible.playersdk.player/3.79.0 (Linux;Android 11) AndroidXMedia3/1.3.0".into(),
             audiobooksdotcom_user_agent: "Audiobooks.com Android App".into(),
             audiobooksdotcom_api_key: "345c61ff334b5b699649c2c60bb85371".into(),
             audiobooksdotcom_app_version: "14.0.0".into(),
@@ -132,6 +138,7 @@ struct RemoteLibrofm {
 struct RemoteAudible {
     api_user_agent: Option<String>,
     download_user_agent: Option<String>,
+    widevine_player_user_agent: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -202,6 +209,11 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
             "audible.download_user_agent",
             file.audible.download_user_agent,
             d.audible_download_user_agent,
+        )?,
+        audible_widevine_player_user_agent: checked(
+            "audible.widevine_player_user_agent",
+            file.audible.widevine_player_user_agent,
+            d.audible_widevine_player_user_agent,
         )?,
         audiobooksdotcom_user_agent: checked(
             "audiobooksdotcom.user_agent",

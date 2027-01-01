@@ -27,6 +27,7 @@ object PlanSafety {
                 is DownloadPart.PlainPart -> part.filename
                 is DownloadPart.AaxcPart -> part.filename
                 is DownloadPart.AaxPart -> part.filename
+                is DownloadPart.WidevinePart -> part.filename
                 is DownloadPart.ZipPart -> continue
             }
             if (!isSafeFileName(name)) {

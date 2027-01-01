@@ -12,6 +12,17 @@ private const val TAG = "AudioValidation"
 /** More decode errors than this and the file is corrupt; stop decoding early. */
 private const val MAX_ERRORS_BEFORE_ABORT = 50
 
+/** How far a file's length may differ from the length its licence announced. */
+private const val DURATION_TOLERANCE_SEC = 5.0
+
+private fun formatLength(seconds: Double): String {
+    val total = seconds.toLong().coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "${h}h ${m}m" else "${m}m ${s}s"
+}
+
 /** Result of the post-conversion corruption check. */
 data class AudioValidationResult(
     val isValid: Boolean,
@@ -27,11 +38,19 @@ data class AudioValidationResult(
  * The "validation_level" preference is "off" to skip validation; any other value
  * (including the retired "full" / "quick") validates. Progress + ETA come from FFmpeg's
  * statistics.
+ *
+ * [decode] false: the file is held to its container instead of decoded, for a codec
+ * this FFmpeg has no decoder for (xHE-AAC). The stream must then exist and, when
+ * [expectedDurationSec] is known, the file's length must be within a few seconds of it —
+ * a wrongly rebuilt or truncated file is short, and one of garbage is not this long.
  */
 suspend fun validateAudioFile(
     context: Context,
     filePath: String,
     isCancelled: () -> Boolean = { false },
+    decode: Boolean = true,
+    expectedDurationSec: Double? = null,
+    // Last, so callers may pass it as a trailing lambda.
     onProgress: (pct: Int, etaSec: Int) -> Unit = { _, _ -> },
 ): AudioValidationResult = withContext(Dispatchers.IO) {
     try {
@@ -44,6 +63,20 @@ suspend fun validateAudioFile(
             return@withContext AudioValidationResult(false, -1, "Could not determine file duration", 0.0)
         }
         Log.d(TAG, "File duration: ${duration}s (${duration / 3600}h)")
+
+        if (!decode) {
+            val expected = expectedDurationSec
+            if (expected != null && expected > 0 && kotlin.math.abs(duration - expected) > DURATION_TOLERANCE_SEC) {
+                Log.e(TAG, "Length $duration s is not the announced $expected s")
+                return@withContext AudioValidationResult(
+                    false, -1,
+                    "The file is ${formatLength(duration)} long; its licence says ${formatLength(expected)}", duration
+                )
+            }
+            Log.d(TAG, "Validated on the container (no decoder for this codec here)")
+            onProgress(100, 0)
+            return@withContext AudioValidationResult(true, 0, "Validated on length", duration)
+        }
 
         val validationLevel = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
             .getString("validation_level", "full") ?: "full"

@@ -80,6 +80,18 @@ open **Accounts**, select the marked account and tap **Sign In Again**. Use the 
 Amazon login to keep your library, downloads and selected marketplaces.
 [How device registration works](AUDIBLE_DEVICE_REGISTRATION.md)
 
+### Audible audio quality
+
+Audible serves its Android app two renditions that the old iPhone registration could
+not ask for: **xHE-AAC** (everyday books) and **spatial audio** (Dolby E-AC-3/Atmos on
+titles that have it). Both come under Widevine DRM, which only an Android registration
+can license. In **Settings → Audible Audio Quality**, choose xHE-AAC or Spatial and
+LibriSync downloads that rendition, decrypts it on your phone through its Widevine DRM,
+and saves it as the same M4B as before, without re-encoding: the file holds exactly the
+audio Audible served, and a spatial title keeps every channel. It needs a phone with
+hardware-backed Widevine (L1) and the single-file format; a Standard (AAC-LC) download is
+used otherwise. [How the Widevine path works](AUDIBLE_DEVICE_REGISTRATION.md#widevine-the-android-renditions).
+
 ---
 
 ## LibriSync Server

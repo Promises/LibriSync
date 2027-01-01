@@ -462,10 +462,9 @@ Every struct, function, and algorithm maps directly to Libation's implementation
 
 ### Phase 3: Additional Features
 
-1. **AAXC Decryption** (Widevine DRM)
-   - Port Widevine CDM implementation
-   - MPEG-DASH manifest parsing
-   - License exchange
+1. **AAXC Decryption** (Audible DRM) and **Widevine renditions** (xHE-AAC, spatial)
+   - MPEG-DASH manifest parsing and the licence challenge exchange (`api/widevine.rs`)
+   - CENC sample tables, decrypt runs and the clear rebuild (`crypto/widevine.rs`)
 
 2. **Direct API Login** (Alternative to OAuth)
    - Username/password authentication
@@ -490,7 +489,10 @@ Every struct, function, and algorithm maps directly to Libation's implementation
 1. **OAuth Requires WebView** - Cannot complete OAuth flow in terminal/browser
 2. **FFmpeg Dependency** - External tool required for audio operations
 3. **Platform-Specific Testing Needed** - Some features (paths, permissions) vary by platform
-4. **AAXC Not Implemented** - Widevine DRM support is stubbed for future work
+4. **Widevine decrypts on the device** - the core licenses Audible's Widevine renditions,
+   reads the encrypted file's sample table and rebuilds the clear one (`api/widevine.rs`,
+   `crypto/widevine.rs`); the decryption itself runs in the phone's CDM on Android, since
+   an L1 content key never leaves it. LibriSync Server has no CDM and uses the ADRM licence.
 5. **No Direct API Login** - Only OAuth implemented (username/password auth is alternative in Libation)
 
 ---

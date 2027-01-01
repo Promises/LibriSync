@@ -43,6 +43,12 @@ class DownloadOrchestrator(
         // "mp3" = one MP3 per chapter/part. Stored by the Settings screen.
         private const val FORMAT_M4B = "m4b"
         private const val FORMAT_MP3 = "mp3"
+        // Audible audio quality (`audible_quality` in the app settings): the standard
+        // ADRM licence (AAC-LC), or the xHE-AAC or spatial rendition through Widevine.
+        const val AUDIBLE_QUALITY_KEY = "audible_quality"
+        const val AUDIBLE_QUALITY_STANDARD = "standard"
+        // How a Widevine part's licence facts are kept in a task's key slot, for a retry.
+        private const val WIDEVINE_KEY_PREFIX = "widevine:"
         // Audible refuses licences for a while once it decides an account is asking too
         // often ("CustomerThrottled"). Retrying into that refusal is what prolongs it, so
         // record the refusal and stop asking until this much time has passed.
@@ -306,16 +312,21 @@ class DownloadOrchestrator(
         // without one, a floor: an average decrypted book's for a book to be decrypted, a
         // small one for a DRM-free book, which is written once.
         val decrypts = plan.parts.any { it is DownloadPart.AaxcPart || it is DownloadPart.AaxPart }
+        // A Widevine book is decrypted undecoded into one file, rebuilt into a clear one
+        // and only then muxed: three copies of it are in the cache at once (the decrypted
+        // samples are gone before the M4B is written).
+        val widevine = plan.parts.any { it is DownloadPart.WidevinePart }
         val knownSize = if (expectedTotalBytes > 0) expectedTotalBytes else plan.contentBytes
         val singleSize = if (plan.parts.size == 1) knownSize else 0L
         requireCacheSpace(
             expectedBytes = knownSize,
-            writtenTwice = plan.joinParts || decrypts,
+            writtenTwice = plan.joinParts || decrypts || widevine,
             alreadyHave = if (singleSize > 0) singlePartCacheFile(asin, plan).length() else 0L,
             // Only a decrypted book is cut into MP3s beside both of its copies (a join
             // deletes its parts first; a plain file is copied as it is).
             mp3Split = decrypts && downloadFormat() == FORMAT_MP3,
-            unknownFloor = if (decrypts) StoragePreflight.MIN_FREE_BEFORE_REQUEST else StoragePreflight.MIN_FREE_UNKNOWN_SIZE,
+            unknownFloor = if (decrypts || widevine) StoragePreflight.MIN_FREE_BEFORE_REQUEST else StoragePreflight.MIN_FREE_UNKNOWN_SIZE,
+            extraCopies = if (widevine) 1 else 0,
         )
         // Downloading it again: no longer a book the user marked not downloaded.
         UserClearedBooks.remove(context, asin)
@@ -345,6 +356,7 @@ class DownloadOrchestrator(
             is DownloadPart.AaxcPart -> File(audiobooksDir, part.filename)
             is DownloadPart.AaxPart -> File(audiobooksDir, part.filename)
             is DownloadPart.PlainPart -> File(audiobooksDir, part.filename)
+            is DownloadPart.WidevinePart -> File(audiobooksDir, part.filename)
             is DownloadPart.ZipPart -> File(audiobooksDir, "$asin.zip")
         }
     }
@@ -395,8 +407,9 @@ class DownloadOrchestrator(
         alreadyHave: Long = 0L,
         mp3Split: Boolean = false,
         unknownFloor: Long = StoragePreflight.MIN_FREE_BEFORE_REQUEST,
+        extraCopies: Int = 0,
     ) {
-        val needed = StoragePreflight.requiredBytes(expectedBytes, writtenTwice, alreadyHave, mp3Split, unknownFloor)
+        val needed = StoragePreflight.requiredBytes(expectedBytes, writtenTwice, alreadyHave, mp3Split, unknownFloor, extraCopies)
         val free = context.cacheDir.usableSpace
         if (free < needed) {
             Log.w(TAG, "Not starting a download: ${formatMb(free)} free in the cache, ${formatMb(needed)} needed")
@@ -714,6 +727,16 @@ class DownloadOrchestrator(
                 aaxcKey = part.activationBytes
                 aaxcIv = ""
             }
+            is DownloadPart.WidevinePart -> {
+                encryptedPath = File(audiobooksDir, part.filename).absolutePath
+                decryptedCachePath = File(audiobooksDir, "$asin.m4b").absolutePath
+                plainAudio = false
+                // The key slot holds what a retry needs to license the cached file again
+                // — the PSSH, the codec and the length — marked as Widevine, since the
+                // key itself never leaves the device's CDM.
+                aaxcKey = widevineKeySlot(WidevineBook(part.pssh, part.codec, part.durationSec))
+                aaxcIv = ""
+            }
             is DownloadPart.PlainPart -> if (joinedParts != null) {
                 encryptedPath = joinedParts[index]
                 // Not known yet: the join picks its container from the output format, which
@@ -790,6 +813,10 @@ class DownloadOrchestrator(
             }
         }
 
+        val widevineBook = (part as? DownloadPart.WidevinePart)?.let {
+            WidevineBook(it.pssh, it.codec, it.durationSec)
+        }
+
         // Decrypt with the keys stored for the bytes the task holds. For an adopted task
         // those came with its own licence, not this request's; a re-pointed task now holds
         // this request's.
@@ -855,6 +882,7 @@ class DownloadOrchestrator(
             joinedParts = joinedParts,
             partIndex = index,
             partCount = plan.parts.size,
+            widevineBook = widevineBook,
         )
 
         // Multi-part: once this part has landed, start the next. The wait runs in its own
@@ -1143,6 +1171,11 @@ class DownloadOrchestrator(
                 // With it, Rust refreshes the access token before the licence request (and
                 // saves the refresh) instead of sending an expired one.
                 put("dbPath", dbPath)
+                // The user's Audible audio quality: the xHE-AAC or spatial rendition is
+                // had through Widevine, decrypted on this device. Only for single-file
+                // output (an MP3 is a re-encode, which the rendition would not survive)
+                // and only where the device can do it; otherwise the standard licence.
+                widevineRendition()?.let { put("widevine", it) }
             }
 
             // The daily cap counts licence requests, so it is checked and stamped here, as
@@ -1193,7 +1226,13 @@ class DownloadOrchestrator(
             // refused to license the download.
             val activationBytes = (licenseData["activation_bytes"] as? String).orEmpty()
             val isAax = fileType == "aax" && activationBytes.isNotEmpty()
-            if (!isPlainAudio && !isAax && (aaxcKey.isNullOrEmpty() || aaxcIv.isNullOrEmpty())) {
+            // A Widevine licence: no key exists outside the device's CDM; the PSSH is
+            // what the engine licenses the download with after it has landed.
+            val widevinePssh = (licenseData["pssh"] as? String).takeIf { fileType == "widevine" }
+            if (fileType == "widevine" && widevinePssh.isNullOrEmpty()) {
+                throw Exception("The Widevine licence names no PSSH")
+            }
+            if (!isPlainAudio && !isAax && widevinePssh == null && (aaxcKey.isNullOrEmpty() || aaxcIv.isNullOrEmpty())) {
                 throw Exception("No AAXC key")
             }
             if (isAax) {
@@ -1211,6 +1250,11 @@ class DownloadOrchestrator(
             val part = when {
                 isPlainAudio -> DownloadPart.PlainPart(downloadUrl, requestHeaders, filename)
                 isAax -> DownloadPart.AaxPart(downloadUrl, requestHeaders, activationBytes, filename)
+                widevinePssh != null -> DownloadPart.WidevinePart(
+                    downloadUrl, requestHeaders, filename, widevinePssh,
+                    (licenseData["codec"] as? String).orEmpty(),
+                    (licenseData["duration_s"] as? Number)?.toDouble() ?: 0.0,
+                )
                 else -> DownloadPart.AaxcPart(
                     downloadUrl, requestHeaders, aaxcKey.orEmpty(), aaxcIv.orEmpty(), filename
                 )
@@ -1533,6 +1577,47 @@ class DownloadOrchestrator(
         }
     }
 
+    private fun widevineKeySlot(book: WidevineBook): String =
+        WIDEVINE_KEY_PREFIX + JSONObject()
+            .put("pssh", book.pssh)
+            .put("codec", book.codec)
+            .put("duration_s", book.durationSec)
+            .toString()
+
+    /** The Widevine facts in a task's key slot, when it is a Widevine task's. */
+    fun widevineBookOf(storedKey: String?): WidevineBook? {
+        val text = storedKey?.takeIf { it.startsWith(WIDEVINE_KEY_PREFIX) }
+            ?.removePrefix(WIDEVINE_KEY_PREFIX) ?: return null
+        return try {
+            val json = JSONObject(text)
+            WidevineBook(json.getString("pssh"), json.optString("codec"), json.optDouble("duration_s", 0.0))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * The Widevine rendition to ask Audible for, or null for the standard licence: the
+     * user's "Audible audio quality" setting (`xhe` or `spatial`), when the output is one
+     * file and this device's Widevine can decrypt undecoded. Read for every download, so
+     * a setting change or a device that loses the capability applies at once.
+     */
+    private fun widevineRendition(): String? {
+        val rendition = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+            .getString(AUDIBLE_QUALITY_KEY, AUDIBLE_QUALITY_STANDARD)
+        if (rendition != "xhe" && rendition != "spatial") return null
+        if (downloadFormat() != FORMAT_M4B) {
+            Log.i(TAG, "Audible quality $rendition needs single-file output; using the standard licence")
+            return null
+        }
+        val capabilities = WidevineL1.capabilities()
+        if (!capabilities.usable) {
+            Log.i(TAG, "Audible quality $rendition is not available here: ${capabilities.unavailableReason}")
+            return null
+        }
+        return rendition
+    }
+
     /**
      * The user's output format, shared by every provider: one file per book, or one
      * MP3 per chapter/part. `parts` is the pre-0.0.28 Libro.fm-only value for MP3.
@@ -1604,6 +1689,8 @@ class DownloadOrchestrator(
         joinedParts: List<String>? = null,
         partIndex: Int = 0,
         partCount: Int = 1,
+        // Set for a Widevine part: what its cached file is licensed and decrypted with.
+        widevineBook: WidevineBook? = null,
     ) {
         // Cancel any existing monitoring for this ASIN
         monitoringJobs[asin]?.cancel()
@@ -1696,6 +1783,11 @@ class DownloadOrchestrator(
                                         }
                                     } else if (plainAudio) {
                                         triggerPlainAudioCopy(asin, title, encryptedPath, outputDirectory, taskId, isFinalPart)
+                                    } else if (widevineBook != null) {
+                                        triggerWidevineConversion(
+                                            asin, title, encryptedPath, decryptedCachePath, outputDirectory,
+                                            widevineBook, taskId,
+                                        )
                                     } else {
                                         triggerConversion(
                                             asin, title, encryptedPath, decryptedCachePath,
@@ -1925,6 +2017,176 @@ class DownloadOrchestrator(
     }
 
     /**
+     * Licence and decrypt a Widevine download on this device, then finish it like any
+     * Audible book.
+     *
+     * The content key never leaves the device's CDM ([WidevineL1]). The cached file is
+     * licensed on its PSSH, its samples are decrypted undecoded, and Rust rebuilds them
+     * into a clear MP4, which [triggerConversion] then muxes without re-encoding: the M4B
+     * holds the very frames Audible served (xHE-AAC, or E-AC-3 with every channel). The
+     * decrypted samples are deleted before that, so the cache holds at most three copies
+     * of the book at once.
+     */
+    private suspend fun triggerWidevineConversion(
+        asin: String,
+        title: String,
+        encryptedPath: String,
+        decryptedCachePath: String,
+        outputDirectory: String,
+        book: WidevineBook,
+        taskId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val resolvedTaskId = taskId ?: findTaskIdForAsin(asin)
+        val cacheDir = File(context.cacheDir, "audiobooks")
+        val plaintextPath = File(cacheDir, "$asin.wv-plain").absolutePath
+        val planPath = File(cacheDir, "$asin.wv-plan").absolutePath
+        val clearPath = File(cacheDir, "$asin.clear.mp4").absolutePath
+        var lastReportedPct = -1
+
+        // Fresh conversion: clear any stale cancel flag from a previous attempt.
+        cancelledConversions.remove(asin)
+
+        try {
+            Log.d(TAG, "Widevine conversion of $asin...")
+            val encFile = File(encryptedPath)
+            if (!encFile.exists() || encFile.length() < MIN_DOWNLOAD_BYTES) {
+                val len = if (encFile.exists()) encFile.length() else -1L
+                Log.e(TAG, "Widevine source missing/too small for $asin ($len bytes); resetting for re-download")
+                resolvedTaskId?.let { updateTaskStatusInDb(it, "cancelled") }
+                errorCallback?.invoke(asin, title, "Download incomplete — please download again")
+                return@withContext
+            }
+            // The decrypted samples and the clear file are written beside the encrypted one.
+            requireFreeSpace(encFile.parentFile ?: context.cacheDir, encFile.length() * 2)
+            File(plaintextPath).delete()
+            File(clearPath).delete()
+
+            resolvedTaskId?.let { updateTaskStatusInDb(it, "decrypting") }
+            progressCallback?.invoke(asin, "decrypting", 0.0, 0, 0, 0L)
+
+            // The sample table, as the plan this device follows.
+            val planResult = JSONObject(ExpoRustBridgeModule.nativeWidevinePlan(
+                JSONObject().apply {
+                    put("path", encryptedPath)
+                    put("plan_path", planPath)
+                }.toString()
+            ))
+            if (!planResult.optBoolean("success")) {
+                throw Exception(
+                    "This download is not in the Widevine layout LibriSync can read: ${planResult.optString("error")}"
+                )
+            }
+            val format = planResult.optString("format")
+            Log.d(TAG, "Widevine $asin: ${format}, ${planResult.optLong("samples")} samples, " +
+                "${planResult.optLong("runs")} runs, ${planResult.optLong("bytes")} bytes")
+
+            WidevineL1.Plan(File(planPath)).use { plan ->
+                WidevineL1.Session().use { session ->
+                    // The licence: the CDM's challenge goes up through Rust, the licence comes back down.
+                    val challenge = session.challenge(book.pssh)
+                    val licenseResult = JSONObject(ExpoRustBridgeModule.nativeWidevineDrmLicense(
+                        JSONObject().apply {
+                            put("db_path", dbPath)
+                            put("asin", asin)
+                            put("challenge", challenge)
+                        }.toString()
+                    ))
+                    if (!licenseResult.optBoolean("success")) {
+                        throw Exception("Audible refused the Widevine licence: ${licenseResult.optString("error")}")
+                    }
+                    session.provide(licenseResult.getJSONObject("data").getString("license"))
+
+                    // The decryption, chunk by chunk through the CDM.
+                    session.decrypt(
+                        plan,
+                        encFile,
+                        File(plaintextPath),
+                        onProgress = { done, total ->
+                            val pct = if (total > 0) ((done * 100) / total).toInt() else 0
+                            if (pct != lastReportedPct) {
+                                lastReportedPct = pct
+                                progressCallback?.invoke(asin, "decrypting", pct.toDouble(), 0, 0, 0L)
+                            }
+                        },
+                        isCancelled = { asin in cancelledConversions },
+                    )
+                }
+            }
+
+            if (asin in cancelledConversions) {
+                throw kotlinx.coroutines.CancellationException("Decrypt cancelled by user")
+            }
+
+            // The clear container: the decrypted samples where the file's index says.
+            val remuxResult = JSONObject(ExpoRustBridgeModule.nativeWidevineRemux(
+                JSONObject().apply {
+                    put("encrypted", encryptedPath)
+                    put("plaintext", plaintextPath)
+                    put("output", clearPath)
+                }.toString()
+            ))
+            if (!remuxResult.optBoolean("success")) {
+                throw Exception("Could not rebuild the decrypted audio: ${remuxResult.optString("error")}")
+            }
+            val rebuilt = remuxResult.getJSONObject("data")
+            val badFrames = rebuilt.optLong("bad_sync_frames", 0)
+            if (badFrames > 0) {
+                // E-AC-3 frames have a syncword; one that is missing means the CDM did not
+                // decrypt what it was asked to (or not with this licence).
+                throw Exception("$badFrames of ${rebuilt.optLong("samples")} audio frames did not decrypt correctly")
+            }
+            Log.d(TAG, "Widevine $asin decrypted and rebuilt (${rebuilt.optLong("bytes")} bytes)")
+
+            // From here on the decrypted samples are not needed.
+            File(plaintextPath).delete()
+            File(planPath).delete()
+
+            // The clear file is muxed, tagged, validated and copied as any book's.
+            // E-AC-3 needs the mp4 muxer; xHE-AAC cannot be decoded by this FFmpeg, so its
+            // file is held to the length the licence announced instead.
+            triggerConversion(
+                asin, title, clearPath, decryptedCachePath, outputDirectory, "", "", resolvedTaskId,
+                clearInput = true,
+                forceMp4Muxer = format.equals("ec-3", ignoreCase = true),
+                decodeValidation = !book.undecodableHere,
+                expectedDurationSec = book.durationSec.takeIf { it > 0 },
+            )
+            // The book is finished: the encrypted delivery has nothing more to give.
+            // (A cancelled or failed conversion keeps it, for a retry from the cache.)
+            File(encryptedPath).delete()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || asin in cancelledConversions) {
+                Log.d(TAG, "Widevine conversion cancelled for $asin")
+                resolvedTaskId?.let { updateTaskStatusInDb(it, "cancelled") }
+                throw kotlinx.coroutines.CancellationException("Conversion cancelled")
+            }
+            Log.e(TAG, "Widevine conversion failed for $asin", e)
+            // Every step here writes to the cache; the copy to the download folder is
+            // `triggerConversion`'s, and reports its own volume.
+            val message = explainFailure(e, "Conversion failed", Volume.CACHE, outputDirectory)
+            resolvedTaskId?.let { updateTaskStatusWithError(it, "failed", message) }
+            reportFailure(asin, title, message, e)
+        } finally {
+            cancelledConversions.remove(asin)
+            File(plaintextPath).delete()
+            File(planPath).delete()
+        }
+    }
+
+    /** What a Widevine download needs once it has landed, all known from its licence. */
+    data class WidevineBook(
+        /** The manifest's Widevine `pssh` box, base64: the CDM session's init data. */
+        val pssh: String,
+        /** The manifest's `codecs` name, e.g. `mp4a.40.42` (xHE-AAC), `mp4a.40.2` (AAC-LC), `ec-3`. */
+        val codec: String,
+        /** The manifest's media presentation duration, in seconds (0 when unknown). */
+        val durationSec: Double,
+    ) {
+        /** AAC in a flavour the bundled FFmpeg (6.x) has no decoder for: USAC, xHE-AAC. */
+        val undecodableHere: Boolean get() = codec.contains("40.42") || codec.contains("40.29")
+    }
+
+    /**
      * Trigger conversion after download completes
      */
     private suspend fun triggerConversion(
@@ -1943,6 +2205,19 @@ class DownloadOrchestrator(
         joinInputs: List<String>? = null,
         // The default is what a decrypted book is: a copied M4B, cut if the setting says so.
         joinOutput: JoinOutput = JoinOutput.COPY_TO_M4B,
+
+        // The input is already clear audio in an MP4 container (a Widevine book's rebuilt
+        // file): nothing to decrypt, only to mux, tag and copy.
+        clearInput: Boolean = false,
+        // Use the `mp4` muxer rather than the one the output's `.m4b` name selects
+        // (ipod), which has no tag for E-AC-3 and refuses the stream.
+        forceMp4Muxer: Boolean = false,
+        // Validate the finished file by decoding all of it. Off for a codec FFmpeg here
+        // has no decoder for (xHE-AAC): the file is then held to its announced length.
+        decodeValidation: Boolean = true,
+        // The length the licence announced for the audio, to hold a file that cannot be
+        // decoded to.
+        expectedDurationSec: Double? = null,
     ) = withContext(Dispatchers.IO) {
         // Resolve task ID outside try so it's available in catch
         val resolvedTaskId = taskId ?: findTaskIdForAsin(asin)
@@ -2062,6 +2337,9 @@ class DownloadOrchestrator(
                         add("-i")
                         add(it.absolutePath)
                     }
+                } else if (clearInput) {
+                    add("-i")
+                    add(encryptedPath)
                 } else {
                     // Legacy AAX carries per-account activation bytes and no IV; AAXC carries
                     // a per-book key/iv pair. An empty IV is what tells them apart.
@@ -2192,6 +2470,10 @@ class DownloadOrchestrator(
 
                 // Copied as it is, except MP3 tracks going into an M4B
                 addAll(joinOutput.audioArgs(aacKbps))
+                if (forceMp4Muxer) {
+                    add("-f")
+                    add("mp4")
+                }
                 add(decryptedCachePath)
             }.joinToString(" ")
 
@@ -2279,8 +2561,11 @@ class DownloadOrchestrator(
             val validationResult = validateAudioFile(
                 context,
                 decryptedCachePath,
-                isCancelled = { asin in cancelledConversions }
-            ) { pct, eta -> progressCallback?.invoke(asin, "validating", pct.toDouble(), 0, 0, eta.toLong()) }
+                isCancelled = { asin in cancelledConversions },
+                onProgress = { pct, eta -> progressCallback?.invoke(asin, "validating", pct.toDouble(), 0, 0, eta.toLong()) },
+                decode = decodeValidation,
+                expectedDurationSec = expectedDurationSec,
+            )
 
             if (!validationResult.isValid) {
                 Log.e(TAG, "Audio validation FAILED for $asin:")
@@ -3373,12 +3658,13 @@ class DownloadOrchestrator(
             }
 
             // Check if the encrypted file still exists. The extension varies — AAXC
-            // downloads are ".aaxc", legacy AAX is ".aax" — so accept whichever is present
-            // (the previous hard-coded ".aax" meant AAXC retries always failed).
+            // downloads are ".aaxc", legacy AAX is ".aax", a Widevine delivery is ".mp4" —
+            // so accept whichever is present (the previous hard-coded ".aax" meant AAXC
+            // retries always failed).
             val cacheDir = context.cacheDir
             val audiobooksDir = File(cacheDir, "audiobooks")
             val decryptedCachePath = File(audiobooksDir, "$asin.m4b").absolutePath
-            val encryptedFile = listOf("aaxc", "aax", "aa")
+            val encryptedFile = listOf("aaxc", "aax", "aa", "mp4")
                 .map { File(audiobooksDir, "$asin.$it") }
                 .firstOrNull { it.exists() }
 
@@ -3416,11 +3702,19 @@ class DownloadOrchestrator(
 
             Log.d(TAG, "Retrying conversion for $asin (taskId=$taskId)")
 
-            // Trigger conversion
-            triggerConversion(
-                asin, title, encryptedPath, decryptedCachePath,
-                outputDirectory, aaxcKey, aaxcIv, taskId
-            )
+            // A Widevine book is licensed and decrypted again (the key never left the
+            // device's CDM); any other is decrypted with the keys it was stored with.
+            val widevineBook = widevineBookOf(aaxcKey)
+            if (widevineBook != null) {
+                triggerWidevineConversion(
+                    asin, title, encryptedPath, decryptedCachePath, outputDirectory, widevineBook, taskId
+                )
+            } else {
+                triggerConversion(
+                    asin, title, encryptedPath, decryptedCachePath,
+                    outputDirectory, aaxcKey, aaxcIv, taskId
+                )
+            }
 
             true
         } catch (e: Exception) {

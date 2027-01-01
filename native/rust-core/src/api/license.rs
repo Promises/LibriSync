@@ -681,7 +681,7 @@ impl AudibleClient {
     /// [`Self::get_download_license`] without the 429 mapping, so
     /// [`Self::build_download_license`] can tell an HTTP rate limit (never fall back)
     /// from a `CustomerThrottled` refusal (fall back to AAX).
-    async fn request_license(
+    pub(crate) async fn request_license(
         &self,
         asin: &str,
         request: &LicenseRequest,
@@ -928,7 +928,7 @@ impl AudibleClient {
     /// keeps its classification (`throttled`, `error_code()`), so callers still back off
     /// or defer as they would have; the fallback's reason used to go to stderr, which
     /// Android discards, or replaced the primary outright (AudibleApi d723e27).
-    fn with_fallback_failure(
+    pub(crate) fn with_fallback_failure(
         error: LibationError,
         route: &str,
         fallback: &LibationError,
@@ -1259,20 +1259,34 @@ impl AudibleClient {
             DrmType::Adrm
         };
         let request = Self::download_license_request(quality, drm_type);
-
         // Podcast episodes are plain MP3 assets. Audible rejects ADRM for them
         // with a Sable asset-details error, then accepts a Download+Mpeg request.
-        let license = match self.request_license(asin, &request).await {
+        let mpeg_retry = !prefer_widevine && drm_type == DrmType::Adrm;
+        self.request_download_license(asin, quality, &request, mpeg_retry).await
+    }
+
+    /// One licence request and every fallback a refused one has: the licence, or the
+    /// legacy AAX download that stands in for it.
+    ///
+    /// Shared by [`Self::build_download_license`] and the Widevine flow
+    /// ([`Self::build_download_license_preferring_widevine`](crate::api::widevine::AudibleClient::build_download_license_preferring_widevine)),
+    /// so each asks `licenserequest` at most once and every refusal leads to the same
+    /// place. `mpeg_retry`: whether a Sable asset error is retried as a Download+Mpeg
+    /// request (podcast episodes; only for a request that did not already offer Mpeg).
+    async fn request_download_license(
+        &self,
+        asin: &str,
+        quality: DownloadQuality,
+        request: &LicenseRequest,
+        mpeg_retry: bool,
+    ) -> Result<DownloadLicense> {
+        let license = match self.request_license(asin, request).await {
             Ok(license) => license,
             // An HTTP rate limit: going on to the AAX service would be retrying into it.
             Err(error) if Self::is_rate_limited(&error) => {
                 return Err(Self::rate_limit_as_throttle(error));
             }
-            Err(error)
-                if !prefer_widevine
-                    && drm_type == DrmType::Adrm
-                    && Self::should_retry_license_as_mpeg(&error) =>
-            {
+            Err(error) if mpeg_retry && Self::should_retry_license_as_mpeg(&error) => {
                 self.retry_license_as_mpeg(asin, quality, error).await?
             }
             // Audible refused to licence the download. Since 2026-09-02 it refuses every
@@ -1298,15 +1312,7 @@ impl AudibleClient {
                 return Err(error);
             }
             Err(error @ LibationError::LicenseDenied { .. }) => {
-                log::warn!("Licence for {asin} refused ({error}); falling back to the AAX service");
-                let throttled = matches!(error, LibationError::LicenseDenied { throttled: true, .. });
-                return self
-                    .aax_download_license(asin)
-                    .await
-                    .map(|license| DownloadLicense { throttled_fallback: throttled, ..license })
-                    .map_err(|fallback| {
-                        Self::with_fallback_failure(error, "Legacy AAX download", &fallback)
-                    });
+                return self.recover_license_refusal(asin, error).await;
             }
             // No content reference at all: nothing the AAX service could deliver either.
             Err(error) if Self::is_asset_unavailable(&error) => {
@@ -1325,7 +1331,36 @@ impl AudibleClient {
             }
             Err(error) => return Err(error),
         };
+        self.download_license_from(asin, license).await
+    }
 
+    /// The answer to a `CustomerThrottled` refusal of a licence request: the legacy AAX
+    /// download, marked so licence pacing still backs off; when that fails too, the
+    /// refusal, with the AAX failure after it.
+    ///
+    /// Separated so a request that was not the standard ADRM one — the Widevine request —
+    /// meets a throttle with the same route and no second refused request.
+    pub(crate) async fn recover_license_refusal(
+        &self,
+        asin: &str,
+        error: LibationError,
+    ) -> Result<DownloadLicense> {
+        log::warn!("Licence for {asin} refused ({error}); falling back to the AAX service");
+        let throttled = matches!(error, LibationError::LicenseDenied { throttled: true, .. });
+        self.aax_download_license(asin)
+            .await
+            .map(|license| DownloadLicense { throttled_fallback: throttled, ..license })
+            .map_err(|fallback| Self::with_fallback_failure(error, "Legacy AAX download", &fallback))
+    }
+
+    /// A granted licence with decryption keys and its download URL. The granted branch of
+    /// [`Self::build_download_license`]: shared with the Widevine flow, which lands here
+    /// when Audible answered its request with an ADRM or Mpeg licence.
+    pub(crate) async fn download_license_from(
+        &self,
+        asin: &str,
+        license: ContentLicense,
+    ) -> Result<DownloadLicense> {
         // Extract download URL
         // Reference: DownloadOptions.cs:61-62
         let download_url = match license

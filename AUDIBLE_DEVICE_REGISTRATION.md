@@ -58,6 +58,47 @@ The legacy store cookie is retained if supplied.
 The server consumes a pinned version of the Rust core. A separately deployed
 server needs to pick up this change before its sign-ins use the new profile.
 
+## Widevine: the Android renditions
+
+Audible delivers xHE-AAC (its Android app's default codec) and spatial audio (Dolby
+E-AC-3 JOC, marketed as Atmos) only under Widevine DRM, and only licenses them to an
+Android registration. That is what the registration above makes possible. Nothing in
+LibriSync holds a Widevine key: the content key is unwrapped inside the phone's Content
+Decryption Module (CDM) and never leaves it, so the path is built around that.
+
+1. [The Rust core](native/rust-core/src/api/widevine.rs) asks `licenserequest` for the
+   rendition ([Settings → Audible Audio Quality](src/screens/SettingsScreen.tsx)). A
+   granted licence names an MPEG-DASH manifest rather than an offline file; the manifest
+   names the one encrypted media file and carries the Widevine `pssh` box. Audible
+   answering with another scheme, refusing the request, or a manifest that cannot be read
+   falls back to the standard ADRM licence, and a refusal as throttled to the legacy AAX
+   route, as for any download.
+2. The encrypted file downloads like any other part. The Rust core then reads its sample
+   table ([`crypto/widevine.rs`](native/rust-core/src/crypto/widevine.rs)): every frame's
+   offset, size and AES-CTR counter, grouped into runs the device can hand to the CDM in
+   one piece.
+3. On the phone ([`WidevineL1.kt`](modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/WidevineL1.kt)),
+   a `MediaDrm` session produces a licence challenge for the `pssh`; the core exchanges it
+   with Audible (`/drmlicense`) and the licence goes back into the session. The samples
+   are then fed through the CDM a chunk at a time with `MediaCrypto` and `MediaCodec`, the
+   normal playback path, except that the component receiving the plaintext is the AOSP
+   passthrough decoder `OMX.google.raw.decoder` (`audio/raw`), which copies its input to
+   its output undecoded. What comes back is the decrypted compressed bitstream itself.
+4. The core rebuilds those frames into a clear MP4 with the original structure, and FFmpeg
+   copies the stream into the book's M4B without re-encoding (E-AC-3 through the `mp4`
+   muxer, which has the `ec-3` entry; the `ipod` muxer the `.m4b` name selects does not).
+   The file holds exactly the frames Audible served, with every channel.
+
+The device must report Widevine security level L1 and have the passthrough component;
+`getWidevineCapabilities` says whether it does, and why not. A device that cannot, the
+MP3 output format (a re-encode the rendition would not survive), or any failure before
+the download keeps the Standard (AAC-LC) download. The decrypt step is checked: E-AC-3
+frames must carry their syncword, and an xHE-AAC file, which the bundled FFmpeg cannot
+decode, is held to the length its licence announced.
+
+Port of the technique in audible-cli's `spatial-l1-adb` branch, which does the same
+through adb for a desktop client.
+
 ## Development checks
 
 Run these commands from `native/rust-core`.

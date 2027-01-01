@@ -10,6 +10,8 @@ import org.json.JSONObject
  * into a finished file:
  *  - [PlainPart]  — copy as-is (LibriVox mp3, Libro.fm packaged m4b)
  *  - [AaxcPart]   — FFmpeg-decrypt with key/iv (Audible)
+ *  - [WidevinePart] — decrypted on the device's Widevine CDM, undecoded (Audible's
+ *    xHE-AAC and spatial renditions), then remuxed by FFmpeg
  *  - [ZipPart]    — a ZIP of audio files, extracted into the book folder
  *
  * A plan with [DownloadPlan.joinParts] set is one recording split across plain parts
@@ -43,6 +45,22 @@ sealed class DownloadPart {
         val key: String,
         val iv: String,
         val filename: String,
+    ) : DownloadPart()
+
+    /**
+     * A CENC-encrypted MPEG-DASH file under Widevine. Nothing in the plan decrypts it: the
+     * content key stays in the device's CDM ([WidevineL1]), which licences it on [pssh]
+     * (the manifest's Widevine `pssh` box, base64) and decrypts the samples undecoded.
+     */
+    data class WidevinePart(
+        override val url: String,
+        override val headers: Map<String, String>,
+        val filename: String,
+        val pssh: String,
+        /** The manifest's `codecs` name (`mp4a.40.42`, `mp4a.40.2`, `ec-3`). */
+        val codec: String = "",
+        /** The manifest's duration in seconds, 0 when it says none. */
+        val durationSec: Double = 0.0,
     ) : DownloadPart()
 
     data class ZipPart(
@@ -101,6 +119,12 @@ data class DownloadPlan(
                         DownloadPart.AaxPart(
                             p.getString("url"), headers,
                             p.getString("activation_bytes"), p.getString("filename")
+                        )
+                    )
+                    "widevine" -> parts.add(
+                        DownloadPart.WidevinePart(
+                            p.getString("url"), headers, p.getString("filename"), p.getString("pssh"),
+                            p.optString("codec"), p.optDouble("duration_s", 0.0)
                         )
                     )
                     "zip" -> parts.add(DownloadPart.ZipPart(p.getString("url"), headers))

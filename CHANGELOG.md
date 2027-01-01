@@ -4,6 +4,16 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## Unreleased
+
+- New: Settings → Audible Audio Quality. **xHE-AAC** saves the rendition the Audible app
+  plays on Android (better speech quality at the same size than the AAC-LC file), and
+  **Spatial** saves Dolby E-AC-3/Atmos titles with every channel, where before they were
+  downmixed to stereo. Both are kept exactly as Audible encoded them: the book is decrypted
+  on your phone through its Widevine DRM and copied into the M4B without re-encoding.
+  Needs a phone with hardware-backed Widevine (L1) and the Single file format; otherwise
+  the Standard (AAC-LC) download is used, as before.
+
 ## v0.0.39
 
 - Audiobooks.com books are now saved as a real M4B with chapters when Download Format is

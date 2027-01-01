@@ -1382,7 +1382,7 @@ class DownloadOrchestrator(
                                 "wav" -> "audio/wav"
                                 else -> "audio/*"
                             }
-                            val outputFile = safDir.createFile(mimeType, entryName)
+                            val outputFile = createAudioFileNamed(safDir, mimeType, entryName)
                                 ?: throw Exception("Failed to create file: $entryName")
                             context.contentResolver.openOutputStream(outputFile.uri)?.use { out ->
                                 zis.copyTo(out)
@@ -1655,7 +1655,7 @@ class DownloadOrchestrator(
 
         return if (safDir != null) {
             safDir.findFile(targetName)?.delete()
-            val outputFile = safDir.createFile(mimeType, targetName)
+            val outputFile = createAudioFileNamed(safDir, mimeType, targetName)
                 ?: throw Exception("Failed to create file: $targetName")
             context.contentResolver.openOutputStream(outputFile.uri)?.use { out ->
                 sourceFile.inputStream().use { inp -> copyStreamWithProgress(inp, out, totalBytes, { asin in cancelledConversions }, onCopyProgress) }
@@ -2076,9 +2076,10 @@ class DownloadOrchestrator(
                     "This download is not in the Widevine layout LibriSync can read: ${planResult.optString("error")}"
                 )
             }
-            val format = planResult.optString("format")
-            Log.d(TAG, "Widevine $asin: ${format}, ${planResult.optLong("samples")} samples, " +
-                "${planResult.optLong("runs")} runs, ${planResult.optLong("bytes")} bytes")
+            val planData = planResult.getJSONObject("data")
+            val format = planData.optString("format")
+            Log.d(TAG, "Widevine $asin: ${format}, ${planData.optLong("samples")} samples, " +
+                "${planData.optLong("runs")} runs, ${planData.optLong("bytes")} bytes")
 
             WidevineL1.Plan(File(planPath)).use { plan ->
                 WidevineL1.Session().use { session ->
@@ -2636,6 +2637,26 @@ class DownloadOrchestrator(
     }
 
     /**
+     * Create the audio file called [name] in [directory], whatever the storage provider
+     * would have called it. A provider that serves an rclone remote (RSAF) makes the
+     * extension match the MIME type's own, `audio/mp4` being `m4a`, which turns
+     * "Book.m4b" into "Book.m4b.m4a". The name is the file's, so the still-empty document
+     * is renamed back to it. A provider that refuses keeps its name, and the audio is
+     * written under that one. Null when the provider creates nothing, as this type or as
+     * a generic audio type.
+     */
+    private fun createAudioFileNamed(directory: DocumentFile, mimeType: String, name: String): DocumentFile? {
+        val created = directory.createFile(mimeType, name)
+            ?: directory.createFile("audio/*", name)
+            ?: return null
+        val createdName = created.name
+        if (createdName != null && createdName != name && !created.renameTo(name)) {
+            Log.w(TAG, "The folder's provider named the file \"$createdName\" instead of \"$name\" and would not rename it")
+        }
+        return created
+    }
+
+    /**
      * Copy decrypted file to user's chosen directory
      */
     private suspend fun copyToFinalDestination(
@@ -2697,8 +2718,7 @@ class DownloadOrchestrator(
             currentDir.findFile(targetFileName)?.delete()
 
             // Create new file
-            val outputFile = currentDir.createFile(mimeType, targetFileName)
-                ?: currentDir.createFile("audio/*", targetFileName)
+            val outputFile = createAudioFileNamed(currentDir, mimeType, targetFileName)
                 ?: throw Exception("Failed to create file in SAF directory")
 
             Log.d(TAG, "Copying to SAF: ${outputFile.uri}")

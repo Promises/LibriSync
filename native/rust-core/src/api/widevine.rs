@@ -221,6 +221,29 @@ impl DashManifest {
 
         Ok(Self { media_url, pssh, duration_s, codec, sample_rate, channels })
     }
+
+    /// The Widevine `pssh` box as a CDM takes it as init data: base64 of the box's
+    /// bytes. The manifest carries it as base64 text, which this decodes and encodes
+    /// again, so line breaks or another alphabet in the manifest cannot reach the device.
+    /// The text itself must not be handed over as the box: a CDM given it finds no
+    /// PSSH, and the challenge it then makes names no content.
+    ///
+    /// # Errors
+    /// `InvalidApiResponse` when the manifest's `cenc:pssh` is not base64.
+    pub fn pssh_base64(&self) -> Result<String> {
+        let text: Vec<u8> = self
+            .pssh
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        general_purpose::STANDARD
+            .decode(&text)
+            .map(|bytes| general_purpose::STANDARD.encode(bytes))
+            .map_err(|e| LibationError::InvalidApiResponse {
+                message: format!("The DASH manifest's Widevine pssh is not base64: {e}"),
+                response_body: None,
+            })
+    }
 }
 
 /// The base64 `cenc:pssh` under the Widevine `ContentProtection` scheme. A manifest
@@ -563,6 +586,32 @@ mod tests {
 
         let broken = DashManifest::parse("<MPD><Period></MPD>", "https://a/b.mpd").unwrap_err();
         assert!(broken.to_string().contains("not XML"), "{broken}");
+    }
+
+    #[test]
+    fn the_pssh_reaches_the_device_as_the_box_in_base64() {
+        const URL: &str = "https://dash.example.invalid/dash/B0BOOK.mpd";
+        let parse = |xml: &str| DashManifest::parse(xml, URL).unwrap();
+
+        // Clean base64 comes back as it is, and decodes to the PSSH box itself.
+        let pssh = parse(MANIFEST).pssh_base64().unwrap();
+        assert_eq!(pssh, parse(MANIFEST).pssh);
+        let bytes = general_purpose::STANDARD.decode(&pssh).unwrap();
+        assert_eq!(&bytes[4..8], b"pssh");
+
+        // Line breaks in the manifest's text are not bytes of the box.
+        let wrapped = format!("{}\n  {}", &pssh[..20], &pssh[20..]);
+        let text = MANIFEST.replace(&pssh, &wrapped);
+        assert_ne!(text, MANIFEST);
+        assert_eq!(parse(&text).pssh_base64().unwrap(), pssh);
+
+        // Text that is not base64 is refused rather than handed to a CDM.
+        let text = MANIFEST.replace(&pssh, "not base64!");
+        let error = parse(&text).pssh_base64().unwrap_err();
+        assert!(
+            matches!(error, LibationError::InvalidApiResponse { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

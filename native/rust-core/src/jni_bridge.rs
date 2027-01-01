@@ -57,6 +57,24 @@ use std::panic::{self, AssertUnwindSafe};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// Rust's `log` output goes to logcat, under the tag `rust_core`, from the moment the
+/// library is loaded. The core reports what it decided at `info` and what went wrong at
+/// `warn!` (a licence Audible granted as another scheme, a download that ended short);
+/// without a logger installed those lines are dropped, and the app shows only the
+/// consequence.
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(
+    _vm: jni::JavaVM,
+    _reserved: *mut core::ffi::c_void,
+) -> jni::sys::jint {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_tag("rust_core")
+            .with_max_level(log::LevelFilter::Info),
+    );
+    jni::sys::JNI_VERSION_1_6
+}
+
 // Lazy static tokio runtime for async operations
 lazy_static::lazy_static! {
     static ref RUNTIME: tokio::runtime::Runtime =
@@ -3537,7 +3555,7 @@ async fn widevine_license_info(
         "activation_bytes": "",
         "request_headers": headers,
         "throttled_fallback": false,
-        "pssh": general_purpose::STANDARD.encode(manifest.pssh.as_bytes()),
+        "pssh": manifest.pssh_base64()?,
         "codec": manifest.codec,
         "channels": manifest.channels,
         "sample_rate": manifest.sample_rate,

@@ -77,6 +77,10 @@ Decryption Module (CDM) and never leaves it, so the path is built around that.
    table ([`crypto/widevine.rs`](native/rust-core/src/crypto/widevine.rs)): every frame's
    offset, size and AES-CTR counter, grouped into runs the device can hand to the CDM in
    one piece.
+   The media endpoint answers a request for the whole file with a `206` holding only its
+   first piece (the header before the first media fragment), and names the whole length in
+   `Content-Range`; the downloader treats that piece as a piece and asks for the rest by
+   range, as it does for any server that serves in blocks.
 3. On the phone ([`WidevineL1.kt`](modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/WidevineL1.kt)),
    a `MediaDrm` session produces a licence challenge for the `pssh`; the core exchanges it
    with Audible (`/drmlicense`) and the licence goes back into the session. The samples

@@ -13,6 +13,9 @@ history (no changelog was kept before v0.0.24), so wording is approximate.
   on your phone through its Widevine DRM and copied into the M4B without re-encoding.
   Needs a phone with hardware-backed Widevine (L1) and the Single file format; otherwise
   the Standard (AAC-LC) download is used, as before.
+- Fixed: those xHE-AAC and Spatial downloads now complete. Audible serves their media in
+  pieces, and the first piece was taken for the whole file; the rest is now fetched, and
+  the device's licence request names the book, where before the licence was refused.
 
 ## v0.0.39
 

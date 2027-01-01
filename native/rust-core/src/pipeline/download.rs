@@ -504,6 +504,24 @@ async fn attempt<S: FetchSink>(
                 });
             }
         },
+        // No range was asked for, yet the server sent part of the object: it serves the
+        // object in pieces, and `Content-Range` says how long the whole of it is. The
+        // body's own `Content-Length` is the length of this piece, not of the object.
+        // Audible's DASH media (a Widevine download) does this: a plain GET, and even
+        // `bytes=0-`, bring the first 16 KB, the header before the first media fragment,
+        // and the next range brings the rest. Taking the piece for the object finished
+        // such a download at 16 KB.
+        StatusCode::PARTIAL_CONTENT => match content_range {
+            Some((start, total)) if start.unwrap_or(0) == 0 => (0, total),
+            _ => {
+                log::warn!("{label}: server sent an unexpected range; restarting");
+                truncate(sink, partial).await?;
+                return Ok(Attempt::Retry {
+                    error: PipelineError::new(FailureKind::Http, "server sent an unexpected range"),
+                    progressed: false,
+                });
+            }
+        },
         StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 => {
             if matches!(content_range, Some((None, Some(total))) if total == offset)
                 && !different_object(Some(offset))
@@ -656,7 +674,7 @@ async fn judge_length<S: FetchSink>(
         Some(total) if on_disk < total => Ok(Attempt::Retry {
             error: PipelineError::new(
                 FailureKind::Network,
-                format!("connection closed early ({on_disk} of {total} bytes {whose})"),
+                format!("the response ended after {on_disk} of {total} bytes {whose}"),
             ),
             progressed,
         }),
@@ -845,5 +863,104 @@ mod tests {
         assert!(is_transient_status(StatusCode::BAD_GATEWAY));
         assert!(is_transient_status(StatusCode::TOO_MANY_REQUESTS));
         assert!(!is_transient_status(StatusCode::NOT_FOUND));
+    }
+
+    /// Serve one object the way Audible's DASH media does: a request without `Range`
+    /// gets `206` with the first `split` bytes only (the header before the media), and a
+    /// range from `split` on gets the rest. Records the `Range` of each request.
+    async fn piecewise_server(
+        body: Vec<u8>,
+        split: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/media.mp4", listener.local_addr().unwrap());
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = ranges.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let range = text
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("range:"))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                seen.lock().unwrap().push(range.clone());
+                let from = range
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("bytes="))
+                    .and_then(|spec| spec.split('-').next())
+                    .and_then(|start| start.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let (start, end) = if from < split {
+                    (0, split)
+                } else {
+                    (from, body.len())
+                };
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    end - 1,
+                    body.len(),
+                    end - start
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body[start..end]).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, ranges)
+    }
+
+    #[tokio::test]
+    async fn a_range_less_206_is_a_piece_and_the_next_range_brings_the_rest() {
+        let body: Vec<u8> = (0..300_000u32).map(|index| (index % 251) as u8).collect();
+        // Audible's split: 16 KB, under MIN_BLOCK, so the next range is asked for after
+        // the usual backoff rather than at once.
+        let (url, ranges) = piecewise_server(body.clone(), 16_596).await;
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("media.mp4.part");
+        let headers = HeaderMap::new();
+        let fetch = Fetch {
+            url: &url,
+            headers: &headers,
+            partial: &partial,
+            label: "test",
+            expected_len: None,
+        };
+        let policy = RetryPolicy {
+            stall_timeout: Duration::from_secs(2),
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        let result = fetch_resumable(
+            &reqwest::Client::new(),
+            &fetch,
+            &mut MemorySink::default(),
+            &policy,
+            &CancellationToken::new(),
+        )
+        .await;
+        // The whole object, not the first piece, is what the file holds.
+        assert_eq!(result.unwrap(), body.len() as u64);
+        assert_eq!(std::fs::read(&partial).unwrap(), body);
+        // A plain GET brought the header; one more range brought the rest.
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![None, Some("bytes=16596-".to_string())]
+        );
     }
 }

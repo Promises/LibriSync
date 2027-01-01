@@ -102,6 +102,11 @@ roxmltree = "0.20"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Rust's `log` output goes to logcat on Android: the JNI bridge installs this logger
+# when the library is loaded (see `JNI_OnLoad` in src/jni_bridge.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }
 

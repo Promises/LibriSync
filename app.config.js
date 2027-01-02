@@ -104,6 +104,14 @@ export default {
         ]
       }],
       "./plugins/withNdkVersion",
+      [
+        "./plugins/withProviderQueries",
+        {
+          // Providers a user may keep a granted folder from after an app update.
+          packages: ["com.chiller3.rsaf"],
+          authorities: ["com.chiller3.rsaf.documents"]
+        }
+      ],
       ["./plugins/withServerModeCleartext", { enabled: serverModeRequested }]
     ],
     extra: {

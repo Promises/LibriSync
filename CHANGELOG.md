@@ -4,6 +4,12 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## Unreleased
+
+- Fixed: a download folder on RSAF stays usable after an app update. Android kept the
+  folder grant but hid the RSAF provider from the updated app, so it looked as though the
+  folder had been deleted and had to be chosen again.
+
 ## v0.0.39
 
 - Audiobooks.com books are now saved as a real M4B with chapters when Download Format is

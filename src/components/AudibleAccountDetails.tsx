@@ -15,7 +15,7 @@ import {
   formatAudibleAccountRegion,
   getAdditionalMarketplaces,
   getLocaleCode,
-  isLegacyAudibleRegistration,
+  registrationStatus,
 } from '../services/providers/audible';
 import { isDemoAccount } from '../services/demo/demoMode';
 
@@ -154,7 +154,8 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
     }
   };
 
-  const legacyRegistration = isLegacyAudibleRegistration(account);
+  const registration = registrationStatus(account);
+  const legacyRegistration = registration?.sign_in_again;
   const hasExtraMarketplaces = getAdditionalMarketplaces(account).length > 0;
 
   const statusColor = connectionStatus === 'connected'
@@ -225,17 +226,19 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
       {!!onSignInAgain && (
         <View style={styles.card}>
           <Text style={styles.label}>Sign-in</Text>
+          {registration?.family && (
+            <Text style={styles.value}>
+              {registration.family === 'iphone' ? 'iPhone' : 'Android'}
+            </Text>
+          )}
           <Text style={styles.caption}>
             {legacyRegistration
-              ? 'This account uses an old registration that Audible refuses downloads to. '
-              : 'Replace this account\'s registration if Audible stops accepting it. '}
+              ? 'Audible no longer accepts this registration. '
+              : 'Sign in again to change the device registered for this account. '}
             {hasExtraMarketplaces
-              ? 'Sign in again with the same Amazon login: the library, downloads and the '
-                + 'other marketplaces this account reads are kept. Signing out and back in '
-                + 'would lose those marketplaces. '
-              : 'Sign in again with the same Amazon login: the library and downloads are '
-                + 'kept. '}
-            {`The previous device registration stays listed on the Amazon account; you can `
+              ? 'Use the same Amazon login to keep your library, downloads and selected marketplaces. '
+              : 'Use the same Amazon login to keep your library and downloads. '}
+            {`The previous device stays on your Amazon account. You can `
               + `remove it at ${amazonDevicesLocation(account)}.`}
           </Text>
           <Button

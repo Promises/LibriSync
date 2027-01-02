@@ -13,59 +13,39 @@ import {
   cancelAllBackgroundTasks,
   clearLicenseThrottle,
   deleteAccount,
+  getAudibleRegistrationStatus,
   saveAccount,
   scheduleLibrarySync,
   scheduleTokenRefresh,
   setDownloadDirectory,
 } from '../../../modules/expo-rust-bridge';
-import type { Account } from '../../../modules/expo-rust-bridge';
+import type { Account, AudibleRegistrationStatus } from '../../../modules/expo-rust-bridge';
 import { isDemoAccount } from '../demo/demoMode';
 import { runReconcile } from '../reconcile';
 import { pickDirectoryUri } from '../../utils/pickDirectory';
 
-/**
- * The iPhone device type the app registers as since v0.0.30. Audible throttles
- * licence requests from the old Android device type, so downloads for accounts
- * registered before the fix fall back to the slower legacy AAX path.
- *
- * Must match OAuthConfig::default().device_type in native/rust-core/src/api/auth.rs.
- * If registration ever switches device type, change this too — otherwise every
- * fresh sign-in is flagged as a legacy registration.
- */
-export const AUDIBLE_IPHONE_DEVICE_TYPE = 'A2CZJZGLK2JJVM';
-
-/**
- * The serial format of the current iPhone registration profile: 40 ASCII letters
- * and digits. Registrations from before it used 32 uppercase hex characters, and
- * since ~2026-10-21 Audible denies them download licences.
- *
- * Must match DEVICE_SERIAL_LEN / generate_device_serial in
- * native/rust-core/src/api/auth.rs, for the same reason as the device type above.
- */
-const CURRENT_PROFILE_SERIAL = /^[A-Za-z0-9]{40}$/;
-
-/**
- * True for an Audible account registered with a profile Audible no longer grants
- * licences to, so it needs signing out and back in:
- *
- * - the Android device type, or no device_type at all (before v0.0.30);
- * - the iPhone device type with the old serial and version profile (before the
- *   2026-10 profile update). Only the serial is stored, so it stands in for the
- *   whole profile; both changed in the same release.
- *
- * Non-Audible and demo accounts are never flagged.
- */
-export function isLegacyAudibleRegistration(account: Account): boolean {
-  if (accountProvider(account) !== 'audible') return false;
-  const deviceType = account.identity?.device_type;
-  if (deviceType === 'DEMO') return false;
-  if (deviceType !== AUDIBLE_IPHONE_DEVICE_TYPE) return true;
-  return !CURRENT_PROFILE_SERIAL.test(account.identity?.device_serial_number ?? '');
+/** Judged by the Rust core (`registration_profiles.rs`), which knows every profile. */
+export function registrationStatus(account: Account): AudibleRegistrationStatus | null {
+  if (accountProvider(account) !== 'audible' || isDemoAccount(account)) return null;
+  return getAudibleRegistrationStatus(account);
 }
 
-/** Whether any account in the list is an outdated Audible registration. */
-export function hasLegacyAudibleAccounts(accounts: Account[]): boolean {
-  return accounts.some(isLegacyAudibleRegistration);
+/**
+ * Whether Audible refuses downloads to this account's registration, so that it should
+ * sign in again. A sign-in replaces the device registration. Never relabel a stored
+ * identity in place, as its keys and tokens belong to the original device.
+ */
+export function isLegacyAudibleRegistration(account: Account): boolean {
+  return registrationStatus(account)?.sign_in_again ?? false;
+}
+
+/** The refused registration profiles among these accounts, by id. */
+export function legacyAudibleProfiles(accounts: Account[]): string[] {
+  const ids = accounts
+    .map(registrationStatus)
+    .filter((status) => status?.sign_in_again)
+    .map((status) => status?.profile_id ?? '');
+  return [...new Set(ids)];
 }
 
 /**

@@ -11,7 +11,7 @@
  */
 import React from 'react';
 import { accountProvider } from '../../../modules/expo-rust-bridge';
-import type { Account, ProviderId, StoreProviderId } from '../../../modules/expo-rust-bridge';
+import type { Account, AudibleFamily, ProviderId, StoreProviderId } from '../../../modules/expo-rust-bridge';
 import type { ColorScheme } from '../../styles/theme';
 import LoginScreen from '../../screens/LoginScreen';
 import CredentialLoginScreen from '../../screens/CredentialLoginScreen';
@@ -34,6 +34,7 @@ import {
   linkExistingDownloads,
   mergeAudibleSignInAgain,
   persistAudibleAccount,
+  registrationStatus,
   signOutAudible,
 } from './audible';
 import { SELECTED_LIBROFM_ACCOUNT_KEY, signOutLibroFm } from './librofm';
@@ -50,6 +51,7 @@ export interface ProviderLoginProps {
   title?: string;
   /** Audible: limit sign-in to this store (see LoginScreen). Other logins ignore it. */
   regionCode?: string;
+  initialFamily?: AudibleFamily;
 }
 
 /**
@@ -179,7 +181,13 @@ const AUDIBLE: ProviderEntry = {
   Login: LoginScreen,
   persistAccount: persistAudibleAccount,
   signInAgain: {
-    loginProps: (account) => ({ regionCode: getLocaleCode(account) || undefined }),
+    loginProps: (account) => {
+      const status = registrationStatus(account);
+      return {
+        regionCode: getLocaleCode(account) || undefined,
+        initialFamily: status?.sign_in_again ? undefined : status?.family ?? undefined,
+      };
+    },
     merge: mergeAudibleSignInAgain,
     leftBehind: audibleRegistrationsLeftBehind,
   },

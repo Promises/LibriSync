@@ -1,4 +1,4 @@
-import React, {useState, useEffect, useRef} from 'react';
+import React, {useState, useEffect, useRef, useMemo} from 'react';
 import {View, Text, FlatList, TouchableOpacity, RefreshControl, Image, Alert, ActivityIndicator, Platform, PermissionsAndroid, TextInput, Modal, ScrollView} from 'react-native';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import {useFocusEffect} from '@react-navigation/native';
@@ -43,7 +43,7 @@ import {pickDirectory} from '../utils/pickDirectory';
 import {getDatabasePath} from '../utils/appPaths';
 import {getBook} from '../services/librivox';
 import LegacyAccountBanner from '../components/LegacyAccountBanner';
-import {hasLegacyAudibleAccounts} from '../services/providers/audible';
+import {legacyAudibleProfiles} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
 import {isStandalonePaused} from '../services/server/connection';
 import {explainAuthExpired, withFreshToken} from '../services/providerAccounts';
@@ -72,9 +72,9 @@ const DOWNLOAD_PATH_KEY = 'download_path';
 const SELECTED_ACCOUNT_KEY = 'selected_audible_account_id';
 const LIBRARY_PREFS_KEY = 'library_preferences';
 const INCLUDE_PODCASTS_KEY = 'include_podcasts';
-// Versioned: a dismissal of the v0.0.31 banner (Android registrations) must not hide
-// the 2026-10 one (old iPhone profile), which affects nearly every Audible account.
-const LEGACY_BANNER_DISMISSED_KEY = 'legacy_account_banner_dismissed_2026_10';
+// The registration profiles the reminder was dismissed for, as a JSON list of ids. One
+// that Audible stops accepting later brings it back.
+const LEGACY_BANNER_DISMISSED_KEY = 'legacy_account_banner_dismissed_profiles';
 const PAGE_SIZE = 100;
 
 type SortField = 'title' | 'release_date' | 'date_added' | 'series' | 'length' | 'downloaded';
@@ -145,18 +145,21 @@ export default function LibraryScreen() {
     const [allAccounts, setAllAccounts] = useState<Account[]>([]);
 
     // Legacy-registration warning banner. Default hidden until the persisted
-    // dismissal flag loads, so it never flashes on for already-dismissed users.
-    const [legacyBannerDismissed, setLegacyBannerDismissed] = useState(true);
+    // dismissals load, so it never flashes on for already-dismissed users.
+    const [dismissedProfiles, setDismissedProfiles] = useState<string[] | null>(null);
     useEffect(() => {
         SecureStore.getItemAsync(LEGACY_BANNER_DISMISSED_KEY)
-            .then(value => setLegacyBannerDismissed(value === 'true'))
-            .catch(() => setLegacyBannerDismissed(false));
+            .then(value => setDismissedProfiles(value ? JSON.parse(value) : []))
+            .catch(() => setDismissedProfiles([]));
     }, []);
+    const legacyProfiles = useMemo(() => legacyAudibleProfiles(allAccounts), [allAccounts]);
     const dismissLegacyBanner = () => {
-        setLegacyBannerDismissed(true);
-        SecureStore.setItemAsync(LEGACY_BANNER_DISMISSED_KEY, 'true').catch(() => {});
+        const dismissed = [...new Set([...(dismissedProfiles ?? []), ...legacyProfiles])];
+        setDismissedProfiles(dismissed);
+        SecureStore.setItemAsync(LEGACY_BANNER_DISMISSED_KEY, JSON.stringify(dismissed)).catch(() => {});
     };
-    const showLegacyBanner = !legacyBannerDismissed && hasLegacyAudibleAccounts(allAccounts);
+    const showLegacyBanner = !!dismissedProfiles
+        && legacyProfiles.some(id => !dismissedProfiles.includes(id));
 
     // Modal state
     const [showFilterModal, setShowFilterModal] = useState(false);

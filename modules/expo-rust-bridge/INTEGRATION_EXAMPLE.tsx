@@ -19,8 +19,10 @@ import {
 
 import {
   initiateOAuth,
+  prepareSignIn,
+  isAudibleSignInCallback,
   completeOAuthFlow,
-  getActivationBytes,
+  audibleAccountFromRegistration,
   initializeDatabase,
   syncLibrary,
   unwrapResult,
@@ -72,7 +74,7 @@ export function useBridgeTest() {
 
 export function useAuthentication() {
   const [locales, setLocales] = useState<Locale[]>([]);
-  const [oauthData, setOauthData] = useState<OAuthFlowData | null>(null);
+  const [oauthData, setOauthData] = useState<(OAuthFlowData & { locale: Locale }) | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,13 +92,18 @@ export function useAuthentication() {
     }
   }, []);
 
-  const startAuth = useCallback((localeCode: string) => {
+  // Call on the first load of a blank, incognito WebView.
+  const startAuth = useCallback(async (localeCode: string) => {
     try {
       setLoading(true);
       setError(null);
 
+      setOauthData(null);
+      const locale = locales.find(l => l.country_code === localeCode);
+      if (!locale) throw new Error('Unknown Audible marketplace');
       const flowData = initiateOAuth(localeCode);
-      setOauthData(flowData);
+      await prepareSignIn(localeCode, flowData.deviceSerial);
+      setOauthData({ ...flowData, locale });
 
       // Return URL to open in WebView
       return flowData.url;
@@ -110,65 +117,32 @@ export function useAuthentication() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [locales]);
 
   const completeAuth = useCallback(
-    async (callbackUrl: string, localeCode: string) => {
+    async (callbackUrl: string) => {
       if (!oauthData) {
         setError('No OAuth flow in progress');
         return null;
       }
 
+      const { locale } = oauthData;
+      if (!isAudibleSignInCallback(callbackUrl, oauthData.redirectUri)) return null;
       try {
+        setOauthData(null);
         setLoading(true);
         setError(null);
 
         // Complete OAuth flow
         const tokens = await completeOAuthFlow(
           callbackUrl,
-          localeCode,
+          locale.country_code,
           oauthData.deviceSerial,
           oauthData.pkceVerifier
         );
 
-        // Find locale
-        const locale = locales.find((l) => l.country_code === localeCode);
-        if (!locale) {
-          throw new Error('Locale not found');
-        }
-
-        // Create account
-        const newAccount: Account = {
-          account_id: `account-${Date.now()}`,
-          account_name: `Audible ${locale.country_code.toUpperCase()}`,
-          locale,
-          identity: {
-            access_token: {
-              token: tokens.bearer.access_token,
-              expires_at: new Date(
-                Date.now() + parseInt(tokens.bearer.expires_in) * 1000
-              ).toISOString(),
-            },
-            refresh_token: tokens.bearer.refresh_token,
-            device_private_key: tokens.mac_dms.device_private_key,
-            adp_token: tokens.mac_dms.adp_token,
-            cookies: {},
-            device_serial_number: oauthData.deviceSerial,
-            device_type: 'A2CZJZGLK2JJVM',
-            device_name: 'React Native App',
-            amazon_account_id: tokens.customer_info.user_id,
-            store_authentication_cookie: tokens.store_authentication_cookie.cookie,
-            locale,
-            customer_info: tokens.customer_info,
-          },
-        };
-
-        // Get activation bytes
-        const activationBytes = await getActivationBytes(newAccount);
-        newAccount.decrypt_key = activationBytes;
-
+        const newAccount = audibleAccountFromRegistration(tokens, locale);
         setAccount(newAccount);
-        setOauthData(null);
 
         return newAccount;
       } catch (err) {
@@ -182,10 +156,11 @@ export function useAuthentication() {
         setLoading(false);
       }
     },
-    [oauthData, locales]
+    [oauthData]
   );
 
   const logout = useCallback(() => {
+    setOauthData(null);
     setAccount(null);
     setError(null);
   }, []);

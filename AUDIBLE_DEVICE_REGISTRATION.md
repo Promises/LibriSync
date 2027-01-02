@@ -28,8 +28,11 @@ clears the previous session. The iPhone flow needs no sign-in cookies. The scree
 only accepts a callback at the expected store's HTTPS redirect URL.
 
 Each new identity stores its profile ID, family and versions alongside the serial.
-Token refresh uses those saved values. Earlier releases stored only the device type
-and serial, so Rust recognizes their known combinations without rewriting accounts.
+Token refresh uses those saved values. For accounts that predate stored profiles,
+Rust uses the device type and serial format to identify the original registration.
+LibriSync v0.0.32 through v0.0.39 used iPhone 4.60, v0.0.30 and v0.0.31 used
+iPhone 3.56.2, and earlier releases used Android. Changing the built-in defaults
+leaves those mappings intact.
 
 ## Updating registration profiles
 

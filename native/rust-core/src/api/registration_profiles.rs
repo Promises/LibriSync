@@ -142,9 +142,11 @@ pub(super) const ANDROID_APP_NAME: &str = "com.audible.application";
 
 // ── The profiles compiled in ────────────────────────────────────────────────────────
 
-/// mkb79/Audible PR #910 (v0.13.1). The serial format and versions changed together and
-/// were not isolated, so keep them as a set.
-fn iphone_current() -> IphoneProfile {
+// These versions also identify accounts that predate stored profiles. To change a
+// default, add a new version here and in check_profile, then select it in compiled().
+
+/// LibriSync v0.0.32–v0.0.39 and the server, 40 alphanumeric characters (mkb79/Audible #910).
+fn iphone_4_60() -> IphoneProfile {
     IphoneProfile {
         id: "iphone-4.60".into(),
         app_version: "4.60".into(),
@@ -153,9 +155,8 @@ fn iphone_current() -> IphoneProfile {
     }
 }
 
-/// AudibleApi's Android profile. Keep it in step with the compiled Audible API
-/// User-Agent, which names the same app build.
-fn android_current() -> AndroidProfile {
+/// The Android fork, 20 hex digits.
+fn android_26_34_07() -> AndroidProfile {
     AndroidProfile {
         id: "android-26.34.07".into(),
         app_version: "2090263407".into(),
@@ -177,7 +178,7 @@ fn iphone_retired() -> IphoneProfile {
 /// LibriSync up to v0.0.29, 32 hex serial. Throttled since 2026-09. Those releases sent
 /// two app versions and stored neither, so the id names the serial.
 fn android_retired() -> AndroidProfile {
-    AndroidProfile { id: "android-serial32".into(), ..android_current() }
+    AndroidProfile { id: "android-serial32".into(), ..android_26_34_07() }
 }
 
 /// Which profiles new sign-ins use, and which existing registrations to replace.
@@ -195,8 +196,8 @@ impl AudibleRegistration {
     pub fn compiled() -> Self {
         Self {
             default_family: RegistrationFamily::Iphone,
-            iphone: iphone_current(),
-            android: android_current(),
+            iphone: iphone_4_60(),
+            android: android_26_34_07(),
             sign_in_again: vec![android_retired().id, iphone_retired().id],
         }
     }
@@ -332,9 +333,9 @@ fn check_profile(profile: &RegistrationProfile) -> std::result::Result<(), Strin
     }
     // Accounts are told apart by id, so an id must keep meaning the same values.
     let known = [
-        RegistrationProfile::Iphone(iphone_current()),
+        RegistrationProfile::Iphone(iphone_4_60()),
         RegistrationProfile::Iphone(iphone_retired()),
-        RegistrationProfile::Android(android_current()),
+        RegistrationProfile::Android(android_26_34_07()),
         RegistrationProfile::Android(android_retired()),
     ];
     if known.iter().any(|k| k.id() == profile.id() && k != profile) {
@@ -422,17 +423,22 @@ fn registered_profile(
             .ok()
             .filter(|profile| Some(profile.family()) == family);
     }
-    // Every release up to v0.0.31 used 16 random bytes as hex, for both families.
-    let serial32 = serial.len() == 32 && serial.bytes().all(|b| b.is_ascii_hexdigit());
-    let current = RegistrationFamily::of_serial(serial);
-    match family? {
-        RegistrationFamily::Iphone if serial32 => {
+    // These formats and versions were paired when the accounts were created.
+    // Changing the defaults for new sign-ins must never relabel an existing account.
+    let hex = || serial.bytes().all(|b| b.is_ascii_hexdigit());
+    match (family?, serial.len()) {
+        (RegistrationFamily::Iphone, 40) if serial.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            Some(RegistrationProfile::Iphone(iphone_4_60()))
+        }
+        (RegistrationFamily::Android, 20) if hex() => {
+            Some(RegistrationProfile::Android(android_26_34_07()))
+        }
+        (RegistrationFamily::Iphone, 32) if hex() => {
             Some(RegistrationProfile::Iphone(iphone_retired()))
         }
-        RegistrationFamily::Android if serial32 => {
+        (RegistrationFamily::Android, 32) if hex() => {
             Some(RegistrationProfile::Android(android_retired()))
         }
-        family if current == Some(family) => Some(AudibleRegistration::compiled().profile(family)),
         _ => None,
     }
 }
@@ -573,6 +579,7 @@ mod tests {
             with("/profiles/iphone/id", json!(format!("iphone-{}", "1".repeat(40)))),
             // An id that already stands for other values.
             with("/profiles/iphone/id", json!("iphone-4.60")),
+            with("/profiles/android/id", json!("android-26.34.07")),
             with("/sign_in_again", json!(["windows-1"])),
             with("/sign_in_again", json!("iphone-4.60")),
             with("/sign_in_again", json!(["android-27.01.00"])),
@@ -670,6 +677,24 @@ mod tests {
             let status = status_with(&current, &account);
             assert_eq!(status.profile_id.as_deref(), id, "{account}");
             assert_eq!(status.sign_in_again, sign_in_again, "{account}");
+        }
+    }
+
+    #[test]
+    fn retiring_an_original_profile_only_flags_matching_accounts_after_an_upgrade() {
+        let iphone = identity(IPHONE, &"a".repeat(40));
+        let android = identity(ANDROID, &"b".repeat(20));
+        let mut section = newer();
+        for (retired, affected, unaffected) in [
+            ("iphone-4.60", &iphone, &android),
+            ("android-26.34.07", &android, &iphone),
+        ] {
+            section["sign_in_again"] = json!([retired]);
+            let updated = AudibleRegistration::parse(&section).unwrap();
+            let status = status_with(&updated, affected);
+            assert_eq!(status.profile_id.as_deref(), Some(retired));
+            assert!(status.sign_in_again);
+            assert!(!status_with(&updated, unaffected).sign_in_again);
         }
     }
 

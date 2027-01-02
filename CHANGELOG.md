@@ -4,6 +4,11 @@ All notable user-facing changes to LibriSync. Entries are phrased for the
 Google Play "What's new" field. Earlier entries were reconstructed from git
 history (no changelog was kept before v0.0.24), so wording is approximate.
 
+## Unreleased
+
+- Choose iPhone or Android when signing in to Audible. Each account remembers its own
+  choice. Use Sign In Again to switch devices and keep your library and downloads.
+
 ## v0.0.39
 
 - Audiobooks.com books are now saved as a real M4B with chapters when Download Format is

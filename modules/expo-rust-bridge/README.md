@@ -26,7 +26,11 @@ The Expo Rust Bridge enables React Native to call Rust functions for:
 ```typescript
 import ExpoRustBridge from '../modules/expo-rust-bridge';
 import {
+  getAudibleRegistrationOptions,
   initiateOAuth,
+  prepareSignIn,
+  isAudibleSignInCallback,
+  audibleAccountFromRegistration,
   completeOAuthFlow,
   RustBridgeError,
 } from '../modules/expo-rust-bridge';
@@ -42,17 +46,19 @@ console.log('Bridge status:', result);
 ### Authenticate with Audible
 
 ```typescript
-// Start OAuth flow
-const flowData = initiateOAuth('us');
-// Open flowData.url in WebView
+// Offer options.available, preselecting options.default_family.
+const options = getAudibleRegistrationOptions();
+const flow = initiateOAuth(locale.country_code, { family: selectedFamily });
+// After the blank incognito WebView loads, prepare it before navigating to flow.url.
+await prepareSignIn(locale.country_code, flow.deviceSerial);
 
-// Complete OAuth after callback
-const tokens = await completeOAuthFlow(
-  callbackUrl,
-  'us',
-  flowData.deviceSerial,
-  flowData.pkceVerifier
-);
+// On navigation, handle this flow's callback once.
+if (isAudibleSignInCallback(callbackUrl, flow.redirectUri)) {
+  const tokens = await completeOAuthFlow(
+    callbackUrl, locale.country_code, flow.deviceSerial, flow.pkceVerifier
+  );
+  const account = audibleAccountFromRegistration(tokens, locale);
+}
 ```
 
 ## Type Definitions
@@ -94,8 +100,11 @@ try {
 
 High-level helper functions for common operations:
 
-- `initiateOAuth()`: Start OAuth flow
-- `completeOAuthFlow()`: Complete OAuth authentication
+- `getAudibleRegistrationOptions()` lists the available devices and the default.
+- `initiateOAuth()` starts a sign-in for the selected device and store.
+- `prepareSignIn()` installs any required cookies before WebView navigation.
+- `isAudibleSignInCallback()` checks the redirect before calling `completeOAuthFlow()`.
+- `audibleAccountFromRegistration()` builds an account with its registered device profile.
 - `refreshToken()`: Refresh expired access token
 - `getActivationBytes()`: Get DRM decryption key
 - `initializeDatabase()`: Set up SQLite database

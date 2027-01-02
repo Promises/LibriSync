@@ -12,13 +12,15 @@ Every Rust function call follows this pattern:
 
 ```swift
 // 1. Call Rust function (returns char* pointer)
-let resultPtr = rust_some_function(arg1, arg2)
+guard let resultPtr = rust_some_function(arg1, arg2) else {
+    throw RustBridgeError.invalidResponse
+}
 
 // 2. Ensure the pointer is freed when done (even if error occurs)
 defer { rust_free_string(resultPtr) }
 
 // 3. Convert C string to Swift String
-guard let jsonString = String(cString: resultPtr, encoding: .utf8) else {
+guard let jsonString = String(validatingCString: resultPtr) else {
     throw RustBridgeError.invalidResponse
 }
 
@@ -54,7 +56,7 @@ enum RustBridgeError: Error {
     case rustError(String)
 }
 
-struct RustResponse<T: Decodable> {
+struct RustResponse<T: Decodable>: Decodable {
     let success: Bool
     let data: T?
     let error: String?
@@ -68,13 +70,22 @@ class RustBridge {
     private static func callRust<T: Decodable>(
         _ rustFunction: () -> UnsafeMutablePointer<CChar>?
     ) throws -> T {
+        guard let value: T = try callRustOptional(rustFunction) else {
+            throw RustBridgeError.invalidResponse
+        }
+        return value
+    }
+
+    private static func callRustOptional<T: Decodable>(
+        _ rustFunction: () -> UnsafeMutablePointer<CChar>?
+    ) throws -> T? {
         guard let resultPtr = rustFunction() else {
             throw RustBridgeError.invalidResponse
         }
 
         defer { rust_free_string(resultPtr) }
 
-        guard let jsonString = String(cString: resultPtr, encoding: .utf8) else {
+        guard let jsonString = String(validatingCString: resultPtr) else {
             throw RustBridgeError.invalidResponse
         }
 
@@ -84,25 +95,54 @@ class RustBridge {
         let jsonData = jsonString.data(using: .utf8)!
         let response = try decoder.decode(RustResponse<T>.self, from: jsonData)
 
-        if response.success, let data = response.data {
-            return data
-        } else {
+        guard response.success else {
             throw RustBridgeError.rustError(response.error ?? "Unknown error")
         }
+        return response.data
     }
 
     // MARK: - Authentication
 
+    struct RegistrationOptions: Decodable {
+        let available: [String]
+        let defaultFamily: String
+    }
+
+    static func registrationOptions() throws -> RegistrationOptions {
+        try callRust { rust_audible_registration_options() }
+    }
+
+    struct SignIn: Decodable {
+        let deviceSerial: String
+    }
+
+    static func beginSignIn(family: String) throws -> SignIn {
+        try callRust { rust_begin_audible_sign_in(family) }
+    }
+
     struct OAuthUrlResult: Codable {
         let authorizationUrl: String
+        let redirectUri: String
         let pkceVerifier: String
         let state: String
+        let deviceSerial: String
     }
 
     static func generateOAuthUrl(localeCode: String, deviceSerial: String) throws -> OAuthUrlResult {
         return try callRust {
             rust_generate_oauth_url(localeCode, deviceSerial)
         }
+    }
+
+    struct SignInCookies: Decodable {
+        let domain: String
+        let frc: String
+        let mapMd: String
+        let sid: String
+    }
+
+    static func signInCookies(localeCode: String, deviceSerial: String) throws -> SignInCookies? {
+        try callRustOptional { rust_sign_in_cookies(localeCode, deviceSerial) }
     }
 
     struct AuthCodeResult: Codable {
@@ -122,15 +162,33 @@ class RustBridge {
         let tokenType: String
     }
 
+    // The bridge returns a registration. Keep device and customer details
+    // with the tokens when saving an account.
+    struct Registration: Decodable {
+        let bearer: [String: String]
+        let macDms: [String: String]
+        let deviceInfo: [String: String]
+        let registration: [String: String]
+        let customerInfo: [String: String]
+        let websiteCookies: [[String: String]]
+        let storeAuthenticationCookie: [String: String]
+    }
+
     static func exchangeAuthCode(
         localeCode: String,
         authCode: String,
         deviceSerial: String,
         pkceVerifier: String
-    ) throws -> TokenResult {
+    ) throws -> Registration {
         return try callRust {
             rust_exchange_auth_code(localeCode, authCode, deviceSerial, pkceVerifier)
         }
+    }
+
+    // Pass locale_code, refresh_token, device_serial, device_type and the
+    // original registration dictionary without changing its snake_case keys.
+    static func refreshAccountToken(paramsJson: String) throws -> TokenResult {
+        try callRust { rust_refresh_account_token(paramsJson) }
     }
 
     static func refreshAccessToken(
@@ -288,41 +346,30 @@ class RustBridge {
 
 ### Example 1: OAuth Flow
 
+Pass an empty serial for the default [registration profile](../../AUDIBLE_DEVICE_REGISTRATION.md).
+To let the user choose, offer `RustBridge.registrationOptions().available` and pass
+the serial from `try RustBridge.beginSignIn(family: selection).deviceSerial` to
+`generateOAuthUrl`. Keep the verifier in memory until the callback or cancellation.
+Set the [sign-in cookies](../../AUDIBLE_DEVICE_REGISTRATION.md) in the WebView's
+cookie store before loading the returned URL.
+
 ```swift
-import Foundation
+let flow = try RustBridge.generateOAuthUrl(localeCode: "us", deviceSerial: "")
+let cookies = try RustBridge.signInCookies(localeCode: "us", deviceSerial: flow.deviceSerial)
+// After installing cookies, if there are any, navigate to flow.authorizationUrl.
 
-func startOAuthFlow() async throws {
-    // Step 1: Generate OAuth URL
-    let oauthResult = try RustBridge.generateOAuthUrl(
+// In the WebView delegate, consume the selected store's callback just once.
+func finishSignIn(_ callbackUrl: String, flow: RustBridge.OAuthUrlResult) throws -> RustBridge.Registration {
+    guard callbackUrl.hasPrefix(flow.redirectUri + "?") else {
+        throw RustBridgeError.invalidResponse
+    }
+    let code = try RustBridge.parseOAuthCallback(callbackUrl: callbackUrl)
+    return try RustBridge.exchangeAuthCode(
         localeCode: "us",
-        deviceSerial: "1234567890abcdef1234567890abcdef"
+        authCode: code.authorizationCode,
+        deviceSerial: flow.deviceSerial,
+        pkceVerifier: flow.pkceVerifier
     )
-
-    print("Visit URL: \(oauthResult.authorizationUrl)")
-
-    // Store pkceVerifier for later
-    UserDefaults.standard.set(oauthResult.pkceVerifier, forKey: "pkce_verifier")
-
-    // Step 2: Wait for callback (in your web view delegate)
-    // let callbackUrl = "https://localhost/callback?code=ABC123..."
-
-    // Step 3: Parse callback
-    let authCodeResult = try RustBridge.parseOAuthCallback(
-        callbackUrl: callbackUrl
-    )
-
-    // Step 4: Exchange for tokens
-    let pkceVerifier = UserDefaults.standard.string(forKey: "pkce_verifier")!
-    let tokens = try RustBridge.exchangeAuthCode(
-        localeCode: "us",
-        authCode: authCodeResult.authorizationCode,
-        deviceSerial: "1234567890abcdef1234567890abcdef",
-        pkceVerifier: pkceVerifier
-    )
-
-    // Save tokens
-    UserDefaults.standard.set(tokens.accessToken, forKey: "access_token")
-    UserDefaults.standard.set(tokens.refreshToken, forKey: "refresh_token")
 }
 ```
 
@@ -419,7 +466,10 @@ func safeRustCall() {
 
 ## Expo Module Integration
 
-To use this in an Expo module, create a Swift module that wraps the Rust bridge:
+This example shows the Expo calls that start a sign-in. For Android registrations,
+also implement `prepareSignIn` to put the returned cookies in the WebView's cookie
+store before navigation. See the [authentication flow](../../modules/expo-rust-bridge/USAGE.md#authentication-flow)
+for callback handling and account storage.
 
 ```swift
 // ExpoRustBridgeModule.swift
@@ -429,16 +479,31 @@ public class ExpoRustBridgeModule: Module {
     public func definition() -> ModuleDefinition {
         Name("ExpoRustBridge")
 
-        AsyncFunction("generateOAuthUrl") { (localeCode: String, deviceSerial: String) -> [String: Any] in
+        Function("getAudibleRegistrationOptions") { () -> [String: Any] in
+            let options = try RustBridge.registrationOptions()
+            return ["success": true, "data": [
+                "default_family": options.defaultFamily,
+                "available": options.available
+            ] as [String: Any]]
+        }
+
+        Function("generateOAuthUrl") { (localeCode: String, deviceSerial: String, family: String?) -> [String: Any] in
+            var serial = deviceSerial
+            if let family {
+                guard serial.isEmpty else { throw RustBridgeError.invalidResponse }
+                serial = try RustBridge.beginSignIn(family: family).deviceSerial
+            }
             let result = try RustBridge.generateOAuthUrl(
                 localeCode: localeCode,
-                deviceSerial: deviceSerial
+                deviceSerial: serial
             )
-            return [
-                "authorizationUrl": result.authorizationUrl,
-                "pkceVerifier": result.pkceVerifier,
+            return ["success": true, "data": [
+                "authorization_url": result.authorizationUrl,
+                "redirect_uri": result.redirectUri,
+                "pkce_verifier": result.pkceVerifier,
+                "device_serial": result.deviceSerial,
                 "state": result.state
-            ]
+            ]]
         }
 
         AsyncFunction("getBooks") { (dbPath: String, offset: Int, limit: Int) -> [String: Any] in

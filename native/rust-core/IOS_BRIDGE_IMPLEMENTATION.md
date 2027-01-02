@@ -20,10 +20,14 @@ Main C FFI bridge implementation with all exported functions.
 **Functions Implemented:**
 
 #### Authentication Functions
-- `rust_generate_oauth_url()` - Generate OAuth authorization URL with PKCE
+- `rust_audible_registration_options()` - List available device families and the default
+- `rust_begin_audible_sign_in()` - Start with a chosen family and return its serial
+- `rust_generate_oauth_url()` - Generate an authorization URL with PKCE and a device serial
+- `rust_sign_in_cookies()` - Prepare the sign-in cookies for this store and serial (null for an iPhone sign-in)
 - `rust_parse_oauth_callback()` - Parse OAuth callback URL for auth code
 - `rust_exchange_auth_code()` - Exchange auth code for access/refresh tokens
-- `rust_refresh_access_token()` - Refresh expired access token
+- `rust_refresh_account_token()` - Refresh with the stored registration
+- `rust_refresh_access_token()` - Refresh when only the serial is known
 - `rust_get_activation_bytes()` - Get DRM activation bytes
 
 #### Database Functions
@@ -288,10 +292,11 @@ func testRustBridge() {
     do {
         let result = try RustBridge.generateOAuthUrl(
             localeCode: "us",
-            deviceSerial: "1234567890abcdef1234567890abcdef"
+            deviceSerial: ""
         )
         XCTAssertFalse(result.authorizationUrl.isEmpty)
         XCTAssertFalse(result.pkceVerifier.isEmpty)
+        XCTAssertTrue([20, 40].contains(result.deviceSerial.count))
     } catch {
         XCTFail("Failed to generate OAuth URL: \(error)")
     }
@@ -300,7 +305,7 @@ func testRustBridge() {
     XCTAssertThrowsError(
         try RustBridge.generateOAuthUrl(
             localeCode: "invalid",
-            deviceSerial: "test"
+            deviceSerial: ""
         )
     )
 }

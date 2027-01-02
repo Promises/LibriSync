@@ -46,9 +46,11 @@ console.log('Bridge status:', result);
 ### Authenticate with Audible
 
 ```typescript
-// Offer options.available, preselecting options.default_family.
+// Offer options.available and preselect options.default_family when available.
 const options = getAudibleRegistrationOptions();
-const flow = initiateOAuth(locale.country_code, { family: selectedFamily });
+// On older native builds options is null. Let the native build choose its default.
+const choice = options && selectedFamily ? { family: selectedFamily } : undefined;
+const flow = initiateOAuth(locale.country_code, choice);
 // After the blank incognito WebView loads, prepare it before navigating to flow.url.
 await prepareSignIn(locale.country_code, flow.deviceSerial);
 
@@ -100,12 +102,12 @@ try {
 
 High-level helper functions for common operations:
 
-- `getAudibleRegistrationOptions()` lists the available devices and the default.
+- `getAudibleRegistrationOptions()` lists the available devices and the default, or returns null on older native builds.
 - `initiateOAuth()` starts a sign-in for the selected device and store.
 - `prepareSignIn()` installs any required cookies before WebView navigation.
 - `isAudibleSignInCallback()` checks the redirect before calling `completeOAuthFlow()`.
 - `audibleAccountFromRegistration()` builds an account with its registered device profile.
-- `refreshToken()`: Refresh expired access token
+- `refreshToken(account)` refreshes with the original registration when available.
 - `getActivationBytes()`: Get DRM decryption key
 - `initializeDatabase()`: Set up SQLite database
 - `syncLibrary()`: Sync library from Audible

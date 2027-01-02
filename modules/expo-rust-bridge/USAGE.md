@@ -88,6 +88,7 @@ function getSupportedLocales() {
 
 Use `getAudibleRegistrationOptions()` to list the available families and preselect
 `default_family`. Calling `initiateOAuth(localeCode)` uses that default directly.
+On older native builds the options are null. Hide the picker and omit the choice.
 
 Start with an incognito WebView displaying a blank local page. Android clears
 cookies when the WebView mounts. On the first `onLoad`, generate the
@@ -97,8 +98,8 @@ cookies before navigating the same WebView to `flow.url`.
 ```typescript
 import { initiateOAuth, prepareSignIn } from '../modules/expo-rust-bridge';
 
-async function startLogin(localeCode: string, family: 'iphone' | 'android') {
-  const flow = initiateOAuth(localeCode, { family });
+async function startLogin(localeCode: string, family?: 'iphone' | 'android') {
+  const flow = initiateOAuth(localeCode, family ? { family } : undefined);
   await prepareSignIn(localeCode, flow.deviceSerial);
   return flow;
 }
@@ -161,22 +162,20 @@ async function fetchActivationBytes(account: Account) {
 ### Step 5: Refresh Tokens
 
 ```typescript
-import { refreshToken } from '../modules/expo-rust-bridge';
+import { refreshToken, RustBridgeError } from '../modules/expo-rust-bridge';
 import type { Account } from '../modules/expo-rust-bridge';
 
 async function refreshAccountTokens(account: Account) {
   try {
     const newTokens = await refreshToken(account);
 
-    // Update account with new tokens
+    // Keep the original registration alongside the new tokens.
     if (account.identity) {
-      account.identity.access_token = newTokens.access_token;
+      account.identity.access_token = {
+        token: newTokens.access_token,
+        expires_at: new Date(Date.now() + newTokens.expires_in * 1000).toISOString(),
+      };
       account.identity.refresh_token = newTokens.refresh_token;
-
-      // Calculate new expiration time
-      const expiresAt = new Date();
-      expiresAt.setSeconds(expiresAt.getSeconds() + newTokens.expires_in);
-      account.identity.expires_at = expiresAt.toISOString();
     }
 
     return account;

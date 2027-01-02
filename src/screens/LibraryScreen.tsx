@@ -43,6 +43,7 @@ import {pickDirectory} from '../utils/pickDirectory';
 import {getDatabasePath} from '../utils/appPaths';
 import {getBook} from '../services/librivox';
 import LegacyAccountBanner from '../components/LegacyAccountBanner';
+import {useProviders} from '../contexts/ProvidersContext';
 import {legacyAudibleProfiles} from '../services/providers/audible';
 import {BOOK_SOURCES, planDownloadProvider} from '../services/providers/registry';
 import {isStandalonePaused} from '../services/server/connection';
@@ -152,7 +153,8 @@ export default function LibraryScreen() {
             .then(value => setDismissedProfiles(value ? JSON.parse(value) : []))
             .catch(() => setDismissedProfiles([]));
     }, []);
-    const legacyProfiles = useMemo(() => legacyAudibleProfiles(allAccounts), [allAccounts]);
+    const {profilesChecked} = useProviders();
+    const legacyProfiles = useMemo(() => legacyAudibleProfiles(allAccounts), [allAccounts, profilesChecked]);
     const dismissLegacyBanner = () => {
         const dismissed = [...new Set([...(dismissedProfiles ?? []), ...legacyProfiles])];
         setDismissedProfiles(dismissed);

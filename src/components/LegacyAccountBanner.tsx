@@ -17,8 +17,9 @@ interface Props {
 
 const INFO_TITLE = 'Update your Audible sign-in';
 const INFO_BODY =
-  "Audible no longer accepts the device registration on the marked accounts. " +
-  "Sign in again to register a new device for each affected account.\n\n" +
+  "Each sign-in registers LibriSync with Audible as a device. Audible now refuses " +
+  "downloads to the kind the marked accounts were registered as, and they keep it until " +
+  "you sign in again.\n\n" +
   "In Accounts, select each marked Audible account, tap Sign In Again and use the " +
   "same Amazon login. This keeps your library, downloads and selected marketplaces. " +
   "Signing out first would remove the account and its settings.\n\n" +

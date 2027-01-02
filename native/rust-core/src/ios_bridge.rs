@@ -377,7 +377,20 @@ pub extern "C" fn rust_exchange_auth_code(
     string_to_c_str(response)
 }
 
-/// Refresh access token using refresh token
+/// Refresh with the registration metadata saved at sign-in.
+///
+/// # Safety
+/// Pass null-terminated UTF-8 JSON and free the result with `rust_free_string()`.
+#[no_mangle]
+pub extern "C" fn rust_refresh_account_token(params_json: *const c_char) -> *mut c_char {
+    string_to_c_str(catch_panic(|| {
+        let params = c_str_to_string(params_json)?;
+        let tokens = RUNTIME.block_on(crate::api::auth::refresh_account_token(&params))?;
+        Ok(success_response(tokens))
+    }))
+}
+
+/// Refresh when only the serial is known. Prefer `rust_refresh_account_token` for accounts.
 ///
 /// # Arguments
 /// * `locale_code` - Audible locale (e.g., "us", "uk", "de")

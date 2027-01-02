@@ -2249,6 +2249,52 @@ pub async fn refresh_access_token_shared(
     refresh_token: &str,
     device_serial: &str,
 ) -> Result<TokenResponse> {
+    let profile = registration_profiles::for_serial_only(device_serial);
+    refresh_access_token_shared_as(locale, refresh_token, device_serial, &profile).await
+}
+
+/// Refresh from the credentials the Android and iOS bridges hold. The device type
+/// identifies older registrations, including the two families that shared a serial
+/// format. Only callers of the original three-argument API have just the serial.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) async fn refresh_account_token(params_json: &str) -> Result<TokenResponse> {
+    #[derive(Deserialize)]
+    struct Params {
+        locale_code: String,
+        refresh_token: String,
+        device_serial: String,
+        device_type: Option<String>,
+        registration: Option<serde_json::Value>,
+    }
+
+    let params: Params = serde_json::from_str(params_json)?;
+    let locale = Locale::from_country_code(&params.locale_code).ok_or_else(|| {
+        LibationError::InvalidInput(format!("Invalid locale: {}", params.locale_code))
+    })?;
+    let Some(device_type) = params.device_type else {
+        return refresh_access_token_shared(&locale, &params.refresh_token, &params.device_serial)
+            .await;
+    };
+    let profile = registration_profiles::for_account(
+        &device_type,
+        &params.device_serial,
+        params.registration.as_ref(),
+    );
+    refresh_access_token_shared_as(
+        &locale,
+        &params.refresh_token,
+        &params.device_serial,
+        &profile,
+    )
+    .await
+}
+
+async fn refresh_access_token_shared_as(
+    locale: &Locale,
+    refresh_token: &str,
+    device_serial: &str,
+    profile: &RegistrationProfile,
+) -> Result<TokenResponse> {
     let mut access_token = AccessToken {
         token: String::new(),
         expires_at: DateTime::<Utc>::MIN_UTC,
@@ -2259,7 +2305,7 @@ pub async fn refresh_access_token_shared(
         None,
         locale,
         device_serial,
-        &registration_profiles::for_serial_only(device_serial),
+        profile,
         HeldTokens {
             access_token: &mut access_token,
             refresh_token: &mut current_refresh_token,
@@ -3449,6 +3495,65 @@ mod tests {
             let fields: HashMap<String, String> = serde_urlencoded::from_str(body).unwrap();
             assert_eq!((fields["app_name"].as_str(), fields["app_version"].as_str()), (name, version));
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_refresh_uses_the_stored_registration_even_after_versions_change() {
+        let (base, seen) = test_support::serve(|_| test_support::token_reply("fresh")).await;
+        for (serial, device_type, registration, app, version) in [
+            (
+                "i".repeat(40),
+                Some(RegistrationFamily::Iphone.device_type()),
+                serde_json::json!({
+                    "family": "iphone", "id": "iphone-4.61", "app_version": "4.61",
+                    "os_version": "26.3", "software_version": "46100000"
+                }),
+                "Audible",
+                "4.61",
+            ),
+            (
+                "d".repeat(20),
+                Some(RegistrationFamily::Android.device_type()),
+                serde_json::json!({
+                    "family": "android", "id": "android-27.01.00", "app_version": "2090270100",
+                    "app_version_name": "27.01.00", "software_version": "130050003"
+                }),
+                ANDROID_APP_NAME,
+                "2090270100",
+            ),
+            // Before profiles were stored, and before the bridge passed a device type.
+            (
+                "e".repeat(32),
+                Some(RegistrationFamily::Iphone.device_type()),
+                serde_json::Value::Null,
+                "Audible",
+                "3.56.2",
+            ),
+            (
+                "f".repeat(20),
+                None,
+                serde_json::Value::Null,
+                ANDROID_APP_NAME,
+                "2090263407",
+            ),
+        ] {
+            test_token_url::set(&serial, &format!("{base}/auth/token"));
+            let mut params = serde_json::json!({
+                "locale_code": "us", "refresh_token": "refresh", "device_serial": serial,
+            });
+            if let Some(device_type) = device_type {
+                params["device_type"] = device_type.into();
+                params["registration"] = registration;
+            }
+            let result = refresh_account_token(&params.to_string()).await.unwrap();
+            assert_eq!(result.access_token, "fresh");
+            let requests = seen.lock().unwrap();
+            let (_, body) = requests.last().unwrap().split_once("\r\n\r\n").unwrap();
+            let fields: HashMap<String, String> = serde_urlencoded::from_str(body).unwrap();
+            assert_eq!(fields["app_name"], app);
+            assert_eq!(fields["app_version"], version);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ import {
   RustBridgeError,
 } from '../../modules/expo-rust-bridge';
 import type { Account, AudibleFamily, Locale } from '../../modules/expo-rust-bridge';
+import { useProviders } from '../contexts/ProvidersContext';
 import { DEMO_ACCOUNT } from '../services/demo/demoData';
 import { useStyles } from '../hooks/useStyles';
 import { useTheme } from '../styles/theme';
@@ -61,9 +62,11 @@ export default function LoginScreen({
 }: LoginScreenProps) {
   const styles = useStyles(createStyles);
   const { colors } = useTheme();
+  const { profilesChecked } = useProviders();
   const [options, setOptions] = useState(getAudibleRegistrationOptions);
-  const [choice, setChoice] = useState(initialFamily);
-  const family = choice && options.available.includes(choice) ? choice : options.default_family;
+  const [choice, setChoice] = useState<AudibleFamily>();
+  const preferred = choice ?? initialFamily;
+  const family = preferred && options?.available.includes(preferred) ? preferred : options?.default_family;
   const [isLoading, setIsLoading] = useState(false);
   const [signIn, setSignIn] = useState<SignIn | null>(null);
   const [cookiesReady, setCookiesReady] = useState(false);
@@ -82,6 +85,12 @@ export default function LoginScreen({
   // nothing (not the full picker, and not Demo Mode) and say why.
   const unknownRegion = !!regionCode && !fixedRegion;
   const offeredRegions = fixedRegion ? [fixedRegion] : unknownRegion ? [] : REGIONS;
+
+  // The picker follows profile updates. An open WebView keeps the registration
+  // Rust chose for its serial until the user finishes or goes back.
+  useEffect(() => {
+    if (profilesChecked && !active.current) setOptions(getAudibleRegistrationOptions());
+  }, [profilesChecked]);
 
   const handleBackToRegionPicker = () => {
     active.current = null;
@@ -104,7 +113,8 @@ export default function LoginScreen({
     try {
       setStatus('Preparing sign-in…');
       setIsLoading(true);
-      const attempt = { ...initiateOAuth(region.code, { family }), region };
+      // Use the device shown in the picker even if Rust just loaded a new default.
+      const attempt = { ...initiateOAuth(region.code, family ? { family } : undefined), region };
       active.current = { attempt, phase: 'blank' };
       setSignIn(attempt);
     } catch (error) {
@@ -232,7 +242,7 @@ export default function LoginScreen({
             </Text>
           )}
 
-          {!unknownRegion && (
+          {!unknownRegion && options && (
             <View style={styles.devicePicker}>
               <Text style={styles.deviceLabel}>Register this account as</Text>
               <View style={styles.deviceRow} accessibilityRole="radiogroup">

@@ -563,7 +563,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
         .into_raw()
 }
 
-/// Refresh access token using refresh token
+/// Refresh with the stored device type and registration when available. Older
+/// callers supply just the locale, refresh token and serial.
 ///
 /// # Arguments (JSON string)
 /// ```json
@@ -592,46 +593,11 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRefres
     _class: JClass,
     params_json: JString,
 ) -> jstring {
-    let params_str_result = jstring_to_string(&mut env, params_json);
-
+    let params = jstring_to_string(&mut env, params_json);
     let response = catch_panic(move || {
-        #[derive(Deserialize)]
-        struct Params {
-            locale_code: String,
-            refresh_token: String,
-            device_serial: String,
-        }
-
-        match (move || -> crate::Result<String> {
-            let params_str = params_str_result?;
-            let params: Params = serde_json::from_str(&params_str)
-                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
-
-            let locale = crate::api::auth::Locale::from_country_code(&params.locale_code)
-                .ok_or_else(|| {
-                    crate::LibationError::InvalidInput(format!(
-                        "Invalid locale: {}",
-                        params.locale_code
-                    ))
-                })?;
-
-            // Single-flight with the sync path and the client's 401 refresh: a token
-            // another caller just minted for this device is returned instead of asking
-            // Amazon again, so the account the caller saves carries the newest token.
-            let result = RUNTIME.block_on(async {
-                crate::api::auth::refresh_access_token_shared(
-                    &locale,
-                    &params.refresh_token,
-                    &params.device_serial,
-                )
-                .await
-            })?;
-
-            Ok(success_response(result))
-        })() {
-            Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
-        }
+        result_to_json(params.and_then(|json| {
+            RUNTIME.block_on(crate::api::auth::refresh_account_token(&json))
+        }))
     });
 
     env.new_string(response)

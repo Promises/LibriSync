@@ -443,21 +443,29 @@ fn registered_profile(
     }
 }
 
+/// Both a stored identity and the bridges' refresh credentials carry these fields.
+/// A registration we can't place keeps its family's compiled profile.
+pub(super) fn for_account(
+    device_type: &str,
+    serial: &str,
+    stored: Option<&Value>,
+) -> RegistrationProfile {
+    registered_profile(device_type, serial, stored).unwrap_or_else(|| {
+        let compiled = AudibleRegistration::compiled();
+        let family =
+            RegistrationFamily::from_device_type(device_type).unwrap_or(compiled.default_family);
+        compiled.profile(family)
+    })
+}
+
 impl Identity {
-    /// The profile requests for this account must match. A registration we can't place
-    /// keeps its family's compiled profile.
+    /// The profile requests for this account must match.
     pub fn registration_profile(&self) -> RegistrationProfile {
-        registered_profile(
+        for_account(
             &self.device_type,
             &self.device_serial_number,
             self.registration.as_ref(),
         )
-        .unwrap_or_else(|| {
-            let compiled = AudibleRegistration::compiled();
-            let family = RegistrationFamily::from_device_type(&self.device_type)
-                .unwrap_or(compiled.default_family);
-            compiled.profile(family)
-        })
     }
 }
 

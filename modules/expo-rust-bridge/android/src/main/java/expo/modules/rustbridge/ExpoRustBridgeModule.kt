@@ -145,6 +145,12 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
+    // The account's saved registration tells Rust which app version to refresh as.
+    // Keep the three-argument call below for callers with only a serial.
+    AsyncFunction("refreshAccountToken") { paramsJson: String ->
+      parseJsonResponse(nativeRefreshAccessToken(paramsJson))
+    }
+
     /**
      * Refresh an expired access token using the refresh token.
      *

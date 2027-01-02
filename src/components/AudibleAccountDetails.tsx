@@ -233,12 +233,14 @@ export default function AudibleAccountDetails({ account, onAccountUpdated, onSig
           )}
           <Text style={styles.caption}>
             {legacyRegistration
-              ? 'Audible no longer accepts this registration. '
+              ? 'This account uses an old registration that Audible refuses downloads to. '
               : 'Sign in again to change the device registered for this account. '}
             {hasExtraMarketplaces
-              ? 'Use the same Amazon login to keep your library, downloads and selected marketplaces. '
+              ? 'Use the same Amazon login to keep your library, downloads and the '
+                + 'other marketplaces this account reads. Signing out and back in '
+                + 'would lose those marketplaces. '
               : 'Use the same Amazon login to keep your library and downloads. '}
-            {`The previous device stays on your Amazon account. You can `
+            {`The previous device registration stays listed on the Amazon account. You can `
               + `remove it at ${amazonDevicesLocation(account)}.`}
           </Text>
           <Button

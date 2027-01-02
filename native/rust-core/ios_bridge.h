@@ -90,7 +90,14 @@ char* rust_exchange_auth_code(
 );
 
 /**
- * Refresh access token using refresh token
+ * Refresh with the account's registration. Pass JSON with locale_code, refresh_token,
+ * device_serial, device_type and the registration object if stored.
+ * Free the returned token response with rust_free_string().
+ */
+char* rust_refresh_account_token(const char* params_json);
+
+/**
+ * Refresh when only the serial is known. Prefer rust_refresh_account_token for accounts.
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
  * @param refresh_token Refresh token from previous authentication

@@ -38,10 +38,27 @@ mod helpers;
 use helpers::*;
 use rust_core::api::{
     auth::*,
-    registration::RegistrationResponse,
+    device_code::{
+        account_from_registration, create_code_pair, poll_code_pair_registration, CodePairPoll,
+    },
     library::{LibraryOptions, LibraryResponse},
+    registration_profiles::{begin_sign_in, RegistrationFamily},
 };
 use rust_core::error::Result;
+
+/// Check Android code creation and one pending poll without signing in, printing
+/// the code pair or touching a saved account. The unused code expires on its own.
+#[tokio::test]
+#[ignore = "contacts Amazon"]
+async fn android_device_code_pending() -> Result<()> {
+    let locale = Locale::us();
+    let serial = begin_sign_in(RegistrationFamily::Android)?;
+    let pair = create_code_pair(&locale, &serial).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(pair.polling_interval)).await;
+    let poll = poll_code_pair_registration(&locale, &serial, &pair, 0).await?;
+    assert!(matches!(poll, CodePairPoll::Pending));
+    Ok(())
+}
 
 // ============================================================================
 // Test 1: Interactive OAuth Registration
@@ -72,7 +89,6 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
     // Step 1: Generate authorization URL
     print_section("Step 1: Generate Authorization URL");
 
-    let locale = Locale::us();
     println!("Select your Audible region:");
     println!("  1. United States (audible.com)");
     println!("  2. United Kingdom (audible.co.uk)");
@@ -95,21 +111,11 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
 
     println!("\n✅ Selected: {} ({})", locale.name, locale.domain);
 
-    // Generate device serial (32-char hex like Libation)
-    let random_bytes: [u8; 16] = rand::random();
-    let device_serial = random_bytes
-        .iter()
-        .map(|b| format!("{:02X}", b))
-        .collect::<String>();
-
+    let device_serial = generate_device_serial();
     let pkce = PkceChallenge::generate()?;
     let state = OAuthState::generate();
 
     let auth_url = generate_authorization_url(&locale, &device_serial, &pkce, &state)?;
-
-    print_row("Device Serial", &device_serial);
-    print_row("PKCE Challenge", &truncate(&pkce.challenge, 40));
-    print_row("State", &truncate(&state.value, 40));
 
     // Step 2: User opens URL and logs in
     print_section("Step 2: Complete OAuth in Browser");
@@ -122,7 +128,10 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
     println!("3. Log in to your Audible account");
     println!("4. Complete any 2FA/CVF if prompted");
     println!("5. After redirect, copy the ENTIRE callback URL from browser");
-    println!("   (It should start with 'https://www.amazon.com/ap/maplanding')");
+    println!(
+        "   (It should start with '{}')",
+        sign_in_redirect_uri(&locale, &device_serial)?
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -141,7 +150,7 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
     println!("\n⚙️  Parsing callback...");
     let authorization_code = parse_authorization_callback(&callback_url)?;
 
-    println!("✅ Authorization code received: {}...", truncate(&authorization_code, 30));
+    println!("✅ Authorization code received");
 
     // Step 4: Exchange code for tokens
     print_section("Step 4: Exchange Code for Tokens");
@@ -152,83 +161,24 @@ async fn test_01_interactive_oauth_registration() -> Result<()> {
     println!("   - Register device with Audible");
     println!("   - Retrieve customer information");
 
-    let token_response = exchange_authorization_code(
-        &locale,
-        &authorization_code,
-        &device_serial,
-        &pkce,
-    ).await?;
+    let token_response =
+        exchange_authorization_code(&locale, &authorization_code, &device_serial, &pkce).await?;
 
     println!("\n✅ Token Exchange Successful!");
-    print_row("Access Token", &truncate(&token_response.bearer.access_token, 40));
-    print_row("Refresh Token", &truncate(&token_response.bearer.refresh_token, 40));
-    print_row("Expires In", &format!("{} seconds", token_response.bearer.expires_in));
+    print_row("Device Type", &token_response.device_info.device_type);
+    print_row(
+        "Expires In",
+        &format!("{} seconds", token_response.bearer.expires_in),
+    );
 
-    // Step 5: Parse full registration response
-    print_section("Step 5: Parse Full Registration Response");
-
-    println!("\n🔍 Looking for saved registration response...");
-
-    // Try to load from saved file (from exchange_authorization_code)
-    let registration_json = std::fs::read_to_string("/tmp/audible_registration.json")
-        .or_else(|_| std::fs::read_to_string("/data/data/com.rnaudible.app/cache/registration.json"))
-        .or_else(|_| std::fs::read_to_string("/sdcard/Download/audible_registration.json"));
-
-    let identity = if let Ok(json) = registration_json {
-        println!("✅ Found saved registration response");
-        let response = RegistrationResponse::from_json(&json)?;
-        response.to_identity(locale.clone())?
-    } else {
-        println!("⚠️  Saved registration not found, creating minimal identity");
-        println!("   (You may need to get activation bytes manually)");
-
-        // Create identity from token response
-        let expires_in: i64 = token_response.bearer.expires_in.parse().unwrap_or(3600);
-        Identity::new(
-            AccessToken {
-                token: token_response.bearer.access_token.clone(),
-                expires_at: chrono::Utc::now() + chrono::Duration::seconds(expires_in),
-            },
-            token_response.bearer.refresh_token.clone(),
-            token_response.mac_dms.device_private_key.clone(),
-            token_response.mac_dms.adp_token.clone(),
-            locale.clone(),
-        )
-    };
-
-    // Step 6: Create account
-    print_section("Step 6: Create Account");
-
-    let account_id = if !identity.customer_info.user_id.is_empty() {
-        identity.customer_info.user_id.clone()
-    } else {
-        prompt("\nEnter your Audible email: ")
-    };
-
-    let mut account = Account::new(account_id)?;
-
-    if !identity.customer_info.name.is_empty() {
-        account.set_account_name(identity.customer_info.name.clone());
-    } else {
-        let name = prompt("Enter your name: ");
-        account.set_account_name(name);
-    }
-
-    account.set_identity(identity.clone());
-
-    println!("\n✅ Account Created!");
-    print_row("Name", &account.account_name);
-    print_row("ID", &truncate(&account.account_id, 40));
-    print_row("Locale", &account.locale().unwrap().name);
-
-    // Step 7: Save credentials
-    print_section("Step 7: Save Credentials");
-
+    // Persist the actual registration, including its serial and keys.
+    let account = account_from_registration(&token_response, &locale, &device_serial);
+    print_section("Step 5: Save Credentials");
     save_credentials(&account)?;
 
     println!("\n✅ Credentials saved for reuse in other tests");
 
-    // Step 8: Summary
+    // Summary
     print_header("REGISTRATION COMPLETE");
 
     println!("\n📊 Summary:");
@@ -293,7 +243,6 @@ async fn test_02_library_sync() -> Result<()> {
     let api_url = identity.locale.api_url();
 
     print_row("API URL", &api_url);
-    print_row("Access Token", &truncate(&identity.access_token.token, 40));
 
     // Step 3: Fetch library
     print_section("Step 3: Fetch Library from Audible");
@@ -401,7 +350,6 @@ async fn test_03_token_refresh() -> Result<()> {
     let identity = account.identity.as_ref().unwrap();
 
     print_row("Account", &account.account_name);
-    print_row("Current Token", &truncate(&identity.access_token.token, 40));
     print_row("Expires At", &identity.access_token.expires_at.to_string());
 
     // Step 2: Check current state
@@ -427,8 +375,6 @@ async fn test_03_token_refresh() -> Result<()> {
     let new_token = &new_identity.access_token.token;
 
     println!("\n✅ Token Refresh Successful!");
-    print_row("Old Token", &truncate(&old_token, 40));
-    print_row("New Token", &truncate(new_token, 40));
     print_row("New Expires At", &new_identity.access_token.expires_at.to_string());
     print_row("Time Until Expiry", &format!("{:?}", new_identity.time_until_expiry()));
 

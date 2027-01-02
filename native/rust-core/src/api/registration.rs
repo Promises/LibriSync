@@ -232,6 +232,7 @@ impl RegistrationResponse {
             store_authentication_cookie: data.store_authentication_cookie,
             locale,
             customer_info: data.customer_info,
+            registration: None,
         })
     }
 }

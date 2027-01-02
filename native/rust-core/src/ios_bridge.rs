@@ -163,6 +163,27 @@ where
 // AUTHENTICATION FUNCTIONS
 // ============================================================================
 
+/// Device choices for the sign-in picker. Free the result with `rust_free_string()`.
+#[no_mangle]
+pub extern "C" fn rust_audible_registration_options() -> *mut c_char {
+    string_to_c_str(catch_panic(|| {
+        Ok(success_response(crate::client_profiles::current().audible_registration.options()))
+    }))
+}
+
+/// Start an explicit iPhone or Android sign-in, returning its serial.
+///
+/// # Safety
+/// Pass a null-terminated string and free the result with `rust_free_string()`.
+#[no_mangle]
+pub extern "C" fn rust_begin_audible_sign_in(family: *const c_char) -> *mut c_char {
+    string_to_c_str(catch_panic(|| {
+        let family = serde_json::from_value(serde_json::Value::String(c_str_to_string(family)?))?;
+        let serial = crate::api::registration_profiles::begin_sign_in(family)?;
+        Ok(success_response(serde_json::json!({ "device_serial": serial })))
+    }))
+}
+
 /// Generate OAuth authorization URL for Audible login
 ///
 /// # Arguments
@@ -217,6 +238,7 @@ pub extern "C" fn rust_generate_oauth_url(
 
         let response = serde_json::json!({
             "authorization_url": auth_url,
+            "redirect_uri": crate::api::auth::sign_in_redirect_uri(&locale, &device_serial)?,
             "pkce_verifier": pkce.verifier,
             "state": state.value,
             "device_serial": device_serial,
@@ -225,6 +247,28 @@ pub extern "C" fn rust_generate_oauth_url(
         Ok(success_response(response))
     });
 
+    string_to_c_str(response)
+}
+
+/// Sign-in cookies for the same default handset used by `rust_exchange_auth_code`, or null
+/// when the sign-in uses none (iPhone).
+///
+/// # Safety
+/// Pass null-terminated strings and free the returned JSON with `rust_free_string()`.
+#[no_mangle]
+pub extern "C" fn rust_sign_in_cookies(
+    locale_code: *const c_char,
+    device_serial: *const c_char,
+) -> *mut c_char {
+    let response = catch_panic(|| {
+        let code = c_str_to_string(locale_code)?;
+        let serial = c_str_to_string(device_serial)?;
+        let locale = crate::api::auth::Locale::from_country_code(&code)
+            .ok_or_else(|| crate::LibationError::InvalidInput("Invalid locale".into()))?;
+        let profile = crate::api::auth::DeviceProfile::default();
+        let cookies = crate::api::signin_cookies::build(&locale, &serial, &profile)?;
+        Ok(success_response(cookies))
+    });
     string_to_c_str(response)
 }
 
@@ -440,7 +484,7 @@ pub extern "C" fn rust_ensure_valid_token(
 
             let was_refreshed = original_expiry != new_expiry;
 
-            Ok(serde_json::json!({
+            Ok::<_, crate::LibationError>(serde_json::json!({
                 "account_json": updated_account_json,
                 "was_refreshed": was_refreshed,
                 "new_expiry": new_expiry.map(|e| e.to_rfc3339()),

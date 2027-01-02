@@ -93,6 +93,7 @@
 //! ```
 
 use crate::api::auth::{Account, Locale};
+use crate::api::registration_profiles::{RegistrationFamily, RegistrationProfile};
 use crate::error::{LibationError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
@@ -223,16 +224,8 @@ pub struct ClientConfig {
     pub enable_cookies: bool,
 }
 
-/// `x-device-type-id`: the *Android* device type (`A10KISP2GWF0E4`). This is **not** the
-/// device type LibriSync registers as: registration is the iPhone type `A2CZJZGLK2JJVM`
-/// (app 4.60, see api::auth). The header was added when we registered as Android and was
-/// never updated when registration moved to iPhone — the known inconsistency described in
-/// CLAUDE.md ("Known Audible inconsistency"). Licences were verified working in this state,
-/// so it is left alone rather than changed blind.
-const DEVICE_TYPE_ID: &str = "A10KISP2GWF0E4";
-
-/// `x-adp-sw`: the app build number the official client reports.
-const APP_BUILD_NUMBER: &str = "2090263407";
+/// The `x-adp-sw` value sent for iPhone registrations, as released up to v0.0.39.
+const IPHONE_ADP_SW: &str = "2090263407";
 
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -1213,10 +1206,23 @@ impl AudibleClient {
                 );
             }
 
-            // Device identity. We register as this device type and then, until now,
-            // never presented it on a single request.
-            headers.insert("x-device-type-id", HeaderValue::from_static(DEVICE_TYPE_ID));
-            headers.insert("x-adp-sw", HeaderValue::from_static(APP_BUILD_NUMBER));
+            // Device identity: the Android app's, for iPhone registrations too. They don't
+            // match it, but licences are known to be granted this way (v0.0.32 onwards), so
+            // it stays until the iPhone app's own headers have been tried live.
+            headers.insert(
+                "x-device-type-id",
+                HeaderValue::from_static(RegistrationFamily::Android.device_type()),
+            );
+            let app_build = match identity.registration_profile() {
+                RegistrationProfile::Android(app) => app.app_version,
+                RegistrationProfile::Iphone(_) => IPHONE_ADP_SW.to_string(),
+            };
+            headers.insert(
+                "x-adp-sw",
+                HeaderValue::from_str(&app_build).map_err(|e| {
+                    LibationError::InvalidInput(format!("Invalid app version: {}", e))
+                })?,
+            );
 
             // `session-id` ties the request to the Amazon session the account was
             // registered through. The official app sends it on every API call; we are
@@ -1765,6 +1771,7 @@ pub(crate) mod test_support {
                 store_authentication_cookie: String::new(),
                 locale: Locale::us(),
                 customer_info: CustomerInfo::default(),
+                registration: None,
             }),
             additional_marketplaces: Vec::new(),
         }
@@ -1950,6 +1957,26 @@ mod tests {
             matches!(&error, LibationError::HtmlResponse { status: 403, .. }),
             "{error:?}"
         );
+    }
+
+    // ----- Device headers -----
+
+    #[tokio::test]
+    async fn iphone_accounts_send_the_headers_licences_are_known_to_work_with() {
+        let (url, seen) = test_support::serve(|_| test_support::json(200, "{}")).await;
+        for device_type in ["A2CZJZGLK2JJVM", "A10KISP2GWF0E4"] {
+            let mut account = test_support::account("device-headers", "Atna|token", 3600);
+            account.identity.as_mut().unwrap().device_type = device_type.to_string();
+            let client = AudibleClient::new(account).unwrap().with_base_url(&url);
+            client.get::<serde_json::Value>("/1.0/library").await.unwrap();
+        }
+
+        let user_agent = crate::client_profiles::current().audible_api_user_agent;
+        for request in seen.lock().unwrap().iter() {
+            assert!(request.contains(&format!("user-agent: {user_agent}\r\n")), "{request}");
+            assert!(request.contains("x-device-type-id: A10KISP2GWF0E4\r\n"), "{request}");
+            assert!(request.contains("x-adp-sw: 2090263407\r\n"), "{request}");
+        }
     }
 
     // ----- Empty access token (AudibleApi da6f39f) -----

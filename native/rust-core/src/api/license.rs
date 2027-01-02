@@ -2207,6 +2207,7 @@ mod tests {
             store_authentication_cookie: String::new(),
             locale: Locale::us(),
             customer_info: CustomerInfo::default(),
+            registration: None,
         };
         let account = Account {
             account_id: "test".to_string(),

@@ -8,13 +8,25 @@
 //!
 //! **Scope is deliberately narrow:** identity *values* only (headers, plus the public
 //! API key a store's own app ships with), from an allowlist, each printable ASCII under
-//! a length cap. The file can never name a URL, a host, a
-//! device type or anything sent at Audible registration — so the worst a bad file can
-//! do is make requests fail, never send credentials somewhere. (Registration values are
-//! bound into each account at sign-in; changing them remotely would make requests
-//! disagree with the registration.) It is not signed: whoever can push to the repo can
-//! already publish a release the in-app updater installs, so a signature would guard
-//! nothing that the allowlist doesn't.
+//! a length cap. The file can never name a URL, a host, a domain or a device type, so
+//! the worst a bad file can do is make requests fail, never send credentials somewhere.
+//! It is not signed: whoever can push to the repo can already publish a release the
+//! in-app updater installs, so a signature would guard nothing that the allowlist doesn't.
+//!
+//! **Audible registration** (`audible_registration`) used to be off limits altogether,
+//! because a registration is fixed at sign-in and new values would make an existing
+//! account's requests disagree with it. Now each account stores the profile it registered
+//! with and its requests follow that (see [`crate::api::registration_profiles`]), so the
+//! file only affects sign-ins that haven't started. It may choose between the two
+//! compiled-in families (iPhone, Android), set the app and OS *version* values each
+//! registers with, and list profile ids whose accounts are asked to sign in again. What
+//! decides where credentials go and how they are bound (device types, domains, serial
+//! formats, the shape of the requests) stays in the code. The worst a bad section can do
+//! is get new sign-ins refused, or ask people to sign in when they needn't.
+//!
+//! That section stands alone: it has its own `format` number, and one that is unknown or
+//! invalid falls back to the compiled registration without rejecting the rest of the
+//! file. The file's `schema` stays 1, as released apps ignore the whole file otherwise.
 //!
 //! Precedence: the file's values apply only when its `issued` date is on or after
 //! [`COMPILED_ISSUED`], so an app update carrying newer strings is never overridden by
@@ -28,6 +40,7 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::registration_profiles::AudibleRegistration;
 use crate::storage::Database;
 use crate::{LibationError, Result};
 
@@ -39,7 +52,7 @@ pub const PROFILES_URL: &str =
 const SCHEMA: u32 = 1;
 
 /// The date the compiled defaults below were last checked against the stores.
-pub const COMPILED_ISSUED: &str = "2026-12-07";
+pub const COMPILED_ISSUED: &str = "2027-01-02";
 
 /// How often the app checks for a new file in normal use.
 pub const DAILY: chrono::Duration = chrono::Duration::hours(24);
@@ -65,7 +78,7 @@ pub struct ClientProfiles {
     pub librofm_user_agent: String,
     /// Libro.fm `X-LibroFm-AppVer`.
     pub librofm_app_version: String,
-    /// Audible API requests (`api/client.rs`).
+    /// Audible API requests (`api/client.rs`), whichever registration an account has.
     pub audible_api_user_agent: String,
     /// Audible content downloads (the CDN fetch of the licensed file).
     pub audible_download_user_agent: String,
@@ -76,6 +89,8 @@ pub struct ClientProfiles {
     pub audiobooksdotcom_api_key: String,
     /// Audiobooks.com `appVersion`, sent at sign-in.
     pub audiobooksdotcom_app_version: String,
+    /// What Audible sign-ins register as, and which registrations to replace.
+    pub audible_registration: AudibleRegistration,
 }
 
 impl ClientProfiles {
@@ -94,6 +109,7 @@ impl ClientProfiles {
             audiobooksdotcom_user_agent: "Audiobooks.com Android App".into(),
             audiobooksdotcom_api_key: "345c61ff334b5b699649c2c60bb85371".into(),
             audiobooksdotcom_app_version: "14.0.0".into(),
+            audible_registration: AudibleRegistration::compiled(),
         }
     }
 }
@@ -115,6 +131,9 @@ struct RemoteFile {
     audible: RemoteAudible,
     #[serde(default)]
     audiobooksdotcom: RemoteAudiobooksdotcom,
+    /// Read separately, so that nothing in it can fail the file.
+    #[serde(default)]
+    audible_registration: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -161,7 +180,8 @@ fn checked(field: &str, value: Option<String>, default: String) -> Result<String
 /// Parse and validate a published file, filling gaps from the compiled defaults.
 ///
 /// One bad value rejects the whole file: a half-applied file is harder to reason about
-/// than a rejected one, and a bad value means the file is wrong anyway.
+/// than a rejected one, and a bad value means the file is wrong anyway. The exception is
+/// `audible_registration`, which is used or ignored by itself (see the module docs).
 pub fn parse(body: &str) -> Result<ClientProfiles> {
     let file: RemoteFile = serde_json::from_str(body)
         .map_err(|e| LibationError::InvalidInput(format!("client profiles: {e}")))?;
@@ -179,6 +199,13 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
     })?;
 
     let d = ClientProfiles::compiled();
+    let audible_registration = match file.audible_registration {
+        Some(section) => AudibleRegistration::parse(&section).unwrap_or_else(|e| {
+            log::warn!("client profiles: audible_registration ignored: {e}");
+            d.audible_registration
+        }),
+        None => d.audible_registration,
+    };
     Ok(ClientProfiles {
         issued: file.issued,
         remote: true,
@@ -218,6 +245,7 @@ pub fn parse(body: &str) -> Result<ClientProfiles> {
             file.audiobooksdotcom.app_version,
             d.audiobooksdotcom_app_version,
         )?,
+        audible_registration,
     })
 }
 
@@ -354,6 +382,7 @@ async fn fetch() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::registration_profiles::RegistrationFamily;
 
     #[test]
     fn the_published_file_parses_and_matches_the_compiled_defaults() {
@@ -390,6 +419,35 @@ mod tests {
             .to_string();
             assert!(parse(&body).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn a_bad_registration_section_falls_back_alone() {
+        let parse_with = |section: serde_json::Value| {
+            parse(
+                &serde_json::json!({
+                    "schema": 1, "issued": "2099-01-01",
+                    "chirp": {"user_agent": "Chirp/android/9.9.9"},
+                    "audible_registration": section,
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        for bad in [
+            serde_json::json!({"format": 2, "anything": [1, 2]}),
+            serde_json::json!({"format": 1, "default_family": "windows"}),
+            serde_json::json!({"format": 1, "default_family": "android", "host": "x"}),
+            serde_json::json!("garbage"),
+            serde_json::json!(null),
+        ] {
+            let p = parse_with(bad);
+            assert_eq!(p.audible_registration, AudibleRegistration::compiled());
+            assert_eq!(p.chirp_user_agent, "Chirp/android/9.9.9", "the rest still applies");
+        }
+
+        let p = parse_with(serde_json::json!({"format": 1, "default_family": "android"}));
+        assert_eq!(p.audible_registration.default_family, RegistrationFamily::Android);
     }
 
     #[test]

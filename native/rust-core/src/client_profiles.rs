@@ -384,15 +384,63 @@ mod tests {
     use super::*;
     use crate::api::registration_profiles::RegistrationFamily;
 
+    // The app tolerates invalid registration settings by falling back to its defaults.
+    // Check the raw section here so that fallback can't hide a publishing mistake.
+    fn expected_published_profiles(body: &str) -> std::result::Result<ClientProfiles, String> {
+        let file: RemoteFile = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        let section = file.audible_registration.ok_or("missing audible_registration")?;
+        Ok(ClientProfiles {
+            issued: file.issued,
+            remote: true,
+            audible_registration: AudibleRegistration::parse(&section)?,
+            // Other store settings still track the compiled defaults.
+            ..ClientProfiles::compiled()
+        })
+    }
+
     #[test]
-    fn the_published_file_parses_and_matches_the_compiled_defaults() {
-        // The repo's copy must always be valid, and must not lag the compiled values.
+    fn the_published_file_applies_its_registration_settings_and_matches_other_defaults() {
         let body = include_str!("../../../client-profiles.json");
-        let mut published = parse(body).expect("client-profiles.json is valid");
+        let expected =
+            expected_published_profiles(body).expect("invalid published audible_registration");
+        let published = parse(body).expect("client-profiles.json is valid");
         assert!(published.issued.as_str() >= COMPILED_ISSUED, "file is older than the build");
-        published.issued = COMPILED_ISSUED.into();
-        published.remote = false;
-        assert_eq!(published, ClientProfiles::compiled(), "file and compiled defaults differ");
+        assert_eq!(published, expected);
+    }
+
+    #[test]
+    fn a_published_switch_to_android_can_retire_the_builtin_iphone_profile() {
+        let mut file = serde_json::json!({
+            "schema": 1, "issued": "2099-01-01",
+            "audible_registration": {
+                "format": 1, "default_family": "android",
+                "sign_in_again": [AudibleRegistration::compiled().iphone.id]
+            }
+        });
+        let body = file.to_string();
+        let expected = expected_published_profiles(&body).unwrap();
+        let options = expected.audible_registration.options();
+        assert_eq!(options.default_family, RegistrationFamily::Android);
+        assert_eq!(options.available, [RegistrationFamily::Android]);
+        assert_eq!(parse(&body).unwrap(), expected);
+
+        // Selecting the retired profile as the default would strand new sign-ins.
+        file["audible_registration"]["default_family"] = "iphone".into();
+        assert!(expected_published_profiles(&file.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_publication_must_not_rely_on_the_apps_registration_fallback() {
+        for body in [
+            r#"{"schema":1,"issued":"2099-01-01"}"#,
+            r#"{"schema":1,"issued":"2099-01-01","audible_registration":null}"#,
+            r#"{"schema":1,"issued":"2099-01-01","audible_registration":{
+                "format":1,"default_family":"andriod"
+            }}"#,
+        ] {
+            assert!(expected_published_profiles(body).is_err(), "accepted {body}");
+            assert_eq!(parse(body).unwrap().audible_registration, AudibleRegistration::compiled());
+        }
     }
 
     #[test]

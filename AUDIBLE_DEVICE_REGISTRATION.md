@@ -49,6 +49,11 @@ continue to use it.
 - Update `issued` when publishing changes. If the built-in profiles change, also update
   `COMPILED_ISSUED` in [client_profiles.rs](native/rust-core/src/client_profiles.rs).
 
+Before publishing, run `cargo test --locked --lib client_profiles::tests` from
+`native/rust-core`. The test checks the registration section directly, so a typo
+fails the check even when the app could fall back to its built-in settings. The
+published default, versions and list of retired profiles may differ from the build.
+
 The registration section cannot change hosts, device types, serial formats or request
 layouts. An unsupported or invalid section falls back to the built-in profiles and
 leaves the other stores' settings usable. See

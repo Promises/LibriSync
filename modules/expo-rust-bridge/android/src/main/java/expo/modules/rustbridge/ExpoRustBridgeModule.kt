@@ -18,6 +18,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.webkit.CookieManager
 import androidx.documentfile.provider.DocumentFile
 import android.app.Activity
 import android.content.Intent
@@ -56,15 +57,51 @@ class ExpoRustBridgeModule : Module() {
      * Generate an OAuth authorization URL for Audible login.
      *
      * @param localeCode The Audible locale (e.g., "us", "uk", "de")
-     * @param deviceSerial The device serial number (32 hex characters)
+     * @param deviceSerial The serial of a sign-in already started, or empty to start one.
+     * @param family Optional choice of "iphone" or "android" for a new sign-in.
      * @return Map with success flag and either data (url, pkce, state) or error message
      */
-    Function("generateOAuthUrl") { localeCode: String, deviceSerial: String ->
+    Function("generateOAuthUrl") { localeCode: String, deviceSerial: String, family: String? ->
       val params = JSONObject().apply {
         put("locale_code", localeCode)
         put("device_serial", deviceSerial)
+        put("family", family)
       }
       parseJsonResponse(nativeGenerateOAuthUrl(params.toString()))
+    }
+
+    Function("getAudibleRegistrationOptions") {
+      parseJsonResponse(nativeAudibleRegistrationOptions())
+    }
+
+    /** What an account with this stored identity is registered as, and whether to sign in again. */
+    Function("getAudibleRegistrationStatus") { identityJson: String ->
+      parseJsonResponse(nativeAudibleRegistrationStatus(identityJson))
+    }
+
+    /**
+     * Install the sign-in cookies, if the sign-in uses any (Android registrations do, iPhone
+     * ones don't), after the WebView has cleared the last account.
+     * Keep the values in native code. The JS caller only needs to know when to navigate.
+     */
+    AsyncFunction("prepareSignIn") { localeCode: String, deviceSerial: String ->
+      try {
+        val params = JSONObject().apply {
+          put("locale_code", localeCode)
+          put("device_serial", deviceSerial)
+          put("device_profile", deviceProfile())
+        }
+        val response = JSONObject(nativeSignInCookies(params.toString()))
+        if (response.getBoolean("success")) {
+          response.optJSONObject("data")?.let { installSignInCookies(it) }
+          mapOf("success" to true, "data" to true)
+        } else {
+          mapOf("success" to false, "error" to response.getString("error"))
+        }
+      } catch (_: Exception) {
+        // A WebView or JSON exception could contain the cookie value.
+        mapOf("success" to false, "error" to "Could not prepare the Audible sign-in page.")
+      }
     }
 
     /**
@@ -96,8 +133,6 @@ class ExpoRustBridgeModule : Module() {
           put("authorization_code", authCode)
           put("device_serial", deviceSerial)
           put("pkce_verifier", pkceVerifier)
-          // Register as the handset we are actually running on. Desktop clients have to
-          // invent a device here and all of them invent an emulator; we do not have to.
           put("device_profile", deviceProfile())
         }
         val result = nativeExchangeAuthCode(params.toString())
@@ -108,6 +143,12 @@ class ExpoRustBridgeModule : Module() {
           "error" to "Exchange auth code error: ${e.message}"
         )
       }
+    }
+
+    // The account's saved registration tells Rust which app version to refresh as.
+    // Keep the three-argument call below for callers with only a serial.
+    AsyncFunction("refreshAccountToken") { paramsJson: String ->
+      parseJsonResponse(nativeRefreshAccessToken(paramsJson))
     }
 
     /**
@@ -3129,32 +3170,42 @@ class ExpoRustBridgeModule : Module() {
     }
   }
 
-  // ============================================================================
-  // COMPANION OBJECT
-  // ============================================================================
+  // Called on the Expo async queue. Use the synchronous setCookie overload so
+  // navigation cannot get ahead of the writes. No flush to persistent storage.
+  private fun installSignInCookies(cookies: JSONObject) {
+    val domain = cookies.getString("domain")
+    val url = "https://www.$domain/ap/signin"
+    val manager = CookieManager.getInstance()
+    manager.setAcceptCookie(true)
+    val frc = "frc=${cookies.getString("frc")}"
+    val mapMd = "map-md=${cookies.getString("map_md")}"
+    val sid = "sid=${cookies.getString("sid")}"
+    manager.setCookie(url, "$frc; Domain=.$domain; Path=/ap; Secure")
+    manager.setCookie(url, "$mapMd; Domain=.$domain; Path=/ap; Secure")
+    manager.setCookie(url, "$sid; Domain=.$domain; Path=/; Secure")
 
-  /**
-   * Real values from [android.os.Build] for device registration.
-   *
-   * Every third-party Audible client registers as an Android emulator with a stale app
-   * build; since 2026-09-02 they are all being denied download licences while the
-   * official app is served. Reporting the truth costs nothing and removes us from that
-   * shared fingerprint.
-   */
+    // The synchronous overload has no return value. Fail before opening Amazon
+    // if the WebView rejected a cookie or still holds another device's values.
+    val installed = manager.getCookie(url).orEmpty().split(';').map { it.trim() }
+    check(installed.containsAll(listOf(frc, mapMd, sid)))
+  }
+
+  /** Both cookie preparation and registration use this handset with Rust's app versions. */
   private fun deviceProfile(): JSONObject = JSONObject().apply {
     put("manufacturer", android.os.Build.MANUFACTURER)
     put("model", android.os.Build.MODEL)
     put("product", android.os.Build.PRODUCT)
     put("os_version", android.os.Build.FINGERPRINT)
     put("os_version_number", android.os.Build.VERSION.SDK_INT.toString())
-    // Audible app version we mirror. Bump alongside the client identity in client.rs.
-    put("app_version", "2090263407")
-    put("software_version", "130050002")
   }
 
   /** `app_settings/import_plus_titles`: off only when stored as false; unset is on. */
   private fun importPlusTitlesSetting(prefs: android.content.SharedPreferences): Boolean =
     AppSettingValues.importPlusTitles(prefs.all[AppSettingValues.IMPORT_PLUS_TITLES])
+
+  // ============================================================================
+  // COMPANION OBJECT
+  // ============================================================================
 
   companion object {
     /** Request code for `pickDirectoryNative`'s ACTION_OPEN_DOCUMENT_TREE. */
@@ -3172,9 +3223,11 @@ class ExpoRustBridgeModule : Module() {
       }
     }
 
-    // All native methods accept a single JSON string parameter
     // Made static so DownloadService can access them
     @JvmStatic external fun nativeGenerateOAuthUrl(paramsJson: String): String
+    @JvmStatic external fun nativeAudibleRegistrationOptions(): String
+    @JvmStatic external fun nativeAudibleRegistrationStatus(paramsJson: String): String
+    @JvmStatic external fun nativeSignInCookies(paramsJson: String): String
     @JvmStatic external fun nativeParseOAuthCallback(paramsJson: String): String
     @JvmStatic external fun nativeExchangeAuthCode(paramsJson: String): String
     @JvmStatic external fun nativeRefreshAccessToken(paramsJson: String): String

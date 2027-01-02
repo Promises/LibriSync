@@ -34,8 +34,10 @@ pub mod library;
 pub mod content;
 pub mod license;
 pub mod registration;
+pub mod registration_profiles;
 pub mod customer;
 pub mod signing;
+pub mod signin_cookies;
 pub mod device_code;
 pub mod marketplaces;
 

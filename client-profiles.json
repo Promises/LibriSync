@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "issued": "2026-12-07",
+  "issued": "2027-01-02",
   "chirp": {
     "user_agent": "Chirp/android/5.23.2"
   },
@@ -16,5 +16,24 @@
     "user_agent": "Audiobooks.com Android App",
     "api_key": "345c61ff334b5b699649c2c60bb85371",
     "app_version": "14.0.0"
+  },
+  "audible_registration": {
+    "format": 1,
+    "default_family": "iphone",
+    "profiles": {
+      "iphone": {
+        "id": "iphone-4.60",
+        "app_version": "4.60",
+        "os_version": "26.2",
+        "software_version": "46000856"
+      },
+      "android": {
+        "id": "android-26.34.07",
+        "app_version": "2090263407",
+        "app_version_name": "26.34.07",
+        "software_version": "130050002"
+      }
+    },
+    "sign_in_again": ["android-serial32", "iphone-3.56.2"]
   }
 }

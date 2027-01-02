@@ -23,6 +23,10 @@ Sign in to Audible, Libro.fm and Chirp, with several accounts per store if you l
 book lands in one library with cover art, series, narrators and length, and you can filter by
 store or account. Audible podcasts are included.
 
+Choose **iPhone** (the default) or **Android** when signing in to Audible. Each account
+keeps its own [device registration](AUDIBLE_DEVICE_REGISTRATION.md). To switch one,
+open it under **Accounts** and choose **Sign In Again**.
+
 **Browse & download free audiobooks**
 Discover thousands of free public domain audiobooks from LibriVox. No account needed:
 search by title or author and download straight to your device.

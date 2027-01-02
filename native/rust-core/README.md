@@ -62,11 +62,16 @@ Uses C FFI to expose Rust functions to Swift/Objective-C:
 All functions are available on both platforms with identical JSON APIs:
 
 ### Authentication
-- `generateOAuthUrl` - Generate OAuth authorization URL with PKCE
-- `parseOAuthCallback` - Extract authorization code from callback URL
-- `exchangeAuthCode` - Exchange auth code for access/refresh tokens
-- `refreshAccessToken` - Refresh expired access token
+- `generateOAuthUrl` - Generate a URL, PKCE verifier and device serial
+- `nativeSignInCookies` / `rust_sign_in_cookies` - Get the sign-in cookies for the selected store and serial, null for an iPhone sign-in. On Android, Expo's `prepareSignIn` installs them in the WebView.
+- `parseOAuthCallback` - Extract the authorization code from the store's Audible redirect
+- `exchangeAuthCode` - Register the device and return its tokens and identity
+- `refreshAccountToken` / `rust_refresh_account_token` - Refresh with the stored registration
+- `refreshAccessToken` - Refresh when only the serial is known
 - `getActivationBytes` - Get DRM activation bytes
+
+See [Audible device registration](../../AUDIBLE_DEVICE_REGISTRATION.md) for the
+order of operations, the device-code flow and instructions for older accounts.
 
 ### Library Management
 - `initDatabase` - Initialize SQLite database

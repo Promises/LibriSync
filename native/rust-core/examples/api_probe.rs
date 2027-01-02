@@ -18,11 +18,13 @@
 //! fingerprinting the client stack rather than the credentials, those would diverge.
 
 use rust_core::api::auth::{
-    exchange_authorization_code_as, generate_authorization_url, Account, AccessToken,
-    DeviceProfile, Identity, Locale, OAuthState, PkceChallenge,
+    exchange_authorization_code_as, generate_authorization_url, Account, DeviceProfile, Locale,
+    OAuthState, PkceChallenge,
 };
+use rust_core::api::registration_profiles::{begin_sign_in, RegistrationFamily};
 use rust_core::api::client::AudibleClient;
 use rust_core::api::content::{DownloadQuality, DrmType};
+use rust_core::api::device_code::account_from_registration;
 use rust_core::api::license::{request_codecs, LicenseRequest, SupportedMediaFeatures};
 use serde_json::Value;
 
@@ -67,24 +69,20 @@ fn redact(text: &str) -> String {
 
 /// Register a new device against a real Amazon login, with a chosen device profile.
 ///
-/// This is the controlled experiment for the 2026-09 licence denials: register twice,
-/// varying only what the device claims to be, and compare licence outcomes. Every
-/// third-party client currently registers as an Android emulator on a year-old app
-/// build, and every third-party client is currently denied.
+/// Compare a handset registration with the legacy emulator profile used in
+/// the September 2026 tests. Both use the shared Android sign-in flow.
 ///
 /// Each run registers a real device on the account — deregister spares at
 /// audible.com → Account Details → Registered Devices.
 async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let profile = match profile_name {
-        // What we and Libation have always claimed: an emulator, stale app build.
+        // Explicitly selected legacy emulator profile for comparison.
         "emulator" => DeviceProfile {
             manufacturer: "Google".into(),
             model: "sdk_gphone64_x86_64".into(),
             product: "sdk_phone64_x86_64".into(),
             os_version: "google/sdk_gphone64_x86_64/emu64xa:14/UPB5.230623.003/10615560:userdebug/dev-keys".into(),
             os_version_number: "34".into(),
-            app_version: "2090253826".into(),
-            software_version: "130050002".into(),
         },
         // A real handset on the current app build.
         "real" => DeviceProfile::default(),
@@ -148,28 +146,14 @@ async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std:
                 method: "S256".to_string(),
             };
 
-            println!("→ POST /auth/register  [profile: {profile_name}, serial {}…]", &serial[..8]);
+            println!("→ POST /auth/register  [profile: {profile_name}]");
             let registration =
                 exchange_authorization_code_as(&locale, &code, serial, &pkce, &profile).await?;
 
-            let expires_at = chrono::Utc::now()
-                + chrono::Duration::seconds(registration.bearer.expires_in.parse().unwrap_or(3600));
-            let identity = Identity::new(
-                AccessToken { token: registration.bearer.access_token.clone(), expires_at },
-                registration.bearer.refresh_token.clone(),
-                registration.mac_dms.device_private_key.clone(),
-                registration.mac_dms.adp_token.clone(),
-                locale.clone(),
-            );
-
-            let account = Account {
-                account_id: format!("probe-{profile_name}"),
-                account_name: format!("probe ({profile_name})"),
-                library_scan: true,
-                decrypt_key: String::new(),
-                identity: Some(identity),
-                additional_marketplaces: Vec::new(),
-            };
+            // Keep the registered device identity, including its serial and cookies.
+            let mut account = account_from_registration(&registration, &locale, serial);
+            account.account_id = format!("probe-{profile_name}");
+            account.account_name = format!("probe ({profile_name})");
 
             std::fs::write(out_path, serde_json::to_string_pretty(&account)?)?;
             std::fs::remove_file(&state_path).ok();
@@ -181,9 +165,8 @@ async fn register(profile_name: &str, out_path: &str) -> Result<(), Box<dyn std:
         // Step 1: mint the URL and remember what the exchange will need.
         None => {
             let locale = Locale::us();
-            let serial: String = (0..16)
-                .map(|_| format!("{:02X}", rand::random::<u8>()))
-                .collect();
+            // The profiles here are Android handsets, so register as Android.
+            let serial = begin_sign_in(RegistrationFamily::Android)?;
             let pkce = PkceChallenge::generate()?;
             let state = OAuthState::generate();
             let url = generate_authorization_url(&locale, &serial, &pkce, &state)?;

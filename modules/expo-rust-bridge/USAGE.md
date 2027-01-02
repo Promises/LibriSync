@@ -39,7 +39,9 @@ import ExpoRustBridge from '../modules/expo-rust-bridge';
 // Or use named imports for helper functions
 import {
   initiateOAuth,
+  prepareSignIn,
   completeOAuthFlow,
+  audibleAccountFromRegistration,
   unwrapResult,
   RustBridgeError
 } from '../modules/expo-rust-bridge';
@@ -48,7 +50,7 @@ import {
 import type {
   Account,
   Book,
-  TokenResponse,
+  RegistrationResponse,
   SyncStats
 } from '../modules/expo-rust-bridge';
 ```
@@ -82,76 +84,55 @@ function getSupportedLocales() {
 }
 ```
 
-### Step 2: Initiate OAuth Flow
+### Step 2: Prepare the WebView
+
+Use `getAudibleRegistrationOptions()` to list the available families and preselect
+`default_family`. Calling `initiateOAuth(localeCode)` uses that default directly.
+On older native builds the options are null. Hide the picker and omit the choice.
+
+Start with an incognito WebView displaying a blank local page. Android clears
+cookies when the WebView mounts. On the first `onLoad`, generate the
+registration serial, then wait for the native module to install the sign-in
+cookies before navigating the same WebView to `flow.url`.
 
 ```typescript
-import { initiateOAuth } from '../modules/expo-rust-bridge';
+import { initiateOAuth, prepareSignIn } from '../modules/expo-rust-bridge';
 
-async function startLogin(localeCode: string) {
-  try {
-    // Generate OAuth URL with PKCE
-    const flowData = initiateOAuth(localeCode);
-
-    // Store these values for later use
-    const { url, pkceVerifier, state, deviceSerial } = flowData;
-
-    // Store in state or async storage
-    await AsyncStorage.setItem('oauth_pkce_verifier', pkceVerifier);
-    await AsyncStorage.setItem('oauth_device_serial', deviceSerial);
-    await AsyncStorage.setItem('oauth_state', state);
-
-    // Open OAuth URL in WebView
-    return url;
-  } catch (error) {
-    if (error instanceof RustBridgeError) {
-      console.error('OAuth initiation failed:', error.rustError);
-    }
-    throw error;
-  }
+async function startLogin(localeCode: string, family?: 'iphone' | 'android') {
+  const flow = initiateOAuth(localeCode, family ? { family } : undefined);
+  await prepareSignIn(localeCode, flow.deviceSerial);
+  return flow;
 }
 ```
 
-### Step 3: Handle OAuth Callback
+Keep the flow in memory for this sign-in only. Starting over generates a new
+serial and PKCE verifier.
+
+### Step 3: Handle the Audible redirect
+
+Handle the selected store’s HTTPS callback once. Pass the same locale, serial and
+verifier to the exchange. The response contains the registered device identity,
+tokens and cookies. Keep these together when saving the account.
 
 ```typescript
-import { completeOAuthFlow } from '../modules/expo-rust-bridge';
+import {
+  audibleAccountFromRegistration,
+  completeOAuthFlow,
+  isAudibleSignInCallback,
+} from '../modules/expo-rust-bridge';
+import type { Locale, OAuthFlowData } from '../modules/expo-rust-bridge';
 
-async function handleOAuthCallback(callbackUrl: string, localeCode: string) {
-  try {
-    // Retrieve stored values
-    const pkceVerifier = await AsyncStorage.getItem('oauth_pkce_verifier');
-    const deviceSerial = await AsyncStorage.getItem('oauth_device_serial');
-
-    if (!pkceVerifier || !deviceSerial) {
-      throw new Error('OAuth flow state not found');
-    }
-
-    // Complete the flow
-    const tokens = await completeOAuthFlow(
-      callbackUrl,
-      localeCode,
-      deviceSerial,
-      pkceVerifier
-    );
-
-    // Store tokens securely
-    await AsyncStorage.setItem('access_token', tokens.access_token);
-    await AsyncStorage.setItem('refresh_token', tokens.refresh_token);
-
-    // Clean up temporary OAuth data
-    await AsyncStorage.multiRemove([
-      'oauth_pkce_verifier',
-      'oauth_device_serial',
-      'oauth_state'
-    ]);
-
-    return tokens;
-  } catch (error) {
-    if (error instanceof RustBridgeError) {
-      console.error('OAuth completion failed:', error.rustError);
-    }
-    throw error;
+async function finishLogin(url: string, locale: Locale, flow: OAuthFlowData) {
+  if (!isAudibleSignInCallback(url, flow.redirectUri)) {
+    throw new Error('Unexpected Audible redirect');
   }
+  const registration = await completeOAuthFlow(
+    url,
+    locale.country_code,
+    flow.deviceSerial,
+    flow.pkceVerifier,
+  );
+  return audibleAccountFromRegistration(registration, locale);
 }
 ```
 
@@ -181,22 +162,20 @@ async function fetchActivationBytes(account: Account) {
 ### Step 5: Refresh Tokens
 
 ```typescript
-import { refreshToken } from '../modules/expo-rust-bridge';
+import { refreshToken, RustBridgeError } from '../modules/expo-rust-bridge';
 import type { Account } from '../modules/expo-rust-bridge';
 
 async function refreshAccountTokens(account: Account) {
   try {
     const newTokens = await refreshToken(account);
 
-    // Update account with new tokens
+    // Keep the original registration alongside the new tokens.
     if (account.identity) {
-      account.identity.access_token = newTokens.access_token;
+      account.identity.access_token = {
+        token: newTokens.access_token,
+        expires_at: new Date(Date.now() + newTokens.expires_in * 1000).toISOString(),
+      };
       account.identity.refresh_token = newTokens.refresh_token;
-
-      // Calculate new expiration time
-      const expiresAt = new Date();
-      expiresAt.setSeconds(expiresAt.getSeconds() + newTokens.expires_in);
-      account.identity.expires_at = expiresAt.toISOString();
     }
 
     return account;
@@ -471,50 +450,15 @@ interface RustResponse<T> {
   error?: string;
 }
 
-// OAuth types
-interface OAuthUrlData {
-  url: string;
-  pkce_verifier: string;
-  state: string;
-  device_serial: string;
-}
-
-interface OAuthFlowData {
-  url: string;
-  pkceVerifier: string;
-  state: string;
-  deviceSerial: string;
-}
-
-interface TokenResponse {
-  access_token: string;
-  refresh_token: string;
-  expires_in: number;
-  token_type: string;
-}
-
-interface Locale {
-  country_code: string;
-  name: string;
-  domain: string;
-}
-
-// Account types
-interface Account {
-  account_id: string;
-  account_name?: string;
-  decrypt_key?: string;
-  locale: Locale;
-  identity?: Identity;
-}
-
-interface Identity {
-  access_token: string;
-  refresh_token: string;
-  expires_at: string; // ISO 8601 timestamp
-  device_serial: string;
-  device_type: string;
-}
+// Import the current registration and account shapes from the bridge.
+import type {
+  Account,
+  Identity,
+  Locale,
+  OAuthFlowData,
+  OAuthUrlData,
+  RegistrationResponse,
+} from '../modules/expo-rust-bridge';
 
 // Book types
 interface Book {
@@ -567,78 +511,10 @@ interface DownloadProgress {
 
 ### Full Authentication Flow
 
-```typescript
-import { useState } from 'react';
-import {
-  initiateOAuth,
-  completeOAuthFlow,
-  getActivationBytes,
-  RustBridgeError
-} from '../modules/expo-rust-bridge';
-import type { Account, Locale, TokenResponse } from '../modules/expo-rust-bridge';
-
-export function useAuthentication() {
-  const [oauthData, setOauthData] = useState<any>(null);
-
-  async function startAuth(locale: Locale) {
-    try {
-      const flowData = initiateOAuth(locale.country_code);
-      setOauthData({ flowData, locale });
-      return flowData.url;
-    } catch (error) {
-      if (error instanceof RustBridgeError) {
-        console.error('Auth start failed:', error.rustError);
-      }
-      throw error;
-    }
-  }
-
-  async function completeAuth(callbackUrl: string): Promise<Account> {
-    if (!oauthData) {
-      throw new Error('No OAuth flow in progress');
-    }
-
-    try {
-      const { flowData, locale } = oauthData;
-
-      // Get tokens
-      const tokens = await completeOAuthFlow(
-        callbackUrl,
-        locale.country_code,
-        flowData.deviceSerial,
-        flowData.pkceVerifier
-      );
-
-      // Create account object
-      const account: Account = {
-        account_id: 'user-id', // Get from API
-        locale: locale,
-        identity: {
-          access_token: tokens.access_token,
-          refresh_token: tokens.refresh_token,
-          expires_at: new Date(Date.now() + tokens.expires_in * 1000).toISOString(),
-          device_serial: flowData.deviceSerial,
-          device_type: 'A2CZJZGLK2JJVM', // Kindle device type
-        },
-      };
-
-      // Get activation bytes
-      const activationBytes = await getActivationBytes(account);
-      account.decrypt_key = activationBytes;
-
-      setOauthData(null);
-      return account;
-    } catch (error) {
-      if (error instanceof RustBridgeError) {
-        console.error('Auth completion failed:', error.rustError);
-      }
-      throw error;
-    }
-  }
-
-  return { startAuth, completeAuth };
-}
-```
+[LoginScreen](../../src/screens/LoginScreen.tsx) shows WebView preparation,
+marketplace selection, redirect handling and cancellation. For the sign-in
+profile and re-registration steps, see
+[Audible device registration](../../AUDIBLE_DEVICE_REGISTRATION.md).
 
 ### Library Management Component
 

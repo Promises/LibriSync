@@ -7,6 +7,9 @@
 
 import ExpoRustBridge, {
   initiateOAuth,
+  prepareSignIn,
+  isAudibleSignInCallback,
+  audibleAccountFromRegistration,
   completeOAuthFlow,
   refreshToken,
   getActivationBytes,
@@ -53,7 +56,7 @@ export function testBridgeConnection(): void {
 
 export class AuthenticationManager {
   private oauthFlowData: OAuthFlowData | null = null;
-  private currentLocale: string | null = null;
+  private currentLocale: Locale | null = null;
 
   /**
    * Step 1: Get available locales and display to user
@@ -65,18 +68,19 @@ export class AuthenticationManager {
   }
 
   /**
-   * Step 2: Start OAuth flow with selected locale
+   * Step 2: Start OAuth from the blank incognito WebView’s first onLoad
    */
-  startOAuthFlow(localeCode: string): string {
+  async startOAuthFlow(localeCode: string): Promise<string> {
+    this.oauthFlowData = null;
+    this.currentLocale = null;
     try {
-      this.currentLocale = localeCode;
-      this.oauthFlowData = initiateOAuth(localeCode);
-
-      console.log('OAuth URL generated:', this.oauthFlowData.url);
-      console.log('Device serial:', this.oauthFlowData.deviceSerial);
-
-      // Return URL to open in WebView
-      return this.oauthFlowData.url;
+      const locale = this.getAvailableLocales().find(l => l.country_code === localeCode);
+      if (!locale) throw new Error('Unknown Audible marketplace');
+      const flow = initiateOAuth(localeCode);
+      await prepareSignIn(localeCode, flow.deviceSerial);
+      this.currentLocale = locale;
+      this.oauthFlowData = flow;
+      return flow.url;
     } catch (error) {
       if (error instanceof RustBridgeError) {
         console.error('Failed to start OAuth:', error.rustError);
@@ -93,16 +97,19 @@ export class AuthenticationManager {
       throw new Error('OAuth flow not initiated');
     }
 
+    if (!isAudibleSignInCallback(callbackUrl, this.oauthFlowData.redirectUri)) {
+      throw new Error('Unexpected Audible redirect');
+    }
+
     try {
       const tokens = await completeOAuthFlow(
         callbackUrl,
-        this.currentLocale,
+        this.currentLocale.country_code,
         this.oauthFlowData.deviceSerial,
         this.oauthFlowData.pkceVerifier
       );
 
       console.log('Authentication successful');
-      console.log('Access token:', tokens.bearer.access_token.substring(0, 20) + '...');
       console.log('Expires in:', tokens.bearer.expires_in, 'seconds');
 
       return tokens;
@@ -161,7 +168,7 @@ export class AuthenticationManager {
 
 export async function completeAuthenticationExample(
   localeCode: string,
-  callbackUrl: string
+  navigateAndWaitForCallback: (url: string) => Promise<string>
 ): Promise<Account> {
   const authManager = new AuthenticationManager();
 
@@ -170,9 +177,9 @@ export async function completeAuthenticationExample(
     const locales = authManager.getAvailableLocales();
     console.log('Available locales:', locales.map(l => l.country_code).join(', '));
 
-    // Start OAuth flow
-    const oauthUrl = authManager.startOAuthFlow(localeCode);
-    console.log('Open this URL in WebView:', oauthUrl);
+    // Start with an already mounted blank WebView, then navigate that same view.
+    const oauthUrl = await authManager.startOAuthFlow(localeCode);
+    const callbackUrl = await navigateAndWaitForCallback(oauthUrl);
 
     // After user completes OAuth in WebView, handle callback
     const tokens = await authManager.completeOAuthFlow(callbackUrl);
@@ -183,36 +190,7 @@ export async function completeAuthenticationExample(
       throw new Error('Locale not found');
     }
 
-    // Create account object
-    const account: Account = {
-      account_id: 'unique-account-id',
-      account_name: 'My Audible Account',
-      locale: locale,
-      identity: {
-        access_token: {
-          token: tokens.bearer.access_token,
-          expires_at: new Date(Date.now() + parseInt(tokens.bearer.expires_in) * 1000).toISOString(),
-        },
-        refresh_token: tokens.bearer.refresh_token,
-        device_private_key: tokens.mac_dms.device_private_key,
-        adp_token: tokens.mac_dms.adp_token,
-        cookies: {},
-        device_serial_number: tokens.device_info.device_serial_number,
-        device_type: tokens.device_info.device_type,
-        device_name: tokens.device_info.device_name,
-        amazon_account_id: tokens.customer_info.user_id,
-        store_authentication_cookie: tokens.store_authentication_cookie.cookie,
-        locale: locale,
-        customer_info: tokens.customer_info,
-      },
-    };
-
-    // Get activation bytes for DRM removal
-    const activationBytes = await authManager.getActivationBytes(account);
-    account.decrypt_key = activationBytes;
-
-    console.log('Authentication complete!');
-    return account;
+    return audibleAccountFromRegistration(tokens, locale);
   } catch (error) {
     if (error instanceof RustBridgeError) {
       console.error('Authentication failed:', error.rustError);
@@ -395,7 +373,7 @@ export function mapRustError(error: unknown): string {
 
 export async function completeWorkflowExample(
   localeCode: string,
-  callbackUrl: string,
+  navigateAndWaitForCallback: (url: string) => Promise<string>,
   dbPath: string
 ): Promise<void> {
   console.log('=== Starting Complete Workflow ===');
@@ -403,7 +381,7 @@ export async function completeWorkflowExample(
   try {
     // Step 1: Authenticate
     console.log('\n1. Authenticating...');
-    const account = await completeAuthenticationExample(localeCode, callbackUrl);
+    const account = await completeAuthenticationExample(localeCode, navigateAndWaitForCallback);
 
     // Step 2: Initialize database
     console.log('\n2. Initializing database...');

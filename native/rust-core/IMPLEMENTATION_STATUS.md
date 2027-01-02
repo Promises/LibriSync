@@ -311,13 +311,13 @@ regex = "1.11"
 - Full registration response captured with all tokens ✅
 
 **Key Implementation Details:**
-- Device type: `A10KISP2GWF0E4` (Android)
+- Device types include `A2CZJZGLK2JJVM` (iPhone) and `A10KISP2GWF0E4` (Android).
 - client_id format: lowercase hex-encoded `SERIAL#DEVICETYPE`
 - Registration endpoint: `POST https://api.amazon.com/auth/register`
 - Complete registration data extracted (adp_token, device_private_key, cookies, etc.)
 
-**Test Fixture Saved:**
-- `test_fixtures/registration_response.json` - Complete real registration response
+**Test fixture**
+- `test_fixtures/registration_response.json` contains a sample registration response.
 
 ### 2. Library Sync Integration
 **Status:** ✅ **FULLY FUNCTIONAL** with Real Audible API
@@ -371,32 +371,9 @@ $ cargo run --example fetch_my_books
 ═══════════════════════════════════════════════════════════
 ```
 
-**Integration Example:**
-```typescript
-import { WebView } from 'react-native-webview';
-
-// 1. OAuth Authentication
-const authUrl = await RustBridge.generateAuthUrl();
-<WebView
-  source={{ uri: authUrl }}
-  onNavigationStateChange={async (navState) => {
-    if (navState.url.includes('/ap/maplanding')) {
-      const code = await RustBridge.parseCallback(navState.url);
-      const tokens = await RustBridge.exchangeCode(code);
-      // Store tokens securely
-    }
-  }}
-/>
-
-// 2. Fetch Library (with automatic token refresh)
-const library = await RustBridge.fetchLibrary({
-  numberOfResultsPerPage: 50,
-  pageNumber: 1,
-  sortBy: 'purchase_date'
-});
-
-// library contains: titles, authors, narrators, series, ratings, etc.
-```
+For the current WebView integration, see
+[LoginScreen](../../src/screens/LoginScreen.tsx) and the
+[Expo bridge guide](../../modules/expo-rust-bridge/USAGE.md#authentication-flow).
 
 ### 2. AAX Decryption
 **Status:** Implemented, needs actual AAX files for testing
@@ -434,16 +411,12 @@ decrypter.decrypt_file("audiobook.aax", "audiobook.m4b").await?;
 
 ## 📋 Implementation Notes
 
-### OAuth Flow Discovery
-Through iterative testing and comparing with Libation, we discovered:
+### Audible sign-in
 
-1. **Device Type:** Must be `A10KISP2GWF0E4` (Libation's device type)
-2. **Device Serial:** 32 hex characters (16 random bytes)
-3. **No State Parameter:** Amazon's flow uses OpenID nonce instead
-4. **WebView Required:** Browser context doesn't receive OAuth code
-5. **Redirect URI:** `https://www.amazon.com/ap/maplanding`
-6. **Namespace Declarations:** Critical `openid.ns.oa2` and `openid.ns.pape`
-7. **Marketplace IDs:** Region-specific (e.g., `AF2M0KC94RCEA` for US)
+Each registration uses a new serial, in the format of its [profile](../../AUDIBLE_DEVICE_REGISTRATION.md), and PKCE.
+The marketplace and device family determine the login and callback hosts.
+See [Audible device registration](../../AUDIBLE_DEVICE_REGISTRATION.md) for
+the device profile, cookie setup and regression checks.
 
 ### C# → Rust Mapping
 All code includes detailed references to Libation C# source:

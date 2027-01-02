@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import * as SecureStore from 'expo-secure-store';
-import type { StoreProviderId } from '../../modules/expo-rust-bridge';
+import { getDatabasePath } from '../utils/appPaths';
+import { refreshClientProfiles, type StoreProviderId } from '../../modules/expo-rust-bridge';
 
 const PROVIDERS_KEY = 'enabled_providers';
 
@@ -12,6 +13,8 @@ export type EnabledProviders = Record<StoreProviderId, boolean>;
 
 interface ProvidersContextValue {
   providers: EnabledProviders;
+  /** Rust has finished checking the stored and published client profiles for this launch. */
+  profilesChecked: boolean;
   setProvider: (provider: StoreProviderId, enabled: boolean) => void;
 }
 
@@ -25,11 +28,26 @@ const defaultProviders: EnabledProviders = {
 
 const ProvidersContext = createContext<ProvidersContextValue>({
   providers: defaultProviders,
+  profilesChecked: false,
   setProvider: () => {},
 });
 
 export function ProvidersProvider({ children }: { children: React.ReactNode }) {
   const [providers, setProviders] = useState<EnabledProviders>(defaultProviders);
+  const [profilesChecked, setProfilesChecked] = useState(false);
+
+  // A cached file can change the sign-in choices and account warnings even when
+  // the daily fetch isn't due or the phone is offline.
+  useEffect(() => {
+    refreshClientProfiles(getDatabasePath())
+      .then(({ fetched, changed, profiles }) => {
+        if (fetched) {
+          console.log(`[App] Client profiles ${changed ? 'updated' : 'unchanged'} (issued ${profiles.issued})`);
+        }
+      })
+      .catch((error) => console.warn('[App] Client profiles check failed:', error))
+      .finally(() => setProfilesChecked(true));
+  }, []);
 
   useEffect(() => {
     SecureStore.getItemAsync(PROVIDERS_KEY).then(value => {
@@ -54,7 +72,7 @@ export function ProvidersProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <ProvidersContext.Provider value={{ providers, setProvider }}>
+    <ProvidersContext.Provider value={{ providers, setProvider, profilesChecked }}>
       {children}
     </ProvidersContext.Provider>
   );

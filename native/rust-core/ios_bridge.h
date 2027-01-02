@@ -38,15 +38,30 @@ extern "C" {
 // AUTHENTICATION FUNCTIONS
 // ============================================================================
 
+/** Return default_family and available device families. Free the JSON with rust_free_string(). */
+char* rust_audible_registration_options(void);
+
+/** Pass "iphone" or "android". Use the returned device_serial in rust_generate_oauth_url.
+ * Free the JSON with rust_free_string(). */
+char* rust_begin_audible_sign_in(const char* family);
+
 /**
  * Generate OAuth authorization URL for Audible login
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
- * @param device_serial 32-character hex device serial
- * @return JSON string with authorization_url, pkce_verifier, and state
+ * @param device_serial Serial of a sign-in already started, or "" to start one
+ * @return JSON string with authorization_url, redirect_uri, pkce_verifier, state, and
+ *         device_serial
  *         Caller must free with rust_free_string()
  */
 char* rust_generate_oauth_url(const char* locale_code, const char* device_serial);
+
+/**
+ * Prepare the sign-in cookies for the serial from rust_generate_oauth_url. The data is
+ * null for an iPhone sign-in, which uses none. Otherwise set frc and map-md (map_md) on /ap and sid on / of the returned Amazon domain.
+ * Caller must free the JSON with rust_free_string().
+ */
+char* rust_sign_in_cookies(const char* locale_code, const char* device_serial);
 
 /**
  * Parse OAuth callback URL to extract authorization code
@@ -62,9 +77,9 @@ char* rust_parse_oauth_callback(const char* callback_url);
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
  * @param auth_code Authorization code from OAuth callback
- * @param device_serial 32-character hex device serial
+ * @param device_serial Serial returned by rust_generate_oauth_url
  * @param pkce_verifier PKCE verifier string from initial auth request
- * @return JSON string with access_token, refresh_token, expires_in, token_type
+ * @return JSON string with bearer tokens, device credentials, cookies and customer info
  *         Caller must free with rust_free_string()
  */
 char* rust_exchange_auth_code(
@@ -75,11 +90,18 @@ char* rust_exchange_auth_code(
 );
 
 /**
- * Refresh access token using refresh token
+ * Refresh with the account's registration. Pass JSON with locale_code, refresh_token,
+ * device_serial, device_type and the registration object if stored.
+ * Free the returned token response with rust_free_string().
+ */
+char* rust_refresh_account_token(const char* params_json);
+
+/**
+ * Refresh when only the serial is known. Prefer rust_refresh_account_token for accounts.
  *
  * @param locale_code Audible locale (e.g., "us", "uk", "de")
  * @param refresh_token Refresh token from previous authentication
- * @param device_serial 32-character hex device serial
+ * @param device_serial Original serial for this registration
  * @return JSON string with access_token, refresh_token, expires_in, token_type
  *         Caller must free with rust_free_string()
  */

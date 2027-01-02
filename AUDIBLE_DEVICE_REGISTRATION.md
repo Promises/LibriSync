@@ -1,158 +1,124 @@
-# Audible device registration — profiles, the 2026-09 throttle, and the deferred switcher
+# Audible device registration
 
-**Status:** LibriSync registers as **iPhone** and that is the shipped, working path (v0.0.30),
-with the **updated iPhone profile** since v0.0.32 — see the 2026-10 section below.
-A settings switcher between iPhone and Android profiles is **deliberately deferred** — see
-the decision below. This doc exists so the recipe and the reasoning survive; do not rely on
-chat memory for it.
+## Choose a device for an account
 
-## TL;DR
+In **Accounts → Add Account → Audible**, choose **iPhone** or **Android** and then
+your Audible store. iPhone is the built-in default. You can use an iPhone registration
+for one account and an Android registration for another on the same phone.
 
-- The 2026-09 "License Denied / CustomerThrottled" wall that hit every third-party Audible
-  client was **not** an Amazon crackdown. Root cause (found by Mbucari, merged upstream as
-  AudibleApi PR #84 → v14.1, shipped in the Libation app as v14.2): **the device serial was
-  the wrong length.** The Audible app uses a **10-byte serial (20 hex chars)**; Libation/
-  AudibleApi were generating a **20-byte serial (40 hex chars)**, and Amazon rejected it on
-  the **Android** device type.
-- The "iPhone fixes it, Android doesn't" pattern everyone observed was **incidental**: the
-  iPhone/audible-cli path used a correct-length GUID serial and so dodged the bug. It was
-  never really iPhone-vs-Android; it was serial length.
-- **LibriSync was never exposed to the bug.** We register as iPhone with a 16-byte/32-hex
-  serial (`generateDeviceSerial()` in `modules/expo-rust-bridge/index.ts`), which is exactly
-  the iPhone/audible-cli (`Mkb79IPhone`) recipe. We never sent a 20-byte serial.
+Open an account under **Accounts** to see which device it uses. To change it, choose
+**Sign In Again**, pick the other device and use the same Amazon login. LibriSync
+keeps the account's library, downloads and additional marketplaces. Each Amazon user
+and home store has one active registration in LibriSync. The previous device can
+still appear under **Devices** on Amazon.
 
-## 2026-10: the old iPhone profile is denied too (issue #35)
-
-From about **2026-10-21** Audible denies ADRM licences to registrations made with the
-iPhone profile we had shipped since v0.0.30. The licence request returns HTTP 200 with
-`status_code: "Denied"` and the reasons `Membership`, `Ownership`, `Client` and
-`AYCL / CustomerThrottled` — even with an active subscription. Purchased titles still
-mostly arrive via the AAX fallback; membership (Audible Plus) titles fail outright.
-
-Found and fixed upstream in mkb79/Audible#909 → PR #910 (`audible` v0.13.1). A controlled
-test on one account (same title, client, body, login flow; two fresh registrations, one
-request each):
-
-| Registration profile | First ADRM licence |
-|---|---|
-| 32 uppercase hex serial · app `3.56.2` · iOS `15.0.0` · software `35602678` | Denied |
-| 40 `[A-Za-z0-9]` serial · app `4.60` · iOS `26.2` · software `46000856` | Granted |
-
-Independently confirmed on audible.it, including full download and decrypt, and by a second
-client in Go. **Serial format and version fields changed together and were not isolated** —
-ship them as a set.
-
-What we changed:
-
-- `IPHONE_APP_VERSION` / `IPHONE_OS_VERSION` / `IPHONE_SOFTWARE_VERSION` /
-  `DEVICE_SERIAL_LEN` in `native/rust-core/src/api/auth.rs`, used by `registration_data`
-  and the token-refresh body (upstream updated both).
-- The serial is now generated in Rust (`generate_device_serial()`), not TS. The old TS
-  generator silently fell back to `Math.random`, because Hermes has no
-  `crypto.getRandomValues`. `generateOAuthUrl` takes `''` to mean "generate one" and
-  returns the serial it used.
-- `isLegacyAudibleRegistration` also flags iPhone accounts whose stored
-  `device_serial_number` isn't 40 alphanumerics. The serial is the only stored trace of the
-  profile, and it changed in the same release as the versions. The Library banner's
-  dismissal key was versioned so the v0.0.31 dismissal doesn't hide it.
-- Upstream also updated the `map-md` cookie and the login User-Agent. Neither applies:
-  we send no sign-in cookies on the iPhone path (`LoginScreen.tsx`).
-
-**Existing registrations keep the old profile.** Users must sign out and back in. The old
-device stays on the Amazon device list until removed there.
-
-Not a guaranteed fix for every account: in rmcrackan/Libation#2110 at least one user stayed
-throttled after re-registering, and only got through via Widevine (which we don't
-implement). Keep the 1-hour cooldown.
-
-## The two profiles
-
-| | **iPhone** (what we ship) | **Android** (upstream default) |
+| | iPhone | Android |
 |---|---|---|
-| `device_type` | `A2CZJZGLK2JJVM` | `A10KISP2GWF0E4` |
-| Serial | 40 `[A-Za-z0-9]` chars since v0.0.32 (32 hex until then — now denied) | **10 bytes / 20 hex chars** (the load-bearing detail) |
-| Login surface | iOS (`amzn_audible_ios*`, maplanding on `amazon.TLD`, `forceMobileLayout=true`) | Android (`amzn_audible_android_aui*`, maplanding on `audible.TLD`, `disableLoginPrepopulate=1`) |
-| Codecs available | **AAC-LC only** | AAC-LC **and xHE-AAC** |
-| xHE-AAC / Widevine | No | Yes (requires a Widevine CDM decryption path) |
-| Stability track record | Old profile broke 2026-10-21; fixed by the updated profile | Broke in 2026-09 via the serial bug |
+| Device type | `A2CZJZGLK2JJVM` | `A10KISP2GWF0E4` |
+| Serial | 40 letters and digits | 10 random bytes, as 20 hex characters |
+| Sign-in page returns to | `www.amazon.*` | `www.audible.*` |
+| Sign-in cookies | none | `frc`, `map-md`, `sid` |
+| Registration domain | `Device` | `DeviceLegacy` |
+| Current profile | `iphone-4.60` | `android-26.34.07` |
 
-**Why the codec column doesn't matter to us:** xHE-AAC is delivered under **Widevine DRM**,
-which is a completely separate decryption path (Widevine CDM) that LibriSync does **not**
-implement. Our pipeline is AAXC → activation-bytes/voucher decrypt → M4B/MP3. So regardless
-of profile we are on the **AAC-LC/AAXC** track. The Android profile's only real advantage is
-therefore unavailable to us anyway.
+## Profiles
 
-## Decision: defer the switcher (revisit only if the iPhone path breaks)
+A profile is a device family and its version values under an id. The account
+stores the one it was registered with (`identity.registration`). Token refresh
+uses those saved values even when the default for new sign-ins changes.
+For older accounts, Rust uses the device type and serial format to identify
+the original registration.
 
-> **2026-10 update:** the iPhone path did break (above), and was fixed with an updated
-> iPhone profile rather than by switching to Android. The switcher stays deferred, but this
-> is the second profile break in two months; if a third comes, the switcher's
-> disaster-recovery value is no longer hypothetical.
+| Device type | Serial | Profile | |
+|---|---|---|---|
+| iPhone | 40 letters and digits | `iphone-4.60` | v0.0.32 to v0.0.39, and the server |
+| iPhone | 32 hex | `iphone-3.56.2` | v0.0.30 and v0.0.31, refused since 2026-10 |
+| Android | 20 hex | `android-26.34.07` | |
+| Android | 32 hex | `android-serial32` | up to v0.0.29, refused since 2026-09 |
+| none stored | none stored | `android-serial32` | the oldest accounts, which kept only a token |
 
-For Libation the switcher is genuinely useful — its users want xHE-AAC (Android/Widevine),
-and a backup profile is a hedge after Amazon moved once. For **LibriSync the everyday
-benefit is zero**: an Android registration would hand our users the same AAC-LC content we
-already get on iPhone. The switcher's *only* value to us is **disaster recovery** — if Amazon
-breaks the iPhone registration the way they broke Android, users could flip to the backup
-without waiting for an app release.
+An unrecognised registration is left alone. Only a successful sign-in replaces
+the registration. Changing its stored device type or serial would leave the keys
+and tokens bound to a different device.
 
-That is a real but low-probability, not-currently-active risk, and the iPhone path is the
-long-stable one. Against it, the cost is real (below). So: **keep iPhone as the working
-default, build nothing now, and implement the switch only if/when Amazon actually breaks the
-iPhone path** — at which point we have the exact recipe here and a concrete reason.
+## Updating registration profiles
 
-Upstream mirrors this "two profiles as mutual backups" stance (rmcrackan + Mbucari,
-2026-09-07): keep both precisely so that if one device registration stops working, the other
-is already available.
+The app reads [client-profiles.json](client-profiles.json) from the upstream main
+branch through its existing client profile update check. The `audible_registration`
+section uses format 1. The file's top-level schema stays at 1 so older apps can
+continue to use it.
 
-## If we DO build it later — scope and traps
+- Set `default_family` to `iphone` or `android` to preselect a device for new sign-ins.
+- When changing version fields in `profiles`, give the profile a new ID that starts
+  with its family name and a hyphen. Existing registrations keep their original values.
+- Add a refused profile ID to `sign_in_again` to prompt only accounts using that ID.
+  A retired profile is hidden from the picker. Keep the default profile available.
+- Update `issued` when publishing changes. If the built-in profiles change, also update
+  `COMPILED_ISSUED` in [client_profiles.rs](native/rust-core/src/client_profiles.rs).
 
-A correct Android profile is **not a flag flip**. It requires replicating Mbucari's whole
-recipe (AudibleApi PR #84). Getting any of it subtly wrong means it registers fine and *then*
-throttles — the exact failure that started this.
+The device picker updates after the startup check. A sign-in
+already in progress keeps the profile it started with, including its versions.
 
-1. **Rust (`native/rust-core/src/api/auth.rs`)** — parametrize registration by profile
-   instead of the hardcoded iPhone constants:
-   - `device_type` (`A10KISP2GWF0E4`), Android app/OS version strings, `device_model`,
-     `software_version`, `os_version`.
-   - The `device_metadata` block (iPhone omits it; Android includes it:
-     `device_os_family`, `manufacturer`, `model`, `os_version`, `product`).
-   - `auth_data.client_domain` / `registration_data.domain` = `DeviceLegacy`.
-   - Android login surface in `generate_authorization_url`: `assoc_handle` =
-     `amzn_audible_android_aui_{cc}`, `pageId` = `amzn_audible_android_aui_v2_dark_{cc}`
-     (note: upstream fixed a doubled-`us` typo here — it is `_dark_{cc}`, not `_dark_us{cc}`),
-     `return_to` = `https://www.audible.{TLD}/ap/maplanding`, `disableLoginPrepopulate=1`
-     (no `forceMobileLayout`).
-   - `user_context_map.frc` in the **registration body** (added in PR #84), plus the Android
-     frc/map-md/sid sign-in cookies.
-2. **Serial length** — the Android profile **must** use a **10-byte** serial (20 hex chars).
-   `generate_device_serial()` (Rust) produces the iPhone format; Android needs its own.
-3. **Settings UI** — a picker (iPhone / Android). Not a live toggle: switching **forces a
-   full re-registration** (sign out + sign in). Guard against users re-registering
-   repeatedly and throttling themselves.
-4. **Testing** — the only real validation is an on-device end-to-end re-registration against
-   a **live account, for both profiles**: sync + license + AAXC download + decrypt. There is
-   no unit-test substitute for "does Amazon grant the licence for this registration."
+Before publishing, run `cargo test --locked --lib client_profiles::tests` from
+`native/rust-core`. The test checks the registration section directly, so a typo
+fails the check even when the app could fall back to its built-in settings. The
+published default, versions and list of retired profiles may differ from the build.
 
-## Open question that could change all of this
+The registration section cannot change hosts, device types, serial formats or request
+layouts. An unsupported or invalid section falls back to the built-in profiles and
+leaves the other stores' settings usable. See
+[registration_profiles.rs](native/rust-core/src/api/registration_profiles.rs) for
+the supported fields, known older registrations and validation tests.
 
-As of 2026-09-07, at least one user (sschultz9999) did the full Android re-registration
-(Libation 14.2, remove/re-add/re-login) and **still hit residual throttling** on older
-purchases — on a **US/amazon** account, the same region/type as Mbucari's own test account.
-Mbucari flagged it "concerning" and is on a wait-and-see; the deeper probe would be logging
-into the Audible app via an Android emulator with the user's credentials to diff app-vs-
-Libation behaviour.
+## How the app signs in
 
-If that turns out to be a genuine **account-specific throttle beyond device registration**,
-then (a) building the Android switcher wouldn't have fixed it anyway, and (b) whatever the
-real second cause is would be directly portable to us. This is why the hourly upstream watch
-(rmcrackan/AudibleApi, rmcrackan/Libation, issue 2021) stays running.
+1. Rust picks the profile and generates a fresh installation serial in its family's
+   format, independent of the phone’s hardware serial. The serial stands for that
+   profile in every later step. AudibleApi documents the Android length requirement in
+   [PR #84](https://github.com/rmcrackan/AudibleApi/pull/84).
+2. [LoginScreen](src/screens/LoginScreen.tsx) mounts an incognito WebView with a
+   blank page. Mounting clears the previous account’s session. After that page
+   loads, `prepareSignIn` sets `frc` and `map-md` on `/ap` and an empty `sid` on
+   `/` for the selected Amazon domain, if the sign-in is an Android one. The cookies
+   stay in native code.
+3. The same WebView opens the marketplace’s Amazon sign-in page. For example,
+   UK sign-in starts at `https://www.amazon.co.uk/ap/signin` and an Android one returns
+   to `https://www.audible.co.uk/ap/maplanding`, an iPhone one to
+   `https://www.amazon.co.uk/ap/maplanding`. Only that exact address starts an exchange. The verifier stays in memory for that attempt.
+4. [The Rust auth module](native/rust-core/src/api/auth.rs) posts the code and
+   PKCE verifier to `/auth/register` on the store’s Amazon API host. The client
+   ID is the hex encoding of `<serial>#<device_type>`. The URL adds a `device:`
+   prefix. Registration sends the bare hex value.
+5. An Android registration and its [sign-in cookies](native/rust-core/src/api/signin_cookies.rs)
+   describe the same installation and phone. Android supplies the manufacturer,
+   model, product, build fingerprint and SDK level. The core supplies the app
+   versions. For both families it verifies the device type and serial before returning
+   the account credentials.
 
-## References
+The [device-code flow](native/rust-core/src/api/device_code.rs) creates a code
+pair in Amazon's `Device` domain for both families. Both the code-pair poll and the
+browser exchange use `DeviceLegacy` in the Android registration data. This split matches
+[audible-rs](https://github.com/mkb79/audible-rs/blob/2a4c4e667533182c1645e78b80faf0ced4ba9de3/src/auth/login/device_code.rs#L32-L36).
 
-- AudibleApi PR #84 (Mbucari, "Fix Android device registration") — the root-cause fix.
-- Libation issue 2021 ("License denied error message - unable to download").
-- Our fix commit: `0eebd71` — register as the iPhone device type (v0.0.30).
-- mkb79/Audible#909 and PR #910 — the 2026-10 iPhone-profile denial and its fix.
-- Serial generation: `generate_device_serial()` in `native/rust-core/src/api/auth.rs`.
-- Registration/auth: `native/rust-core/src/api/auth.rs`.
+Both flows request bearer tokens, MAC-DMS credentials and website cookies. The iPhone
+browser flow also asks for the store cookie.
+
+## Development checks
+
+Run these commands from `native/rust-core`.
+
+```sh
+cargo test --locked
+# Optional network check. Creates an unused code and checks one pending poll.
+cargo test --locked --test live_api_test android_device_code_pending -- --ignored --exact
+```
+
+After rebuilding the native module, open a marketplace, go back, and open a
+second one. Each should start with a fresh sign-in form. For an end-to-end
+check, sign in privately and verify the connection in Accounts. Avoid logging
+callback URLs, codes, verifiers, cookies or token responses.
+
+The upstream references are AudibleApi’s
+[profile](https://github.com/rmcrackan/AudibleApi/blob/dcb56bd1b4ecb40ba44ff89fba192aa545b65910/AudibleApi/DeviceRegistrationProfile.cs),
+[sign-in parameters](https://github.com/rmcrackan/AudibleApi/blob/dcb56bd1b4ecb40ba44ff89fba192aa545b65910/AudibleApi/Authorization/RegistrationOptions.cs)
+and [registration body](https://github.com/rmcrackan/AudibleApi/blob/dcb56bd1b4ecb40ba44ff89fba192aa545b65910/AudibleApi/Authorization/OAuth2.cs).

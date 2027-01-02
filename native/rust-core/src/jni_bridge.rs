@@ -246,7 +246,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeLogFro
 /// ```json
 /// {
 ///   "locale_code": "us",
-///   "device_serial": "1234-5678-9012"
+///   "family": "android"
 /// }
 /// ```
 ///
@@ -256,7 +256,9 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeLogFro
 ///   "success": true,
 ///   "data": {
 ///     "authorization_url": "https://...",
+///     "redirect_uri": "https://www.audible.com/ap/maplanding",
 ///     "pkce_verifier": "...",
+///     "device_serial": "0123456789abcdefabcd",
 ///     "state": "..."
 ///   }
 /// }
@@ -285,15 +287,20 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
             /// Empty asks Rust to generate one; the serial used is returned.
             #[serde(default)]
             device_serial: String,
+            /// For a new sign-in only. Omit to use the published default.
+            family: Option<crate::api::registration_profiles::RegistrationFamily>,
         }
 
         match (move || -> crate::Result<String> {
             let params: Params = serde_json::from_str(&params_str)
                 .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
-            let device_serial = if params.device_serial.trim().is_empty() {
-                crate::api::auth::generate_device_serial()
-            } else {
-                params.device_serial
+            let device_serial = match (params.device_serial.trim().is_empty(), params.family) {
+                (true, Some(family)) => crate::api::registration_profiles::begin_sign_in(family)?,
+                (true, None) => crate::api::auth::generate_device_serial(),
+                (false, None) => params.device_serial,
+                (false, Some(_)) => return Err(crate::LibationError::InvalidInput(
+                    "Choose a device only when starting a new sign-in".into(),
+                )),
             };
 
             // Get locale
@@ -319,6 +326,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
 
             let response = serde_json::json!({
                 "authorization_url": auth_url,
+                "redirect_uri": crate::api::auth::sign_in_redirect_uri(&locale, &device_serial)?,
                 "pkce_verifier": pkce.verifier,
                 "state": state.value,
                 "device_serial": device_serial,
@@ -331,6 +339,73 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeGenera
         }
     });
 
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Available device choices and the default for new sign-ins.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeAudibleRegistrationOptions(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let response = catch_panic(|| {
+        success_response(crate::client_profiles::current().audible_registration.options())
+    });
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Identify the stored profile from the account's registration metadata.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeAudibleRegistrationStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    let params = jstring_to_string(&mut env, params_json);
+    let response = catch_panic(move || {
+        result_to_json(params.and_then(|json| {
+            let identity = serde_json::from_str(&json)?;
+            Ok(crate::api::registration_profiles::registration_status(&identity))
+        }))
+    });
+    env.new_string(response)
+        .expect("Failed to create Java string")
+        .into_raw()
+}
+
+/// Build the cookies for this WebView session, or null when the sign-in uses none
+/// (iPhone). Kotlin installs them on the returned domain without ever passing their
+/// values through JavaScript.
+#[no_mangle]
+pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeSignInCookies(
+    mut env: JNIEnv,
+    _class: JClass,
+    params_json: JString,
+) -> jstring {
+    #[derive(Deserialize)]
+    struct Params {
+        locale_code: String,
+        device_serial: String,
+        device_profile: crate::api::auth::DeviceProfile,
+    }
+
+    let params = jstring_to_string(&mut env, params_json);
+    let response = catch_panic(move || {
+        result_to_json(params.and_then(|json| {
+            let params: Params = serde_json::from_str(&json)?;
+            let locale = crate::api::auth::Locale::from_country_code(&params.locale_code)
+                .ok_or_else(|| crate::LibationError::InvalidInput("Invalid locale".into()))?;
+            crate::api::signin_cookies::build(
+                &locale,
+                &params.device_serial,
+                &params.device_profile,
+            )
+        }))
+    });
     env.new_string(response)
         .expect("Failed to create Java string")
         .into_raw()
@@ -398,7 +473,7 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeParseO
 /// {
 ///   "locale_code": "us",
 ///   "authorization_code": "ABC123...",
-///   "device_serial": "1234-5678-9012",
+///   "device_serial": "0123456789abcdefabcd",
 ///   "pkce_verifier": "..."
 /// }
 /// ```
@@ -439,9 +514,8 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
             authorization_code: String,
             device_serial: String,
             pkce_verifier: String,
-            /// Real values from `android.os.Build`, so registration describes the handset
-            /// this is actually running on rather than an emulator. Optional: an older
-            /// caller that omits it falls back to the default profile.
+            /// Handset details from `android.os.Build`, also used for sign-in cookies.
+            /// Older callers may omit them and use the default handset.
             #[serde(default)]
             device_profile: Option<crate::api::auth::DeviceProfile>,
         }
@@ -489,14 +563,15 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeExchan
         .into_raw()
 }
 
-/// Refresh access token using refresh token
+/// Refresh with the stored device type and registration when available. Older
+/// callers supply just the locale, refresh token and serial.
 ///
 /// # Arguments (JSON string)
 /// ```json
 /// {
 ///   "locale_code": "us",
 ///   "refresh_token": "...",
-///   "device_serial": "1234-5678-9012"
+///   "device_serial": "0123456789abcdefabcd"
 /// }
 /// ```
 ///
@@ -518,46 +593,11 @@ pub extern "C" fn Java_expo_modules_rustbridge_ExpoRustBridgeModule_nativeRefres
     _class: JClass,
     params_json: JString,
 ) -> jstring {
-    let params_str_result = jstring_to_string(&mut env, params_json);
-
+    let params = jstring_to_string(&mut env, params_json);
     let response = catch_panic(move || {
-        #[derive(Deserialize)]
-        struct Params {
-            locale_code: String,
-            refresh_token: String,
-            device_serial: String,
-        }
-
-        match (move || -> crate::Result<String> {
-            let params_str = params_str_result?;
-            let params: Params = serde_json::from_str(&params_str)
-                .map_err(|e| crate::LibationError::InvalidInput(format!("Invalid JSON: {}", e)))?;
-
-            let locale = crate::api::auth::Locale::from_country_code(&params.locale_code)
-                .ok_or_else(|| {
-                    crate::LibationError::InvalidInput(format!(
-                        "Invalid locale: {}",
-                        params.locale_code
-                    ))
-                })?;
-
-            // Single-flight with the sync path and the client's 401 refresh: a token
-            // another caller just minted for this device is returned instead of asking
-            // Amazon again, so the account the caller saves carries the newest token.
-            let result = RUNTIME.block_on(async {
-                crate::api::auth::refresh_access_token_shared(
-                    &locale,
-                    &params.refresh_token,
-                    &params.device_serial,
-                )
-                .await
-            })?;
-
-            Ok(success_response(result))
-        })() {
-            Ok(result) => result,
-            Err(e) => error_response(&e.to_string()),
-        }
+        result_to_json(params.and_then(|json| {
+            RUNTIME.block_on(crate::api::auth::refresh_account_token(&json))
+        }))
     });
 
     env.new_string(response)
